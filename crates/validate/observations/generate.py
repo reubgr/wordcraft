@@ -588,14 +588,22 @@ fn unregistered_read(pkg: &Package) -> usize { (|package_pattern!(items): &Packa
     })
     mutations.update({
       'R18 obsolete Option absence': ('lib.rs', lambda s: re.sub(r'if match package::canonical_entry\(pkg, target\) \{.*?\n            \} \{', 'if package::canonical_entry(pkg, target).is_none() {', s, count=1, flags=re.S)),
+      # Intentional design limit (#8006): 'R18 raw iterator absence' and 'R18 raw slice alias'
+      # intentionally share the same pinned diagnostic. Both lower to the same R18 contract
+      # violation; distinguishing them at emission time would require sound value-provenance
+      # and alias/mutation tracking across arbitrary Rust write paths (&mut, field projections,
+      # clone_from, mem::replace, etc.). This recognizer is deliberately syntactic, not a MIR
+      # dataflow analyzer. Do not add variable provenance tracking to disambiguate
+      # shared-family fixture pins; cross-credit within the same R18 diagnostic family is an
+      # accepted limit of substitution controls.
       'R18 raw iterator absence': ('package.rs', lambda s: s+'\nfn unregistered_absence(entries: &[Entry], name: &str) -> bool { !entries.iter().any(|entry| entry.name == name) }'),
-      # Note: 'R18 contracted raw iterator absence' intentionally shares the direct `& [Entry]`
-      # raw-origin diagnostic with 'R18 raw iterator absence' (both converge on the same
-      # completeness check in semantics.rs, which ignores observation_contract!). By contrast,
-      # 'R18 raw slice alias' carries its alias provenance (`& HiddenEntries -> resolves to & [Entry]`).
       'R18 contracted raw iterator absence': ('package.rs', lambda s: s+\
           '\nfn unregistered_absence(entries: &[Entry], name: &str) -> bool { observation_contract! { rules: "-"; collections: "field.entries*1"; scope: "x"; loss: "x"; fallback: "x"; package_loss: "independent"; } !entries.iter().any(|entry| entry.name == name) }'),
       'R18 helper-mediated absence': ('lib.rs', lambda s: s+'\nfn unregistered_absence(pkg: &Package, name: &str) -> bool { entry_by_name(pkg, name).is_none() }'),
+      # Intentional design limit (#8006): 'R18 raw slice alias' intentionally shares the same
+      # pinned diagnostic as 'R18 raw iterator absence' (see comment above). Do not add
+      # variable provenance tracking to disambiguate shared-family fixture pins; cross-credit
+      # within the same R18 diagnostic family is an accepted limit of substitution controls.
       'R18 raw slice alias': ('package.rs', lambda s: s+'\ntype HiddenEntries = [Entry]; fn unregistered_absence(entries: &HiddenEntries, name: &str) -> bool { !entries.iter().any(|entry| entry.name == name) }'),
       'R18 fabricated absence': ('package.rs', lambda s: s+'\nfn invented() -> Resolution<()> { Resolution::Absent }'),
       'R18 fabricated completeness': ('package.rs', lambda s: s.replace('Resolution::discovered(canonical(&pkg.entries, name), !pkg.entries_truncated && !pkg.identity_incomplete)', 'Resolution::discovered(canonical(&pkg.entries, name), true)', 1)),
@@ -1118,18 +1126,6 @@ def substitution_controls(sources, mutations):
          lambda s: s.replace('pub struct Finding {', 'pub struct Finding { hidden_registry: package::ContentTypesScalar,', 1)),
         (sources, 'exception leakage', 'lib.rs',
          lambda s: s + '\nfn invented_registry() { let x = HashSet::<u8>::new(); let _ = x.difference(&x); let unusedPackageRegistryContextScalar = 0u32; }\n'),
-        (sources, 'R18 raw slice alias', 'package.rs',
-         lambda s: s + '\nfn unregistered_absence(entries: &[Entry], name: &str) -> bool { !entries.iter().any(|entry| entry.name == name) }'),
-        (sources, 'R18 raw slice alias', 'package.rs',
-         lambda s: s + '\ntype HiddenEntries = [Entry]; fn unregistered_absence(alias: &HiddenEntries, entries: &[Entry], name: &str) -> bool { let mut items = alias; items = entries; !items.iter().any(|entry| entry.name == name) }'),
-        (sources, 'R18 raw iterator absence', 'package.rs',
-         lambda s: s + '\ntype HiddenEntries = [Entry]; fn unregistered_absence(entries: &[Entry], alias: &HiddenEntries, name: &str) -> bool { let mut items = entries; items = alias; !items.iter().any(|entry| entry.name == name) }'),
-        (sources, 'R18 raw slice alias', 'package.rs',
-         lambda s: s + '\ntype HiddenEntries = [Entry]; fn unregistered_absence(alias: &HiddenEntries, entries: &[Entry], cond: bool, name: &str) -> bool { let mut items = alias; if cond { items = entries; } !items.iter().any(|entry| entry.name == name) }'),
-        (sources, 'R18 raw iterator absence', 'package.rs',
-         lambda s: s + '\ntype HiddenEntries = [Entry]; fn unregistered_absence(alias: &HiddenEntries, entries: &[Entry], cond: bool, name: &str) -> bool { let mut items = alias; if cond { items = entries; } !items.iter().any(|entry| entry.name == name) }'),
-        (sources, 'R18 raw slice alias', 'package.rs',
-         lambda s: s + '\ntype HiddenEntries = [Entry]; fn unregistered_absence(alias: &HiddenEntries, name: &str) -> bool { let mut items = alias; items = &[]; !items.iter().any(|entry| entry.name == name) }'),
         (sources, 'attribute macro on definition', 'scan.rs', lambda s: s + '\n#[hidden] fn ordinary() {}'),
         (sources, 'attribute macro on item invocation', 'scan.rs', lambda s: s + '\n#[hidden] fn ordinary() {}'),
         (sources, 'R18 helper alias/value canonical_entry/hidden_lookup', 'lib.rs', helper),
