@@ -64,7 +64,7 @@ impl Names {
                 word.clear();
             };
             for ch in text.chars() {
-                if ch.is_alphanumeric() || ch == '_' || (!ch.is_ascii() && !ch.is_whitespace()) {
+                if is_ident_char(ch) {
                     word.push(ch);
                 } else {
                     flush(&mut word, &mut result, active);
@@ -76,6 +76,33 @@ impl Names {
         }
         expand(self, text, &mut vec![])
     }
+}
+
+pub(crate) fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || (!ch.is_ascii() && !ch.is_whitespace())
+}
+
+fn replace_self(text: &str, self_type: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, result: &mut String| {
+        if word == "Self" {
+            result.push_str(self_type);
+        } else {
+            result.push_str(word);
+        }
+        word.clear();
+    };
+    for ch in text.chars() {
+        if is_ident_char(ch) {
+            word.push(ch);
+        } else {
+            flush(&mut word, &mut result);
+            result.push(ch);
+        }
+    }
+    flush(&mut word, &mut result);
+    result
 }
 
 fn last(text: &str) -> &str {
@@ -91,13 +118,14 @@ fn accessor(name: &str) -> bool {
     )
 }
 fn raw_type(text: &str) -> bool {
-    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+    text.split(|c: char| !is_ident_char(c))
         .any(|w| matches!(w, "Package" | "Entry" | "ContentTypes" | "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet"))
 }
 #[derive(Clone, Default)]
 struct Origin {
     callable: Option<String>,
     source: Option<String>,
+    raw_origin: Option<String>,
     outcome: bool,
     raw: bool,
     limits: bool,
@@ -106,13 +134,13 @@ struct Origin {
 }
 
 fn resolution_type(text: &str) -> bool {
-    text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "Resolution")
+    text.split(|c: char| !is_ident_char(c)).any(|word| word == "Resolution")
 }
 fn absence_return(output: &ReturnType, names: &Names, self_type: &str) -> bool {
     let ReturnType::Type(_, ty) = output else {
         return false;
     };
-    let resolved = names.resolve(&tokens(ty).replace("Self", self_type));
+    let resolved = names.resolve(&replace_self(&tokens(ty), self_type));
     let resolved = resolved.trim().trim_start_matches('(').trim_end_matches(')').trim();
     let head = resolved.split('<').next().unwrap_or_default();
     matches!(head.rsplit("::").next().unwrap_or_default().trim(), "bool" | "Option" | "Resolution")
@@ -141,20 +169,27 @@ pub(crate) fn analyze(sig: &Signature, block: &Block, names: &Names, file: &str,
     };
     for input in &sig.inputs {
         match input {
-            FnArg::Typed(p) => audit.bind(
-                &p.pat,
-                Origin {
-                    raw: raw_type(&names.resolve(&tokens(&p.ty))),
-                    outcome: resolution_type(&names.resolve(&tokens(&p.ty))),
-                    limits: names.resolve(&tokens(&p.ty)).split_whitespace().last() == Some("Limits"),
-                    ..Origin::default()
-                },
-            ),
-            FnArg::Receiver(_) => {
-                audit.bindings.insert(
-                    "self".into(),
-                    Origin { raw: raw_type(self_type), outcome: resolution_type(&names.resolve(self_type)), ..Origin::default() },
+            FnArg::Typed(p) => {
+                let spelled = tokens(&p.ty);
+                let resolved = names.resolve(&spelled);
+                let raw = raw_type(&resolved);
+                let raw_origin = raw.then(|| if resolved == spelled { spelled } else { format!("{spelled} -> resolves to {resolved}") });
+                audit.bind(
+                    &p.pat,
+                    Origin {
+                        raw,
+                        raw_origin,
+                        outcome: resolution_type(&resolved),
+                        limits: resolved.split_whitespace().last() == Some("Limits"),
+                        ..Origin::default()
+                    },
                 );
+            }
+            FnArg::Receiver(_) => {
+                let resolved = names.resolve(self_type);
+                let raw = raw_type(&resolved);
+                let raw_origin = raw.then(|| if resolved == self_type { self_type.into() } else { format!("{self_type} -> resolves to {resolved}") });
+                audit.bindings.insert("self".into(), Origin { raw, raw_origin, outcome: resolution_type(&resolved), ..Origin::default() });
             }
         }
     }
@@ -187,13 +222,16 @@ impl Flow {
         self.issues.push(message.into());
     }
     fn path(&self, p: &ExprPath) -> String {
-        self.names.resolve(&tokens(p).replace("Self", &self.self_type))
+        self.names.resolve(&replace_self(&tokens(p), &self.self_type))
     }
     fn merge_origins(&self, values: impl IntoIterator<Item = Origin>) -> Origin {
         let mut result = Origin::default();
         for v in values {
             result.prefix |= v.prefix;
             result.raw |= v.raw;
+            if result.raw_origin.is_none() {
+                result.raw_origin = v.raw_origin;
+            }
             result.outcome |= v.outcome;
             result.membership |= v.membership;
         }
@@ -318,7 +356,7 @@ impl Flow {
             Expr::Binary(b) => self.conditional_outcome(&b.left) || self.conditional_outcome(&b.right),
             Expr::Unary(u) => self.conditional_outcome(&u.expr),
             Expr::Paren(p) => self.conditional_outcome(&p.expr),
-            Expr::Macro(m) if tokens(&m.mac.path).ends_with("matches") => {
+            Expr::Macro(m) if last(&tokens(&m.mac.path)) == "matches" => {
                 fn subject(input: syn::parse::ParseStream<'_>) -> syn::Result<Expr> {
                     let expr = input.parse()?;
                     input.parse::<Token![,]>()?;
@@ -421,7 +459,7 @@ impl<'ast> Visit<'ast> for Flow {
         let state_root = self.state_depth == 0
             && matches!(expr, Expr::Binary(_) | Expr::Unary(_) | Expr::Field(_) | Expr::Path(_) | Expr::Assign(_))
             && tokens(expr)
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .split(|c: char| !is_ident_char(c))
                 .any(|w| matches!(w, "entries_truncated" | "identity_incomplete" | "unknown_unreadable"));
         if state_root {
             self.state_predicates.push(tokens(expr));
@@ -548,14 +586,20 @@ impl<'ast> Visit<'ast> for Flow {
                             | "entries . iter () . any (| e | e . name . eq_ignore_ascii_case (& want) && e . content_unavailable)"
                     )
                 {
-                    self.issue("raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness");
+                    if let Some(source) = &origin.raw_origin {
+                        self.issue(&format!(
+                            "raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness (raw origin: {source})"
+                        ));
+                    } else {
+                        self.issue("raw absence requires completeness-carrying input/result; an observation contract cannot establish raw membership completeness");
+                    }
                 }
                 visit::visit_expr(self, expr);
             }
             Expr::Match(m) => {
                 if self.origin(&m.expr).outcome {
                     let patterns = m.arms.iter().map(|a| self.names.resolve(&tokens(&a.pat))).collect::<Vec<_>>().join(" ");
-                    if ["One", "Absent", "Unknown", "Ambiguous"].iter().any(|v| !patterns.split(|c: char| !c.is_alphanumeric()).any(|w| w == *v)) {
+                    if ["One", "Absent", "Unknown", "Ambiguous"].iter().any(|v| !patterns.split(|c: char| !is_ident_char(c)).any(|w| w == *v)) {
                         self.issue("package Resolution match must explicitly cover One, Absent, Unknown and Ambiguous");
                     }
                     for arm in &m.arms {
@@ -683,7 +727,7 @@ impl<'ast> Visit<'ast> for Flow {
                         self.issue("reassignment of tracked observation/callable provenance is unsupported");
                     }
                     let next = self.origin(&a.right);
-                    self.bindings.insert(tokens(p), Origin { raw: old.raw || next.raw, ..next });
+                    self.bindings.insert(tokens(p), Origin { raw: old.raw || next.raw, raw_origin: old.raw_origin.or(next.raw_origin), ..next });
                 }
                 visit::visit_expr(self, expr);
             }
@@ -734,5 +778,38 @@ mod tests {
     fn raw_iterator_all_absence_is_rejected() {
         let issues = analyze_fn("fn f(entries: &[Entry], name: &str) -> bool { entries.iter().all(|e| e.name != name) }");
         assert!(issues.iter().any(|i| i.contains("raw absence")), "expected raw absence issue for Iterator::all: {issues:?}");
+    }
+
+    #[test]
+    fn longer_self_type_does_not_fabricate_absence_return() {
+        let item: ItemFn =
+            syn::parse_str("fn f(entries: &[Entry], name: &str) -> SelfScalar { let _ = !entries.iter().any(|e| e.name == name); 0 }").unwrap();
+        let value = analyze(&item.sig, &item.block, &Names::default(), "resolution.rs", "Resolution < T >");
+        assert!(value["issues"].as_array().unwrap().is_empty(), "unexpected issues: {value:?}");
+    }
+
+    #[test]
+    fn unicode_combining_mark_type_does_not_fabricate_raw_or_resolution() {
+        let raw_issues = analyze_fn("fn f(entries: &[Entry\u{0301}], name: &str) -> bool { !entries.iter().any(|e| e.name == name) }");
+        assert!(raw_issues.is_empty(), "unexpected raw issues for Entry\\u{{0301}}: {raw_issues:?}");
+        let res_issues = analyze_fn(
+            "fn f(value: Resolution\u{0301}) -> bool { match value { Resolution\u{0301}::One(_) => false, Resolution\u{0301}::Absent | Resolution\u{0301}::Unknown(_) => true, Resolution\u{0301}::Ambiguous(_) => false } }",
+        );
+        assert!(res_issues.is_empty(), "unexpected resolution issues for Resolution\\u{{0301}}: {res_issues:?}");
+    }
+
+    #[test]
+    fn raw_slice_alias_records_distinct_raw_origin() {
+        let direct = analyze_fn("fn f(entries: &[Entry], name: &str) -> bool { !entries.iter().any(|e| e.name == name) }");
+        let file: File = syn::parse_str(
+            "type HiddenEntries = [Entry]; fn f(entries: &HiddenEntries, name: &str) -> bool { !entries.iter().any(|e| e.name == name) }",
+        )
+        .unwrap();
+        let names = Names::from_file(&file);
+        let Item::Fn(item) = &file.items[1] else { panic!("expected fn") };
+        let value = analyze(&item.sig, &item.block, &names, "package.rs", "");
+        let aliased: Vec<String> = value["issues"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        assert_ne!(direct, aliased);
+        assert!(aliased.iter().any(|i| i.contains("HiddenEntries -> resolves to & [Entry]")), "expected alias provenance: {aliased:?}");
     }
 }

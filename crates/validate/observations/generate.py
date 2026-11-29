@@ -589,6 +589,10 @@ fn unregistered_read(pkg: &Package) -> usize { (|package_pattern!(items): &Packa
     mutations.update({
       'R18 obsolete Option absence': ('lib.rs', lambda s: re.sub(r'if match package::canonical_entry\(pkg, target\) \{.*?\n            \} \{', 'if package::canonical_entry(pkg, target).is_none() {', s, count=1, flags=re.S)),
       'R18 raw iterator absence': ('package.rs', lambda s: s+'\nfn unregistered_absence(entries: &[Entry], name: &str) -> bool { !entries.iter().any(|entry| entry.name == name) }'),
+      # Note: 'R18 contracted raw iterator absence' intentionally shares the direct `& [Entry]`
+      # raw-origin diagnostic with 'R18 raw iterator absence' (both converge on the same
+      # completeness check in semantics.rs, which ignores observation_contract!). By contrast,
+      # 'R18 raw slice alias' carries its alias provenance (`& HiddenEntries -> resolves to & [Entry]`).
       'R18 contracted raw iterator absence': ('package.rs', lambda s: s+\
           '\nfn unregistered_absence(entries: &[Entry], name: &str) -> bool { observation_contract! { rules: "-"; collections: "field.entries*1"; scope: "x"; loss: "x"; fallback: "x"; package_loss: "independent"; } !entries.iter().any(|entry| entry.name == name) }'),
       'R18 helper-mediated absence': ('lib.rs', lambda s: s+'\nfn unregistered_absence(pkg: &Package, name: &str) -> bool { entry_by_name(pkg, name).is_none() }'),
@@ -1112,6 +1116,10 @@ def substitution_controls(sources, mutations):
          lambda s: s.replace('pub struct Finding {', 'pub struct Finding { ordinary: u32,', 1)),
         (scalar_alias_sources, 'R18 registry fields added to allowed DTO', 'lib.rs',
          lambda s: s.replace('pub struct Finding {', 'pub struct Finding { hidden_registry: package::ContentTypesScalar,', 1)),
+        (sources, 'exception leakage', 'lib.rs',
+         lambda s: s + '\nfn invented_registry() { let x = HashSet::<u8>::new(); let _ = x.difference(&x); let unusedPackageRegistryContextScalar = 0u32; }\n'),
+        (sources, 'R18 raw slice alias', 'package.rs',
+         lambda s: s + '\nfn unregistered_absence(entries: &[Entry], name: &str) -> bool { !entries.iter().any(|entry| entry.name == name) }'),
         (sources, 'attribute macro on definition', 'scan.rs', lambda s: s + '\n#[hidden] fn ordinary() {}'),
         (sources, 'attribute macro on item invocation', 'scan.rs', lambda s: s + '\n#[hidden] fn ordinary() {}'),
         (sources, 'R18 helper alias/value canonical_entry/hidden_lookup', 'lib.rs', helper),
@@ -1124,6 +1132,20 @@ def substitution_controls(sources, mutations):
             if not str(error).startswith(f'mutation rejected for the wrong reason: {label}: '):
                 raise ValueError('substitution control failed for another reason: '+label+': '+str(error))
         else: raise ValueError('substitution control was accepted as the intended rejection: '+label)
+    # A longer identifier containing a diagnostic needle (such as `PackageRegistryContext`)
+    # must not manufacture the pinned diagnostic or earn credit for `exception leakage`.
+    _, _, *exception_declared = mutations['exception leakage']
+    try:
+        reject_mutation(
+            sources,
+            'exception leakage',
+            ('lib.rs', lambda s: s + '\nfn invented_registry() { let unusedPackageRegistryContextScalar = 0u32; }\n', *exception_declared),
+        )
+    except ValueError as error:
+        if str(error) != 'audit accepted mutation: exception leakage':
+            raise ValueError('longer-identifier control failed for another reason: ' + str(error))
+    else:
+        raise ValueError('longer-identifier control was accepted as the intended rejection: exception leakage')
     # An imported alias or local function value that is never called consumes nothing, so the
     # fixture's claim (an indirect call reaches an uncontracted lookup) does not cover it: the
     # audit has no consumption to attribute and accepts it, as it accepts the pristine source.
@@ -1131,6 +1153,7 @@ def substitution_controls(sources, mutations):
         'unused import': 'use package::canonical_entry as hidden_lookup; fn unregistered_absence(pkg: &Package, name: &str) -> bool { false }',
         'unused alias binding': 'use package::canonical_entry as hidden_lookup; fn unregistered_absence(pkg: &Package, name: &str) -> bool { let lookup = hidden_lookup; false }',
         'unused path binding': 'fn unregistered_absence(pkg: &Package, name: &str) -> bool { let lookup = package::canonical_entry; false }',
+        'longer registry identifier': 'fn invented_registry() { let unusedPackageRegistryContextScalar = 0u32; }',
     }
     for label, text in unused.items():
         changed = dict(sources); changed['lib.rs'] = sources['lib.rs'] + '\n' + text

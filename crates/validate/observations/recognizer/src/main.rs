@@ -296,9 +296,7 @@ impl<'ast> Visit<'ast> for Audit {
     }
     fn visit_field(&mut self, field: &'ast Field) {
         let ty = tokens(&field.ty);
-        if ty
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .any(|n| matches!(n, "Observed" | "Vec" | "HashSet" | "HashMap" | "BTreeSet" | "BTreeMap"))
+        if ty.split(|c: char| !semantics::is_ident_char(c)).any(|n| matches!(n, "Observed" | "Vec" | "HashSet" | "HashMap" | "BTreeSet" | "BTreeMap"))
             && let Some(name) = &field.ident
         {
             self.collection_fields.push(ident(name));
