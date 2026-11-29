@@ -25,7 +25,10 @@ IDENT_CHAR = r'[\w\x80-\U0010ffff]'
 IDENT = IDENT_CHAR + '+'
 IDENT_START = r'(?<![\w\x80-\U0010ffff])'
 IDENT_END = r'(?![\w\x80-\U0010ffff])'
-MEMBERSHIP = IDENT_START + r'((?:' + IDENT + r'\s*\.\s*)*' + IDENT + r')\s*\.\s*contains(?:_key)?\s*\('
+SINGLE_DOT = r'(?<!\.)\.(?!\.)'
+PACKAGE_REGISTRY_TYPE = IDENT_START + r'PackageRegistryContext' + IDENT_END
+PACKAGE_REGISTRY_ACCESS = r'(?:' + SINGLE_DOT + r'|::)\s*contexts' + IDENT_END
+MEMBERSHIP = IDENT_START + r'((?:' + IDENT + r'\s*\.\s*)*' + IDENT + r')\s*' + SINGLE_DOT + r'\s*contains(?:_key)?\s*\('
 
 
 
@@ -90,7 +93,7 @@ def production(text):
 
 def normalized(code):
     """Raw Rust identifiers have the same audit identity as ordinary identifiers."""
-    return re.sub(r'\br#(?=[^\W\d])', '', code)
+    return re.sub(IDENT_START + r'r#(?=[^\W\d])', '', code)
 
 
 _RECOGNIZER = None
@@ -190,12 +193,23 @@ def recognize(sources):
     return response['ok']
 
 
+def scrub_token_phrase(code, phrase, replacement):
+    if not phrase:
+        return code
+    pattern = re.escape(phrase)
+    if re.match(IDENT_CHAR, phrase[0]):
+        pattern = IDENT_START + pattern
+    if re.match(IDENT_CHAR, phrase[-1]):
+        pattern = pattern + IDENT_END
+    return re.sub(pattern, replacement, code)
+
+
 def consumption(code, enum_variants=(), semantic=None):
     if semantic:
         for scalar in semantic.get('scalar_reads', []):
-            code = code.replace(scalar, '__scalar_budget')
+            code = scrub_token_phrase(code, scalar, '__scalar_budget')
         for path in sorted(set(semantic.get('scrub_paths', [])), key=len, reverse=True):
-            code = code.replace(path, '__audited_accessor')
+            code = scrub_token_phrase(code, path, '__audited_accessor')
     # Qualified enum values are expressions, not collection types. Infer these
     # identities from recognized enum definitions instead of naming source exceptions.
     type_code = code
@@ -204,8 +218,11 @@ def consumption(code, enum_variants=(), semantic=None):
             continue
         path = r'\s*::\s*'.join(map(re.escape, variant.split('::')))
         type_code = re.sub(IDENT_START + path + IDENT_END, '', type_code)
+    # IDENT greedily matches a full Unicode identifier, so longer identifiers cannot match
+    # a FIELDS entry. Keep `\.` rather than SINGLE_DOT here so existing `..bytes` range
+    # slices (scan.rs::declared_encoding) do not alter the checked-in contract register.
     fields = ['field.'+m.group(1) for m in re.finditer(r'\.\s*(' + IDENT + r')',code) if m.group(1) in FIELDS]
-    methods = ['access.'+m.group(1) for m in re.finditer(r'\.\s*(' + IDENT + r')\s*(?:\(|::)',code) if m.group(1) in ACCESSORS]
+    methods = ['access.'+m.group(1) for m in re.finditer(SINGLE_DOT + r'\s*(' + IDENT + r')\s*(?:\(|::)',code) if m.group(1) in ACCESSORS]
     if semantic is not None and 'accessors' in semantic:
         methods = ['access.'+name for name in semantic['accessors']]
     parsers = ['parser.'+m.group(1) for m in re.finditer(IDENT_START + r'(parse_' + IDENT + r')\s*\(',code)]
@@ -214,9 +231,9 @@ def consumption(code, enum_variants=(), semantic=None):
 
 
 def representation_footprint(header, code, semantic=None):
-    private = Counter(re.findall(r'\bobserved_(?:value|status)\b', code))
+    private = Counter(re.findall(IDENT_START + r'observed_(?:value|status)' + IDENT_END, code))
     membership = Counter(re.sub(r'\s+', '', m.group(1)) for m in re.finditer(MEMBERSHIP, code))
-    return sorted(consumption(header+code, semantic=semantic) + [f'repr.{k}*{v}' for k,v in sorted(private.items())]
+    return sorted(consumption(f'{header} {code}', semantic=semantic) + [f'repr.{k}*{v}' for k,v in sorted(private.items())]
                   + [f'membership.{k}*{v}' for k,v in sorted(membership.items())])
 
 
@@ -230,7 +247,10 @@ def discovered_fields(text):
 
 
 def field_line(line):
-    return tuple(re.findall(r'^[ \t]*(?:pub(?:\(crate\))?[ \t]+)?(\w+)[ \t]*:[^\n]*(?:Observed|Vec|HashSet|HashMap|BTreeSet|BTreeMap)',line,re.M))
+    return tuple(re.findall(
+        r'^[ \t]*(?:pub(?:\(crate\))?[ \t]+)?(' + IDENT + r')[ \t]*:[^\n]*'
+        + IDENT_START + r'(?:Observed|Vec|HashSet|HashMap|BTreeSet|BTreeMap)' + IDENT_END,
+        line, re.M))
 
 
 cached_field_line=lru_cache(maxsize=8192)(field_line)
@@ -245,7 +265,7 @@ def discover_fields(sources):
 
 @lru_cache(maxsize=256)
 def rule_registry(lib_text):
-    return frozenset(re.findall(r'RuleSpec\s*\{\s*id:\s*"([A-Z0-9-]+)"', lib_text))
+    return frozenset(re.findall(IDENT_START + r'RuleSpec\s*\{\s*id:\s*"([A-Z0-9-]+)"', lib_text))
 
 
 @lru_cache(maxsize=256)
@@ -277,16 +297,17 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         missing = list((Counter(expected_predicates) - Counter(state_predicates)).elements())
         errors.append(f'{state_key}: entry-loss predicate differs from its named conservative/lookup contract: unexpected={unexpected} missing={missing}')
     lookup_uses = [f'lookup.{k}*{v}' for k,v in sorted(Counter(semantic.get('lookups', [])).items())]
-    uses = sorted(consumption(header+code, semantic=semantic) + lookup_uses)
-    bounded_uses = consumption(header+code, enum_variants, semantic) + lookup_uses
-    decl = re.search(r'observation_contract\s*!\s*\{', code)
+    unit_text = f'{header} {code}'
+    uses = sorted(consumption(unit_text, semantic=semantic) + lookup_uses)
+    bounded_uses = consumption(unit_text, enum_variants, semantic) + lookup_uses
+    decl = re.search(IDENT_START + r'observation_contract\s*!\s*\{', code)
     declaration = body[decl.end():close_brace(code, decl.end()-1)] if decl else ''
-    if name != 'observed.rs' and re.search(r'\.\s*(?:observed_value|observed_status)\b',code):
+    if name != 'observed.rs' and re.search(SINGLE_DOT + r'\s*(?:observed_value|observed_status)' + IDENT_END, code):
         errors.append(f'{name}::{func}: bypasses private observation representation')
-    if 'PackageRegistryContext' in header+code or re.search(r'(?:\.|::)\s*contexts\b',code):
+    if re.search(PACKAGE_REGISTRY_TYPE, unit_text) or re.search(PACKAGE_REGISTRY_ACCESS, code):
         if (name,func) not in {('lib.rs','report_unreferenced_comments'),('lib.rs','check_custom_xml'),('ownership.rs','contexts')}:
             errors.append(f'{name}::{func}: undeclared package-registry exception')
-    if re.search(r'\.\s*difference\s*\(', code):
+    if re.search(SINGLE_DOT + r'\s*difference\s*\(', code):
         errors.append(f'{name}::{func}: raw absence difference bypasses CompleteSet')
     if name == 'observed.rs':
         # The private implementation has explicit build-time contracts too.
@@ -341,7 +362,7 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         receiver=re.sub(r'\s+', '', access.group(1))
         if (name,func,receiver) not in structural_membership and not (decl and receiver in semantic.get('positive_membership', [])):
             errors.append(f'{name}::{func}: raw membership {receiver} bypasses CompleteSet or undeclared structural scope')
-    if not bounded_uses and not decl and not re.search(r'\bacc\s*\.\s*(?:add|add_graded|ran)\s*\(', code):
+    if not bounded_uses and not decl and not re.search(IDENT_START + r'acc\s*' + SINGLE_DOT + r'\s*(?:add|add_graded|ran)\s*\(', code):
         return record()
     if not decl:
         paths = sorted(semantic.get('call_paths', []))
@@ -414,7 +435,7 @@ def declarations(sources):
             if module + '.rs' not in sources:
                 errors.append(f'{name}: external module {module} has no supplied audited source or explicit excluded table/test/policy source')
         surface = surface_text(name, tuple(recognized[name]['surface']), sources['lib.rs'])
-        if re.search(r'\bPackageRegistryContext\b|(?:\.|::)\s*contexts\b', surface):
+        if re.search(PACKAGE_REGISTRY_TYPE + '|' + PACKAGE_REGISTRY_ACCESS, surface):
             errors.append(f'{name}: module-scope package-registry aliases/queries are unsupported')
         # A template and an invocation may yield identical units. Audit all instances;
         # emit a single row only when the entire normalized header/body is identical.
