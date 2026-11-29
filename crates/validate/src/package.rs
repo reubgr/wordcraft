@@ -827,113 +827,205 @@ fn name_crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Decode a central name as zip 3.0.0 does, before the package's leading-slash trim.
-/// Unicode Path fields replace the current raw name in order, even with the UTF-8 flag.
-/// Bad CRCs and non-UTF-8 replacements are rejected, never treated as fallback names.
-fn decode_zip_name<'a>(mut raw: &'a [u8], utf8: bool, extra: &'a [u8]) -> Option<String> {
-    let mut unicode = false;
-    let mut offset = 0usize;
-    while offset < extra.len() {
-        let tag = u16_at(extra, offset)?;
-        let len = usize::from(u16_at(extra, offset + 2)?);
-        offset = offset.checked_add(4)?;
-        let end = offset.checked_add(len)?;
-        let field = extra.get(offset..end)?;
-        if tag == 0x7075 {
-            // The version byte is deliberately unvalidated, matching the archive reader.
-            let content = field.get(5..)?;
-            if u32_at(field, 1)? != name_crc32(raw) {
-                return None;
-            }
-            std::str::from_utf8(content).ok()?;
-            raw = content;
-            unicode = true;
-        }
-        offset = end;
-    }
-    if utf8 || unicode {
-        Some(String::from_utf8_lossy(raw).into_owned())
+/// Decode raw ZIP name or comment bytes according to the UTF-8 flag (bit 11):
+/// lossy UTF-8 when set, CP437 otherwise, matching `zip 3.0.0`.
+fn decode_zip_bytes(raw: &[u8], utf8: bool) -> String {
+    if utf8 {
+        String::from_utf8_lossy(raw).into_owned()
     } else {
-        Some(raw.iter().map(|&b| if b < 128 { char::from(b) } else { CP437_HIGH.get(usize::from(b - 128)).copied().unwrap_or('�') }).collect())
+        raw.iter()
+            .map(|&b| if b < 128 { char::from(b) } else { CP437_HIGH.get(usize::from(b - 128)).copied().unwrap_or(char::REPLACEMENT_CHARACTER) })
+            .collect()
     }
 }
 
-/// Reject records the reader cannot include in its central table, returning the resolved
-/// `(local_header_offset, compressed_size)` pair on acceptance. `by_index_raw` would parse local
-/// headers, initialize data-start caches and seek the archive; do not make directory identity
-/// depend on opening a part a second time. The walk already bounds these fields to their 16-bit
-/// lengths. Reader-rejected metadata leaves identity unknown rather than allowing a retry to
-/// invent duplicates.
-fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], directory_start: u64) -> Option<(u64, u64)> {
+/// Cursor over a central-directory extra-field slice, mirroring `zip 3.0.0`'s `io::Cursor<&[u8]>`
+/// where any short read yields `ZipError::Io(UnexpectedEof)` and stops extra-field parsing without
+/// rejecting the central record.
+struct ExtraCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ExtraCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn has_more(&self) -> bool {
+        self.pos < self.data.len()
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let slice = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn read_u16_le(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    fn read_u64_le(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn remaining(&self) -> &'a [u8] {
+        self.data.get(self.pos..).unwrap_or(&[])
+    }
+
+    fn advance(&mut self, n: usize) -> Option<()> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.data.len() {
+            return None;
+        }
+        self.pos = end;
+        Some(())
+    }
+}
+
+/// Reader-equivalent decoded metadata from a single central-directory record.
+struct CentralRecordMeta {
+    decoded_name: String,
+    local_offset: u64,
+    compressed_size: u64,
+}
+
+/// Inspect and validate one central-directory record in the exact order of `zip 3.0.0`'s
+/// `central_header_to_zip_file_inner` / `parse_extra_field`, returning the decoded name (before
+/// leading-slash trim) and resolved `(local_offset, compressed_size)` on acceptance.
+///
+/// `by_index_raw` would parse local headers, initialize data-start caches and seek the archive;
+/// do not make directory identity depend on opening a part a second time. The walk already bounds
+/// variable fields to their 16-bit lengths.
+///
+/// Mirrors `zip 3.0.0`'s error split: any `ZipError::Io` (short TLV header, truncated payload, or
+/// declared length overrunning the extra field) terminates extra-field parsing while retaining
+/// mutations applied earlier in the loop; any non-I/O rejection (invalid length/flags/tag/CRC/UTF-8
+/// or post-loop AES / local-offset check) rejects the record so a retry cannot invent duplicates.
+fn reader_central_record(header: &[u8], raw_name: &[u8], extra: &[u8], comment: &[u8], directory_start: u64) -> Option<CentralRecordMeta> {
+    let flags_utf8 = u16_at(header, 8)? & 0x800 != 0;
     let mut local = u64::from(u32_at(header, 42)?);
     let mut compressed = u64::from(u32_at(header, 20)?);
     let mut uncompressed = u64::from(u32_at(header, 24)?);
     let mut method = u16_at(header, 10)?;
     let mut aes = false;
-    let mut decoded_comment = None;
-    let mut offset = 0usize;
-    'extras: while offset < extra.len() {
-        let tag = u16_at(extra, offset)?;
-        let len = u16_at(extra, offset + 2)?;
-        offset = offset.checked_add(4)?;
-        let end = offset.checked_add(usize::from(len))?;
-        let field = extra.get(offset..end)?;
+    let mut current_name = raw_name;
+    let mut unicode_name = false;
+    let mut decoded_comment: Option<String> = None;
+
+    let mut cursor = ExtraCursor::new(extra);
+    'extras: while cursor.has_more() {
+        let Some(tag) = cursor.read_u16_le() else { break 'extras };
+        let Some(len) = cursor.read_u16_le() else { break 'extras };
         match tag {
             0x0001 => {
                 // ZIP64 consumes each sentinel field, or all three for len >= 24.
-                let mut at = 0usize;
+                let mut consumed = 0usize;
                 for value in [&mut uncompressed, &mut compressed, &mut local] {
                     if len >= 24 || *value == u64::from(u32::MAX) {
-                        // The reader ignores extra-parser I/O errors, retaining
-                        // any ZIP64 values read before the short read.
-                        let Some(next) = u64_at(extra, offset.checked_add(at)?) else { break 'extras };
+                        // A short read stops extra parsing while retaining values already read.
+                        let Some(next) = cursor.read_u64_le() else { break 'extras };
                         *value = next;
-                        at = at.checked_add(8)?;
+                        consumed = consumed.checked_add(8)?;
                     }
                 }
-                field.get(at..)?;
+                let leftover = usize::from(len).checked_sub(consumed)?;
+                if cursor.advance(leftover).is_none() {
+                    break 'extras;
+                }
             }
-            0x000a => match zip::extra_fields::Ntfs::try_from_reader(&mut Cursor::new(extra.get(offset..)?), len) {
-                Ok(_) => {}
-                Err(zip::result::ZipError::Io(_)) => break,
-                Err(_) => return None,
-            },
+            0x000a => {
+                let mut reader = Cursor::new(cursor.remaining());
+                match zip::extra_fields::Ntfs::try_from_reader(&mut reader, len) {
+                    Ok(_) => cursor.advance(usize::try_from(reader.position()).ok()?)?,
+                    Err(zip::result::ZipError::Io(_)) => break 'extras,
+                    Err(_) => return None,
+                }
+            }
             0x9901 => {
-                if len != 7 || u16_at(field, 2)? != 0x4541 || !matches!(u16_at(field, 0)?, 1 | 2) || !matches!(*field.get(4)?, 1..=3) {
+                // AES checks len == 7 before reading, then reads all 7 bytes before validating.
+                if len != 7 {
+                    return None;
+                }
+                let Some(field) = cursor.take(7) else { break 'extras };
+                let vendor_version = u16_at(field, 0)?;
+                let vendor_id = u16_at(field, 2)?;
+                let aes_mode = *field.get(4)?;
+                let aes_method = u16_at(field, 5)?;
+                if vendor_id != 0x4541 || !matches!(vendor_version, 1 | 2) || !matches!(aes_mode, 1..=3) {
                     return None;
                 }
                 aes = true;
-                method = u16_at(field, 5)?;
+                method = aes_method;
             }
-            0x5455 => match zip::extra_fields::ExtendedTimestamp::try_from_reader(&mut Cursor::new(extra.get(offset..)?), len) {
-                Ok(_) => {}
-                Err(zip::result::ZipError::Io(_)) => break,
-                Err(_) => return None,
-            },
-            0x6375 => {
-                // Unicode Comment checks the current decoded comment, unlike Path,
-                // which checks raw name bytes in decode_zip_name.
-                // Its version and CRC are read before the length is validated;
-                // a short read ends extra parsing without rejecting the record.
-                if extra.get(offset..offset.checked_add(5)?).is_none() {
-                    break;
+            0x5455 => {
+                let mut reader = Cursor::new(cursor.remaining());
+                match zip::extra_fields::ExtendedTimestamp::try_from_reader(&mut reader, len) {
+                    Ok(_) => cursor.advance(usize::try_from(reader.position()).ok()?)?,
+                    Err(zip::result::ZipError::Io(_)) => break 'extras,
+                    Err(_) => return None,
                 }
+            }
+            0x6375 => {
+                // Unicode Comment reads version(1)+CRC(4), checks len >= 5, reads content, then
+                // validates CRC against the current decoded comment and UTF-8.
+                let Some(prefix) = cursor.take(5) else { break 'extras };
+                let crc = u32_at(prefix, 1)?;
+                let content_len = usize::from(len).checked_sub(5)?;
+                let Some(content) = cursor.take(content_len) else { break 'extras };
                 let current = match decoded_comment.take() {
                     Some(current) => current,
-                    None => decode_zip_name(comment, u16_at(header, 8)? & 0x800 != 0, &[])?,
+                    None => decode_zip_bytes(comment, flags_utf8),
                 };
-                if u32_at(field, 1)? != name_crc32(current.as_bytes()) {
+                if crc != name_crc32(current.as_bytes()) {
                     return None;
                 }
-                decoded_comment = Some(std::str::from_utf8(field.get(5..)?).ok()?.to_string());
+                decoded_comment = Some(std::str::from_utf8(content).ok()?.to_string());
             }
-            _ => {}
+            0x7075 => {
+                // Unicode Path reads version(1)+CRC(4), checks len >= 5, reads content, then
+                // validates CRC against the current raw name and UTF-8. Version is unvalidated.
+                let Some(prefix) = cursor.take(5) else { break 'extras };
+                let crc = u32_at(prefix, 1)?;
+                let content_len = usize::from(len).checked_sub(5)?;
+                let Some(content) = cursor.take(content_len) else { break 'extras };
+                if crc != name_crc32(current_name) {
+                    return None;
+                }
+                std::str::from_utf8(content).ok()?;
+                current_name = content;
+                unicode_name = true;
+            }
+            _ => {
+                // Unknown fields skip `len` bytes; overrunning the extra field hits EOF.
+                if cursor.advance(usize::from(len)).is_none() {
+                    break 'extras;
+                }
+            }
         }
-        offset = end;
     }
     // The reader checks the final method after applying AES extra fields and the
     // final ZIP64 local offset before accepting this record into its table.
-    if (method == 99 && !aes) || local >= directory_start { None } else { Some((local, compressed)) }
+    if (method == 99 && !aes) || local >= directory_start {
+        return None;
+    }
+    Some(CentralRecordMeta {
+        decoded_name: decode_zip_bytes(current_name, flags_utf8 || unicode_name),
+        local_offset: local,
+        compressed_size: compressed,
+    })
+}
+
+/// Test helper preserving the single-entry name-decoding entry point for `zip_name_tests`.
+#[cfg(test)]
+fn decode_zip_name(raw: &[u8], utf8: bool, extra: &[u8]) -> Option<String> {
+    let mut header = [0u8; 46];
+    if utf8 {
+        header[8..10].copy_from_slice(&0x0800u16.to_le_bytes());
+    }
+    reader_central_record(&header, raw, extra, &[], 1).map(|record| record.decoded_name)
 }
 
 /// CP437's upper half; ASCII/control bytes in the lower half keep their byte values.
@@ -1089,9 +1181,9 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
         let name = bytes.get(i + 46..i + 46 + name_len)?;
         let extra = bytes.get(i + 46 + name_len..i + 46 + name_len + extra_len)?;
         let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
-        reader_accepts_central_record(bytes.get(i..i + 46)?, extra, comment, cd_off)?;
-        // Validate the name metadata against the reader before trusting this directory record.
-        decoded_names.push(decode_zip_name(name, u16_at(bytes, i + 8)? & 0x800 != 0, extra)?);
+        // Validate record metadata and decode the name in one reader-ordered extra-field pass.
+        let record = reader_central_record(bytes.get(i..i + 46)?, name, extra, comment, cd_off)?;
+        decoded_names.push(record.decoded_name);
         names.push(name);
         i = i.checked_add(46 + name_len + extra_len + comment_len)?;
         bytes.get(..i)?;
@@ -1292,8 +1384,8 @@ fn final_entry_payload_span(bytes: &[u8], dir: &CentralDirectory) -> Option<(usi
         let next = i.checked_add(46 + name_len + extra_len + comment_len)?;
         bytes.get(..next)?;
         if idx + 1 == dir.total {
-            let (local, compressed) = reader_accepts_central_record(header, extra, comment, dir.start)?;
-            return entry_payload_span(bytes, local, compressed, header, name, dir.start);
+            let record = reader_central_record(header, name, extra, comment, dir.start)?;
+            return entry_payload_span(bytes, record.local_offset, record.compressed_size, header, name, dir.start);
         }
         i = next;
     }
