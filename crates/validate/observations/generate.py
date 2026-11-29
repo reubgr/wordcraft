@@ -911,11 +911,13 @@ def reject_mutation(sources, label, case):
     name, mutation, *declared = case
     if not declared or not declared[0]:
         raise ValueError('mutation fixture declares no expected diagnostic: '+label)
-    # A string must occur in the first diagnostic line. A list names the first-line text
-    # first, then further text the whole message must also carry (a later line proving the
+    # A string must equal the first diagnostic line. A list names the exact first line
+    # first, then exact later diagnostic lines the error must also carry (proving the
     # intended check also fired); a fixture whose first line is a definition-time rejection
     # uses this to pin the use-site diagnostic too.
     needed = [declared[0]] if isinstance(declared[0], str) else list(declared[0])
+    if any(not isinstance(item, str) or not item.strip() for item in needed):
+        raise ValueError('mutation fixture declares no expected diagnostic: '+label)
     expected = needed[0]
     changed=dict(sources); changed[name]=mutation(changed[name])
     if changed[name] == sources[name]:
@@ -923,13 +925,15 @@ def reject_mutation(sources, label, case):
     try:
         declarations(changed)
     except ValueError as error:
-        message = str(error).splitlines()[0] if str(error) else ''
+        lines = str(error).splitlines()
+        message = lines[0] if lines else ''
         if not message.strip():
             raise ValueError('mutation has no rejection message: '+label)
-        if expected not in message:
+        if message != expected:
             raise ValueError('mutation rejected for the wrong reason: '+label+': expected '+repr(expected)+', got '+repr(message))
+        later = lines[1:]
         for extra in needed[1:]:
-            if extra not in str(error):
+            if extra not in later:
                 raise ValueError('mutation rejection omits the intended diagnostic: '+label+': expected '+repr(extra)+', got '+repr(str(error)))
         return dict(label=label, message=message)
     raise ValueError('audit accepted mutation: '+label)
@@ -1078,19 +1082,25 @@ def substitution_controls(sources, mutations):
     # drops that context, so the pinned fixture must refuse it as a wrong-reason rejection.
     def helper(source):
         return source + '\nfn unregistered_absence(pkg: &Package, name: &str) -> bool { let _ = package::canonical_entry(pkg, name); false }'
+    scalar_alias_sources = dict(sources)
+    scalar_alias_sources['package.rs'] += '\npub(crate) type ContentTypesScalar = u32;\n'
+    if declarations(scalar_alias_sources) != declarations(sources):
+        raise ValueError('scalar-alias control changed the pristine audit')
     wrong_reason = (
-        ('R18 registry fields added to allowed DTO', 'lib.rs',
+        (sources, 'R18 registry fields added to allowed DTO', 'lib.rs',
          lambda s: s.replace('pub struct Finding {', 'pub struct Finding { ordinary: u32,', 1)),
-        ('attribute macro on definition', 'scan.rs', lambda s: s + '\n#[hidden] fn ordinary() {}'),
-        ('attribute macro on item invocation', 'scan.rs', lambda s: s + '\n#[hidden] fn ordinary() {}'),
-        ('R18 helper alias/value canonical_entry/hidden_lookup', 'lib.rs', helper),
-        ('R18 helper alias/value canonical_entry/package::canonical_entry', 'lib.rs', helper),
+        (scalar_alias_sources, 'R18 registry fields added to allowed DTO', 'lib.rs',
+         lambda s: s.replace('pub struct Finding {', 'pub struct Finding { hidden_registry: package::ContentTypesScalar,', 1)),
+        (sources, 'attribute macro on definition', 'scan.rs', lambda s: s + '\n#[hidden] fn ordinary() {}'),
+        (sources, 'attribute macro on item invocation', 'scan.rs', lambda s: s + '\n#[hidden] fn ordinary() {}'),
+        (sources, 'R18 helper alias/value canonical_entry/hidden_lookup', 'lib.rs', helper),
+        (sources, 'R18 helper alias/value canonical_entry/package::canonical_entry', 'lib.rs', helper),
     )
-    for label, name, substitute in wrong_reason:
+    for base, label, name, substitute in wrong_reason:
         _, _, *declared = mutations[label]
-        try: reject_mutation(sources, label, (name, substitute, *declared))
+        try: reject_mutation(base, label, (name, substitute, *declared))
         except ValueError as error:
-            if 'rejected for the wrong reason' not in str(error):
+            if not str(error).startswith(f'mutation rejected for the wrong reason: {label}: '):
                 raise ValueError('substitution control failed for another reason: '+label+': '+str(error))
         else: raise ValueError('substitution control was accepted as the intended rejection: '+label)
     # An imported alias or local function value that is never called consumes nothing, so the
@@ -1108,16 +1118,29 @@ def substitution_controls(sources, mutations):
 
 
 def reject_mutation_contract(sources, mutations):
-    # The harness itself must refuse an undeclared fixture and a wrong expectation.
+    # The harness itself must refuse an undeclared fixture, a wrong expectation, and
+    # a partial/prefix pin on either the first diagnostic line or a later diagnostic line.
     label='R18 raw slice alias'
     name, mutation, expected = mutations[label]
-    for case, reason in (((name, mutation), 'declares no expected diagnostic'),
-                         ((name, mutation, 'no such diagnostic'), 'wrong reason'),
-                         ((name, mutation, [expected, 'no such later diagnostic']), 'omits the intended diagnostic')):
-        try: reject_mutation(sources, label, case)
+    multi_label='R18 registry fields added to allowed DTO'
+    multi_name, multi_mutation, multi_expected = mutations[multi_label]
+    checks = (
+        (label, (name, mutation), f'mutation fixture declares no expected diagnostic: {label}', True),
+        (label, (name, mutation, ''), f'mutation fixture declares no expected diagnostic: {label}', True),
+        (label, (name, mutation, 'no such diagnostic'), f'mutation rejected for the wrong reason: {label}: ', False),
+        (label, (name, mutation, expected[:-1]), f'mutation rejected for the wrong reason: {label}: ', False),
+        (label, (name, mutation, [expected, 'no such later diagnostic']), f'mutation rejection omits the intended diagnostic: {label}: ', False),
+        (label, (name, mutation, [expected, expected]), f'mutation rejection omits the intended diagnostic: {label}: ', False),
+        (multi_label, (multi_name, multi_mutation, [multi_expected[0], multi_expected[1][:-1]]),
+         f'mutation rejection omits the intended diagnostic: {multi_label}: ', False),
+    )
+    for case_label, case, prefix, exact in checks:
+        try: reject_mutation(sources, case_label, case)
         except ValueError as error:
-            if reason not in str(error): raise ValueError('harness failed for the wrong reason: '+str(error))
-        else: raise ValueError('harness accepted a fixture with '+reason)
+            actual = str(error)
+            ok = (actual == prefix) if exact else actual.startswith(prefix)
+            if not ok: raise ValueError('harness failed for the wrong reason: '+actual)
+        else: raise ValueError('harness accepted a fixture with '+prefix)
     print('rejected: undeclared and wrong-expectation R18 fixtures (harness error)')
 
 
