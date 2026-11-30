@@ -1267,3 +1267,111 @@ fn vml_textbox_edit_preserves_host_paragraph_section_break() {
         assert_eq!(tb_para.props_of_char(0).bold, want_bold, "{cmd}: textbox bold mismatch");
     }
 }
+
+#[test]
+fn vml_textbox_table_span_and_vmerge_edits_replace_root_shape_with_exact_endpoints() {
+    // Thread 4732513791: horizontal span and vertical merge edits in a table inside a VML textbox
+    // must stay in the structural comparison key (even with `formatting: false`) and abort in-place
+    // merge to atomic root shape replacement so Accept All and Reject All recover exact boundaries.
+    let template = vml_shape_template();
+
+    let make_span_doc = |spans: [u32; 2]| -> Document {
+        let mut d = Document::new();
+        let make_cell = |text: &str, span: u32| wordcraft_doc::table::Cell {
+            props: wordcraft_doc::props::CellProps { span, ..Default::default() },
+            blocks: vec![para_block(Paragraph::with_text(text, CharProps::default()))],
+            controls: Default::default(),
+        };
+        let table = wordcraft_doc::table::Table {
+            grid: vec![100.0, 100.0, 100.0],
+            rows: vec![wordcraft_doc::table::Row { cells: vec![make_cell("A", spans[0]), make_cell("B", spans[1])], ..Default::default() }],
+            ..Default::default()
+        };
+        let sid = d.add_part(wordcraft_doc::PartKind::TextBox, vec![Arc::new(Block::Table(table))]);
+        let mut p = Paragraph::new();
+        p.insert_object(0, shape_with_story(&template, sid), &CharProps::default()).unwrap();
+        d.body = vec![para_block(p)];
+        d
+    };
+
+    let make_vmerge_doc = |vmerges: [wordcraft_doc::props::VMerge; 2]| -> Document {
+        let mut d = Document::new();
+        let make_row = |text: &str, vmerge: wordcraft_doc::props::VMerge| wordcraft_doc::table::Row {
+            cells: vec![wordcraft_doc::table::Cell {
+                props: wordcraft_doc::props::CellProps { span: 1, vmerge, ..Default::default() },
+                blocks: vec![para_block(Paragraph::with_text(text, CharProps::default()))],
+                controls: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let table = wordcraft_doc::table::Table {
+            grid: vec![120.0],
+            rows: vec![make_row("Top", vmerges[0]), make_row("", vmerges[1])],
+            ..Default::default()
+        };
+        let sid = d.add_part(wordcraft_doc::PartKind::TextBox, vec![Arc::new(Block::Table(table))]);
+        let mut p = Paragraph::new();
+        p.insert_object(0, shape_with_story(&template, sid), &CharProps::default()).unwrap();
+        d.body = vec![para_block(p)];
+        d
+    };
+
+    let dir = TempTestDir::new("wc-6257-textbox-table-layout");
+
+    // 1. Horizontal spans [1, 2] -> [2, 1] on the same 3-column grid.
+    let span_orig_path = dir.path("span-orig.docx");
+    let span_rev_path = dir.path("span-rev.docx");
+    crate::io::save_path(&span_orig_path, &make_span_doc([1, 2])).unwrap();
+    crate::io::save_path(&span_rev_path, &make_span_doc([2, 1])).unwrap();
+
+    for fmt in [true, false] {
+        let mut s = Session::new(crate::io::open_path(&span_orig_path).unwrap());
+        let res = s.run("review.compare", &json!({ "path": span_rev_path.to_string_lossy(), "formatting": fmt })).unwrap();
+        assert!(res["changes"].as_u64().unwrap() > 0, "formatting={fmt}: span edit [1,2]->[2,1] must be detected: {res}");
+        let shapes = body_shapes(&s.doc);
+        assert_eq!(shapes.len(), 2, "formatting={fmt}: incompatible table span layout must replace root shape: {shapes:?}");
+        assert!(shapes[0].0 && !shapes[0].1 && !shapes[1].0 && shapes[1].1, "formatting={fmt}: expected Del+Ins: {shapes:?}");
+
+        let marked = serde_json::to_vec(&s.doc).unwrap();
+        for (cmd, want_spans) in [("review.acceptAll", vec![2usize, 1]), ("review.rejectAll", vec![1usize, 2])] {
+            let mut resolved = Session::new(serde_json::from_slice(&marked).unwrap());
+            resolved.run(cmd, &json!({})).unwrap();
+            let resolved_shapes = body_shapes(&resolved.doc);
+            assert_eq!(resolved_shapes.len(), 1, "formatting={fmt} {cmd}: {resolved_shapes:?}");
+            let sid = resolved_shapes[0].2.unwrap();
+            let Block::Table(t) = &*resolved.doc.parts.get(&sid).unwrap().blocks[0] else { panic!("expected table") };
+            let got_spans: Vec<usize> = t.rows[0].cells.iter().map(|c| c.span()).collect();
+            assert_eq!(got_spans, want_spans, "formatting={fmt} {cmd}: cell spans mismatch");
+        }
+    }
+
+    // 2. Vertical merge [None, None] -> [Restart, Continue].
+    let vm_orig_path = dir.path("vmerge-orig.docx");
+    let vm_rev_path = dir.path("vmerge-rev.docx");
+    crate::io::save_path(&vm_orig_path, &make_vmerge_doc([wordcraft_doc::props::VMerge::None, wordcraft_doc::props::VMerge::None])).unwrap();
+    crate::io::save_path(&vm_rev_path, &make_vmerge_doc([wordcraft_doc::props::VMerge::Restart, wordcraft_doc::props::VMerge::Continue])).unwrap();
+
+    for fmt in [true, false] {
+        let mut s = Session::new(crate::io::open_path(&vm_orig_path).unwrap());
+        let res = s.run("review.compare", &json!({ "path": vm_rev_path.to_string_lossy(), "formatting": fmt })).unwrap();
+        assert!(res["changes"].as_u64().unwrap() > 0, "formatting={fmt}: vmerge edit must be detected: {res}");
+        let shapes = body_shapes(&s.doc);
+        assert_eq!(shapes.len(), 2, "formatting={fmt}: incompatible vmerge layout must replace root shape: {shapes:?}");
+        assert!(shapes[0].0 && !shapes[0].1 && !shapes[1].0 && shapes[1].1, "formatting={fmt}: expected Del+Ins: {shapes:?}");
+
+        let marked = serde_json::to_vec(&s.doc).unwrap();
+        for (cmd, want_vmerges) in [
+            ("review.acceptAll", vec![wordcraft_doc::props::VMerge::Restart, wordcraft_doc::props::VMerge::Continue]),
+            ("review.rejectAll", vec![wordcraft_doc::props::VMerge::None, wordcraft_doc::props::VMerge::None]),
+        ] {
+            let mut resolved = Session::new(serde_json::from_slice(&marked).unwrap());
+            resolved.run(cmd, &json!({})).unwrap();
+            let resolved_shapes = body_shapes(&resolved.doc);
+            assert_eq!(resolved_shapes.len(), 1, "formatting={fmt} {cmd}: {resolved_shapes:?}");
+            let sid = resolved_shapes[0].2.unwrap();
+            let Block::Table(t) = &*resolved.doc.parts.get(&sid).unwrap().blocks[0] else { panic!("expected table") };
+            let got_vmerges: Vec<_> = t.rows.iter().map(|r| r.cells[0].props.vmerge).collect();
+            assert_eq!(got_vmerges, want_vmerges, "formatting={fmt} {cmd}: cell vmerge mismatch");
+        }
+    }
+}

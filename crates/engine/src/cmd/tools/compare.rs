@@ -1403,8 +1403,15 @@ fn remap_note_refs(b: &Block, map: &std::collections::HashMap<u32, u32>, depth: 
     }
 }
 
-/// Emit a matched (`Op::Same`) table pair into `out`. Layout-only or media-identical matches keep
-/// the revised table as on `main`; tables with media differences are diffed cell by cell when
+/// Emit a matched (`Op::Same`) table pair into `out`.
+///
+/// Inside an active VML textbox merge (`ctx.textbox_depth > 0`), any non-identical table pair is
+/// either diffed cell by cell when structurally compatible and within
+/// [`wordcraft_doc::table::MAX_TABLE_DEPTH`], or aborts the root shape transaction so the root VML
+/// shape is replaced atomically instead of committing an unmarked layout edit.
+///
+/// At top level (`ctx.textbox_depth == 0`), layout-only or media-identical matches keep the
+/// revised table as on `main`; tables with media differences are diffed cell by cell when
 /// compatible and within [`wordcraft_doc::table::MAX_TABLE_DEPTH`], or otherwise preserve the
 /// original table and its media and record a `"tables"` fallback in `notHonoured` without
 /// emitting duplicate table shells.
@@ -1416,6 +1423,18 @@ fn diff_matched_table(
     depth: usize,
     out: &mut Vec<Arc<Block>>,
 ) {
+    if ctx.textbox_depth > 0 {
+        if ta == tb {
+            if let Some(x) = b.or(a) {
+                out.push(x.clone());
+            }
+        } else if depth < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx) {
+            out.push(Arc::new(Block::Table(diff_table(doc, ta, tb, ctx, depth))));
+        } else {
+            ctx.tx_aborted = true;
+        }
+        return;
+    }
     if ta == tb || table_media_keys(ta) == table_media_keys(tb) {
         if let Some(x) = b.or(a) {
             out.push(x.clone());
@@ -1522,13 +1541,22 @@ fn diff_table(
     t.props = strip_table_props(&t.props);
     t.props.fmt_change = record_prop_change(doc, ctx, strip_table_props(&a.props), &t.props);
     for (ra, rb) in a.rows.iter().zip(&mut t.rows) {
+        if ctx.tx_aborted {
+            return t;
+        }
         rb.props = strip_row_props(&rb.props);
         rb.props.fmt_change = record_prop_change(doc, ctx, strip_row_props(&ra.props), &rb.props);
         for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
+            if ctx.tx_aborted {
+                return t;
+            }
             cb.props.fmt_change = None;
             cb.props.fmt_change = record_cell_change(doc, ctx, &ca.props, &cb.props);
             if ca.blocks != cb.blocks {
                 cb.blocks = diff_blocks(doc, &ca.blocks, &cb.blocks, ctx, depth + 1);
+                if ctx.tx_aborted {
+                    return t;
+                }
                 if cb.blocks.is_empty() {
                     cb.blocks.push(para_block(Paragraph::new()));
                 }
@@ -1966,9 +1994,30 @@ enum PartKey {
     Opaque(u32),
 }
 
+struct TableCellKey {
+    span: usize,
+    vmerge: wordcraft_doc::props::VMerge,
+    controls: wordcraft_doc::control::ControlWrap,
+    picture: Option<Box<wordcraft_doc::props::CellPicture>>,
+    blocks: Vec<BlockKey>,
+}
+
+struct TableRowKey {
+    grid_before: u32,
+    grid_after: u32,
+    controls: wordcraft_doc::control::ControlWrap,
+    cells: Vec<TableCellKey>,
+}
+
+struct TableBlockKey {
+    controls: wordcraft_doc::control::ControlWrap,
+    rows: Vec<TableRowKey>,
+    fmt: Option<TableFmtKey>,
+}
+
 enum BlockKey {
     Para { text: String, objects: Vec<ObjKey>, fmt: Option<Box<ParaFmtKey>> },
-    Table { cells: Vec<Vec<Vec<BlockKey>>>, fmt: Option<Box<TableFmtKey>> },
+    Table(Box<TableBlockKey>),
     RawTable(Box<wordcraft_doc::table::Table>),
 }
 
@@ -2007,12 +2056,23 @@ fn block_key_eq(a: &BlockKey, b: &BlockKey, seen: &mut std::collections::HashMap
         (BlockKey::Para { text: ta, objects: oa, fmt: fa }, BlockKey::Para { text: tb, objects: ob, fmt: fb }) => {
             ta == tb && fa == fb && oa.len() == ob.len() && oa.iter().zip(ob).all(|(x, y)| obj_key_eq(x, y, seen))
         }
-        (BlockKey::Table { cells: ca, fmt: fa }, BlockKey::Table { cells: cb, fmt: fb }) => {
-            fa == fb
-                && ca.len() == cb.len()
-                && ca.iter().zip(cb).all(|(ra, rb)| {
-                    ra.len() == rb.len()
-                        && ra.iter().zip(rb).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(ba, bb)| block_key_eq(ba, bb, seen)))
+        (BlockKey::Table(ta), BlockKey::Table(tb)) => {
+            ta.controls == tb.controls
+                && ta.fmt == tb.fmt
+                && ta.rows.len() == tb.rows.len()
+                && ta.rows.iter().zip(&tb.rows).all(|(ra, rb)| {
+                    ra.grid_before == rb.grid_before
+                        && ra.grid_after == rb.grid_after
+                        && ra.controls == rb.controls
+                        && ra.cells.len() == rb.cells.len()
+                        && ra.cells.iter().zip(&rb.cells).all(|(ca, cb)| {
+                            ca.span == cb.span
+                                && ca.vmerge == cb.vmerge
+                                && ca.controls == cb.controls
+                                && ca.picture == cb.picture
+                                && ca.blocks.len() == cb.blocks.len()
+                                && ca.blocks.iter().zip(&cb.blocks).all(|(ba, bb)| block_key_eq(ba, bb, seen))
+                        })
                 })
         }
         (BlockKey::RawTable(ta), BlockKey::RawTable(tb)) => ta == tb,
@@ -2123,14 +2183,30 @@ impl KeyBuilder {
                 let fmt = self.track_fmt.then(|| Box::new(para_formatting_key(p)));
                 BlockKey::Para { text: p.text.clone(), objects, fmt }
             }
-            Block::Table(t) if table_depth < wordcraft_doc::table::MAX_TABLE_DEPTH => BlockKey::Table {
-                cells: t
+            Block::Table(t) if table_depth < wordcraft_doc::table::MAX_TABLE_DEPTH => BlockKey::Table(Box::new(TableBlockKey {
+                controls: t.controls.clone(),
+                rows: t
                     .rows
                     .iter()
-                    .map(|r| r.cells.iter().map(|c| c.blocks.iter().map(|cb| self.block_key(parts, cb, depth, table_depth + 1)).collect()).collect())
+                    .map(|r| TableRowKey {
+                        grid_before: r.props.grid_before,
+                        grid_after: r.props.grid_after,
+                        controls: r.controls.clone(),
+                        cells: r
+                            .cells
+                            .iter()
+                            .map(|c| TableCellKey {
+                                span: c.span(),
+                                vmerge: c.props.vmerge,
+                                controls: c.controls.clone(),
+                                picture: c.props.picture.clone(),
+                                blocks: c.blocks.iter().map(|cb| self.block_key(parts, cb, depth, table_depth + 1)).collect(),
+                            })
+                            .collect(),
+                    })
                     .collect(),
-                fmt: self.track_fmt.then(|| Box::new(table_formatting_key(t))),
-            },
+                fmt: self.track_fmt.then(|| table_formatting_key(t)),
+            })),
             Block::Table(t) => BlockKey::RawTable(Box::new(t.clone())),
         }
     }
