@@ -1192,8 +1192,8 @@ impl FooterWalks {
             rules: "-";
             collections: "field.done*2";
             scope: "memo lookup and insert keyed by directory start and count, one insert per budget-charged walk";
-            loss: "a refused walk (budget spent), or a cached rejected walk, which is never reused";
-            fallback: "a refused charge reports the footer unanchored so the scan records incomplete coverage; a cached rejection is charged again and, when the charge succeeds, verified afresh under the new footer's upper bound, returning that result";
+            loss: "a refused walk (charge exceeds remaining budget, marking the scan spent), or a cached rejected walk, which is never reused";
+            fallback: "a refused charge marks the scan spent (leaving remaining budget available for smaller charges) and returns Footer::Unanchored, with the incomplete-coverage note emitted only on an unresolved scan's normal exit; a cached rejection is charged again and, when the charge succeeds, verified afresh under the new footer's upper bound, returning that result";
             package_loss: "independent";
         }
 
@@ -1519,8 +1519,8 @@ fn standalone_trailing(bytes: &[u8], footer: usize, limits: crate::Limits, walks
         rules: "-";
         collections: "-";
         scope: "one copy of the proven trailing archive, bounded by the input, with a zeroed comment length";
-        loss: "an unverified footer, a directory larger than the entry budget, an exhausted walk budget, or a proven-footer view that does not certify";
-        fallback: "the ordinary whole-slice loader decides whether the slice qualifies and can certify it; this happens on budget refusal, on unsuccessful footer verification, and when the proven-footer view does not certify, so certification is either view certifying and is withheld only when both withhold";
+        loss: "a zero-length comment (short-circuiting past the bounded view), a refused walk-budget charge, an unverified footer, an exhausted trailing-load allowance, or a proven-footer view that does not certify; directories exceeding the entry limit are skipped earlier in check_concatenated_archives via archive_count_at before either load runs";
+        fallback: "a zero-length comment short-circuits directly to the whole-slice load (which is how a clean second slice with an empty comment certifies), and a refused walk-budget charge, unverified footer, or non-certifying bounded view likewise falls through to the whole-slice load; both the bounded-view and whole-slice loads require remaining trailing-load allowance (FooterWalks::load), so certification is either permitted load certifying, while a refused load returns None, sets spent, and leaves an unresolved boundary incomplete";
         package_loss: "independent";
     }
 
