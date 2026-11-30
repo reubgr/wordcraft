@@ -1266,8 +1266,8 @@ fn verify_footer(bytes: &[u8], footer: usize, limit: usize) -> Footer {
         rules: "-";
         collections: "type.Vec*2";
         scope: "entry-budgeted central records of one candidate footer";
-        loss: "a directory larger than the entry budget, or records that do not describe the preceding bytes";
-        fallback: "reject the footer, or leave it undecided so the caller records incomplete coverage";
+        loss: "an invalid or ZIP32-inconsistent footer, a directory larger than the entry budget (screened earlier by both production callers), or records that do not prove an archive spanning byte zero to the directory";
+        fallback: "an invalid or ZIP32-inconsistent footer returns Footer::Rejected; otherwise an over-limit count returns Footer::Undecided without a walk (though FooterWalks::footer returns Footer::Undecided itself and check_concatenated_archives skips over-limit trailing candidates before reaching verify_footer); in the walk, a failing record returns Footer::Rejected, and after the walk unrejected records that fail to prove the archive's extent return Footer::Unanchored; any non-Verified outcome supplies no verified anchor, and whether incomplete coverage is reported is the scan's own decision (its Undecided arm sets unresolved only for a nonzero in-bounds comment, and the incomplete-coverage note is emitted only on an unresolved scan's normal exit without certification)";
         package_loss: "independent";
     }
 
