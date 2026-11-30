@@ -1466,6 +1466,12 @@ fn strip_cell_props(c: &wordcraft_doc::props::CellProps) -> wordcraft_doc::props
     wordcraft_doc::props::CellProps { fmt_change: None, span: 0, vmerge: wordcraft_doc::props::VMerge::None, ..c.clone() }
 }
 
+/// Strip revision bookkeeping and header/footer part references from section properties for
+/// formatting comparison (matching `fmt_revisions::strip_section`).
+fn strip_section_props(s: &wordcraft_doc::section::SectionProps) -> wordcraft_doc::section::SectionProps {
+    wordcraft_doc::section::SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
+}
+
 /// Build a formatting [`wordcraft_doc::props::PropChange`] when formatting tracking is active and
 /// `old` differs from `new`.
 fn fmt_prop_change<T: PartialEq>(doc: &mut Document, ctx: &DiffCtx<'_>, old: T, new: &T) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
@@ -2566,6 +2572,25 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         CharProps { ins: None, del: None, fmt_change: None, ..b.mark.clone() }
     };
     p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
+    // Preserve any section break on the paragraph (clearing foreign revision metadata and keeping
+    // original header/footer part IDs, since headers/footers from `revised` are not adopted into
+    // `doc.parts`). When both sides carry section properties, record a formatting change if their
+    // section formatting differs so Accept All / Reject All restore exact endpoints.
+    p.section = match (a.section.as_deref(), b.section.as_deref()) {
+        (Some(sa), _) if plain_revised => Some(Box::new(wordcraft_doc::section::SectionProps { fmt_change: None, ..sa.clone() })),
+        (Some(sa), Some(sb)) => {
+            let mut sec = wordcraft_doc::section::SectionProps { fmt_change: None, headers: sa.headers, footers: sa.footers, ..sb.clone() };
+            sec.fmt_change = fmt_prop_change(doc, ctx, strip_section_props(sa), &strip_section_props(&sec));
+            Some(Box::new(sec))
+        }
+        (None, Some(sb)) => Some(Box::new(wordcraft_doc::section::SectionProps {
+            fmt_change: None,
+            headers: Default::default(),
+            footers: Default::default(),
+            ..sb.clone()
+        })),
+        (Some(_), None) | (None, None) => None,
+    };
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);

@@ -1189,3 +1189,81 @@ fn nested_text_diff_budget_decline_aborts_root_vml_merge() {
     assert_eq!(merged_top.len(), 1, "sufficient cell budget must merge in place: {merged_top:?}");
     assert!(!merged_top[0].0 && !merged_top[0].1);
 }
+
+#[test]
+fn vml_textbox_edit_preserves_host_paragraph_section_break() {
+    // Thread 4732513785: a bold-only edit inside a VML textbox sends the host paragraph through
+    // `word_diff`; if that paragraph ends a section, the rebuilt paragraph must preserve its
+    // section break and properties across both Accept All and Reject All.
+    let template = vml_shape_template();
+    let mut sect = wordcraft_doc::section::SectionProps::default();
+    sect.landscape = true;
+    sect.columns.count = 2;
+    let make_doc = |bold: Option<bool>, section: &wordcraft_doc::section::SectionProps| -> Document {
+        let mut d = Document::new();
+        let props = CharProps { bold, ..Default::default() };
+        let sid = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Status", props))]);
+        let mut host = Paragraph::new();
+        host.insert_object(0, shape_with_story(&template, sid), &CharProps::default()).unwrap();
+        host.section = Some(Box::new(section.clone()));
+        d.body = vec![para_block(host), para_block(Paragraph::with_text("Section two.", CharProps::default()))];
+        d
+    };
+
+    let dir = TempTestDir::new("wc-6257-host-section");
+    let orig_path = dir.path("orig.docx");
+    let rev_path = dir.path("rev.docx");
+    crate::io::save_path(&orig_path, &make_doc(None, &sect)).unwrap();
+    crate::io::save_path(&rev_path, &make_doc(Some(true), &sect)).unwrap();
+
+    let expected_orig_sect = crate::io::open_path(&orig_path).unwrap().body[0].as_para().unwrap().section.clone().expect("orig section");
+    let expected_rev_sect = crate::io::open_path(&rev_path).unwrap().body[0].as_para().unwrap().section.clone().expect("rev section");
+    assert_eq!(expected_orig_sect, expected_rev_sect);
+
+    let mut s = Session::new(crate::io::open_path(&orig_path).unwrap());
+    let res = s.run("review.compare", &json!({ "path": rev_path.to_string_lossy(), "formatting": true })).unwrap();
+    assert!(res["changes"].as_u64().unwrap() > 0, "bold-only edit inside textbox must record a change: {res}");
+    assert_eq!(body_shapes(&s.doc).len(), 1, "host textbox edit should stay in place");
+    assert_eq!(
+        s.doc.body[0].as_para().unwrap().section.as_ref(),
+        Some(&expected_orig_sect),
+        "rebuilt host paragraph must preserve its section break",
+    );
+
+    let out_bytes = wordcraft_docx::write(&s.doc).unwrap();
+    for (cmd, want_bold) in [("review.acceptAll", Some(true)), ("review.rejectAll", None)] {
+        let mut reopened = Session::new(wordcraft_docx::read(&out_bytes).unwrap());
+        reopened.run(cmd, &json!({})).unwrap();
+        let host = reopened.doc.body[0].as_para().unwrap();
+        assert_eq!(host.section.as_ref(), Some(&expected_orig_sect), "{cmd}: section break must survive");
+        assert_eq!(reopened.doc.sections().len(), 2, "{cmd}: document must still have two sections");
+        assert_eq!(reopened.doc.body[1].as_para().unwrap().plain_text(), "Section two.", "{cmd}");
+        let sid = body_shapes(&reopened.doc)[0].2.expect("textbox story");
+        let tb_para = reopened.doc.parts.get(&sid).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(tb_para.plain_text(), "Status", "{cmd}");
+        assert_eq!(tb_para.props_of_char(0).bold, want_bold, "{cmd}: textbox bold mismatch");
+    }
+
+    // Companion: when section formatting ALSO changes alongside the textbox edit, Accept All keeps
+    // the revised section formatting and Reject All restores the original section formatting.
+    let mut rev_sect = sect.clone();
+    rev_sect.landscape = false;
+    rev_sect.columns.count = 3;
+    let rev_sect_path = dir.path("rev-sect.docx");
+    crate::io::save_path(&rev_sect_path, &make_doc(Some(true), &rev_sect)).unwrap();
+
+    let mut s2 = Session::new(crate::io::open_path(&orig_path).unwrap());
+    let res2 = s2.run("review.compare", &json!({ "path": rev_sect_path.to_string_lossy(), "formatting": true })).unwrap();
+    assert!(res2["changes"].as_u64().unwrap() > 0);
+    let out_bytes2 = wordcraft_docx::write(&s2.doc).unwrap();
+    for (cmd, want_landscape, want_cols, want_bold) in [("review.acceptAll", false, 3, Some(true)), ("review.rejectAll", true, 2, None)] {
+        let mut reopened = Session::new(wordcraft_docx::read(&out_bytes2).unwrap());
+        reopened.run(cmd, &json!({})).unwrap();
+        let sec = reopened.doc.body[0].as_para().unwrap().section.as_deref().expect("section must survive");
+        assert_eq!(sec.landscape, want_landscape, "{cmd}: landscape mismatch");
+        assert_eq!(sec.columns.count, want_cols, "{cmd}: columns mismatch");
+        let sid = body_shapes(&reopened.doc)[0].2.expect("textbox story");
+        let tb_para = reopened.doc.parts.get(&sid).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(tb_para.props_of_char(0).bold, want_bold, "{cmd}: textbox bold mismatch");
+    }
+}
