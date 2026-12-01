@@ -831,17 +831,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
     let main_ambiguous = package_rels_collapsed
         || competing_targets(rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")), is_office_document_relationship);
-    let main_loss = match (package_rels_collapsed, main_ambiguous) {
-        (true, _) => Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined"),
-        (false, true) => Some(
-            "ambiguous officeDocument selection for the package: distinct official targets compete; owner-dependent document checks were skipped",
-        ),
-        (false, false) => None,
-    };
-    if let Some(note) = main_loss {
-        acc.note(note.to_string());
-        acc.set_incomplete();
-    }
+    note_main_ambiguity(package_rels_collapsed, main_ambiguous, acc);
     let main = rels
         .iter()
         .filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels"))
@@ -866,21 +856,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         Resolution::One(name) => Some(name.as_str()),
         Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
     };
-    let glossary = if main_ambiguous {
-        Resolution::Unknown("package main is ambiguous")
-    } else {
-        glossary_part(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable && !directory_truncated)
-    };
+    let glossary =
+        load_glossary(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable && !directory_truncated, main_ambiguous, acc);
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
-    if let Resolution::Ambiguous(reason) = &glossary {
-        acc.note(format!("ambiguous glossaryDocument selection: {reason}; owner-dependent document checks were skipped"));
-        acc.set_incomplete();
-    } else if let Resolution::Unknown(reason) = &glossary {
-        acc.note(format!(
-            "unknown glossaryDocument selection: {reason}; no owner was established by selection; independently typed roots remain checkable"
-        ));
-        acc.set_incomplete();
-    }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
     let reachable = reachability(&rels, main_name);
     let reachable_trimmed = build_reachable_trimmed(&reachable);
@@ -916,6 +894,46 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         identity_incomplete: unknown_unreadable,
         directory_truncated,
     })
+}
+
+fn note_main_ambiguity(package_rels_collapsed: bool, main_ambiguous: bool, acc: &mut Acc) {
+    let main_loss = match (package_rels_collapsed, main_ambiguous) {
+        (true, _) => Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined"),
+        (false, true) => Some(
+            "ambiguous officeDocument selection for the package: distinct official targets compete; owner-dependent document checks were skipped",
+        ),
+        (false, false) => None,
+    };
+    if let Some(note) = main_loss {
+        acc.note(note.to_string());
+        acc.set_incomplete();
+    }
+}
+
+fn load_glossary(
+    entries: &[Entry],
+    content_types: &ContentTypes,
+    rels: &[RelsPart],
+    main_name: Option<&str>,
+    entries_complete: bool,
+    main_ambiguous: bool,
+    acc: &mut Acc,
+) -> Resolution<String> {
+    let glossary = if main_ambiguous {
+        Resolution::Unknown("package main is ambiguous")
+    } else {
+        glossary_part(entries, content_types, rels, main_name, entries_complete)
+    };
+    if let Resolution::Ambiguous(reason) = &glossary {
+        acc.note(format!("ambiguous glossaryDocument selection: {reason}; owner-dependent document checks were skipped"));
+        acc.set_incomplete();
+    } else if let Resolution::Unknown(reason) = &glossary {
+        acc.note(format!(
+            "unknown glossaryDocument selection: {reason}; no owner was established by selection; independently typed roots remain checkable"
+        ));
+        acc.set_incomplete();
+    }
+    glossary
 }
 
 impl Package {
