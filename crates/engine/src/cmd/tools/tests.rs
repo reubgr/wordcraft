@@ -1,6 +1,7 @@
 use super::*;
 
 mod compare_stage0;
+mod compare_textbox_marks;
 
 #[test]
 fn compare_marks_changes() {

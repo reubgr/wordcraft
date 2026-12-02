@@ -41,6 +41,9 @@ struct DiffCtx<'a> {
     table_fallbacks: &'a mut usize,
     changes: usize,
     plain_revised: bool,
+    /// `(part_id, rev)` pairs already propagated into `PartKind::TextBox` stories (cycle guard +
+    /// linear work bound across the whole compare).
+    marked_text_boxes: std::collections::HashSet<(u32, u32)>,
 }
 
 /// Changed paragraphs longer than this (in characters) are compared word by word even at
@@ -134,6 +137,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             table_fallbacks: &mut table_fallbacks,
             changes: 0,
             plain_revised,
+            marked_text_boxes: std::collections::HashSet::new(),
         };
         let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0);
         if compare_notes {
@@ -258,15 +262,13 @@ fn diff_notes(
             part.blocks = note_out;
         }
     }
+    let ins = ctx.ins;
     for &new_id in &notes.inserted {
-        if let Some(part) = doc.parts.get_mut(&new_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins)))).collect();
-        }
+        mark_part_blocks(doc, new_id, ins, &|c| c.ins = Some(ins), ctx);
     }
+    let del = ctx.del;
     for &orig_id in &notes.deleted {
-        if let Some(part) = doc.parts.get_mut(&orig_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del)))).collect();
-        }
+        mark_part_blocks(doc, orig_id, del, &|c| c.del = Some(del), ctx);
     }
 }
 
@@ -443,10 +445,12 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
                         _ => {
                             if let Some(x) = a {
-                                out.push(Arc::new(mark_block(x, &|c| c.del = Some(ctx.del))));
+                                let del = ctx.del;
+                                out.push(Arc::new(mark_block(doc, x, del, &|c| c.del = Some(del), ctx)));
                             }
                             if let Some(x) = b {
-                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins))));
+                                let ins = ctx.ins;
+                                out.push(Arc::new(mark_block(doc, x, ins, &|c| c.ins = Some(ins), ctx)));
                             }
                         }
                     }
@@ -1613,11 +1617,10 @@ fn block_text(b: &Block, depth: usize) -> String {
     }
 }
 
-/// Returns a copy of `b` with all text runs and paragraph marks across all nested table cells
-/// updated by `f` iteratively, without recursion or depth truncation.
-fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
-    let mut out = b.clone();
-    let mut todo = vec![&mut out];
+/// Marks all text runs and paragraph marks across `b` (and any nested table cells) in place using
+/// `f`, pushing every directly referenced text-box story ID into `text_boxes`.
+fn mark_block_in_place(b: &mut Block, f: &dyn Fn(&mut CharProps), text_boxes: &mut Vec<u32>) {
+    let mut todo = vec![b];
     while let Some(blk) = todo.pop() {
         match blk {
             Block::Para(p) => {
@@ -1625,6 +1628,9 @@ fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
                 let _ = p.format(0, len, f);
                 f(&mut p.mark);
                 p.touch();
+                for o in &p.objects {
+                    text_boxes.extend(o.text_boxes());
+                }
             }
             Block::Table(t) => {
                 for c in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
@@ -1633,7 +1639,62 @@ fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
             }
         }
     }
+}
+
+/// Propagates revision mark `f` (identified by `rev`) into every `PartKind::TextBox` story
+/// reachable from `todo`, walking nested text boxes, groups, and tables inside boxes iteratively
+/// with a cycle guard (`marked`). Each reachable story is visited at most once per `rev`, keeping
+/// total work linear in the size of the marked stories.
+fn mark_text_boxes(doc: &mut Document, mut todo: Vec<u32>, rev: u32, f: &dyn Fn(&mut CharProps), marked: &mut std::collections::HashSet<(u32, u32)>) {
+    while let Some(id) = todo.pop() {
+        if !marked.insert((id, rev)) {
+            continue;
+        }
+        let Some(part) = doc.parts.get_mut(&id).filter(|p| p.kind == wordcraft_doc::PartKind::TextBox) else {
+            continue;
+        };
+        for b in &mut part.blocks {
+            mark_block_in_place(Arc::make_mut(b), f, &mut todo);
+        }
+    }
+}
+
+/// Marks all blocks in `doc.parts[&part_id]` using `f` and propagates the same revision mark into
+/// any reachable `PartKind::TextBox` stories.
+fn mark_part_blocks(doc: &mut Document, part_id: u32, rev: u32, f: &dyn Fn(&mut CharProps), ctx: &mut DiffCtx<'_>) {
+    let mut text_boxes = Vec::new();
+    if let Some(part) = doc.parts.get_mut(&part_id) {
+        for b in &mut part.blocks {
+            mark_block_in_place(Arc::make_mut(b), f, &mut text_boxes);
+        }
+    }
+    if !text_boxes.is_empty() {
+        mark_text_boxes(doc, text_boxes, rev, f, &mut ctx.marked_text_boxes);
+    }
+}
+
+/// Returns a copy of `b` with all text runs and paragraph marks across all nested table cells
+/// updated by `f` iteratively, without recursion or depth truncation, and propagates the same
+/// revision mark into all reachable `PartKind::TextBox` stories in `doc`.
+fn mark_block(doc: &mut Document, b: &Block, rev: u32, f: &dyn Fn(&mut CharProps), ctx: &mut DiffCtx<'_>) -> Block {
+    let mut out = b.clone();
+    let mut text_boxes = Vec::new();
+    mark_block_in_place(&mut out, f, &mut text_boxes);
+    if !text_boxes.is_empty() {
+        mark_text_boxes(doc, text_boxes, rev, f, &mut ctx.marked_text_boxes);
+    }
     out
+}
+
+/// Propagates revision mark `f` into any `PartKind::TextBox` stories reachable from `tok` when
+/// `tok` is an inline object token deleted or inserted by `word_diff`.
+fn mark_tok_text_boxes(doc: &mut Document, tok: Option<&Tok<'_>>, rev: u32, f: &dyn Fn(&mut CharProps), ctx: &mut DiffCtx<'_>) {
+    if let Some(Tok::Obj(o, _)) = tok {
+        let text_boxes = o.text_boxes();
+        if !text_boxes.is_empty() {
+            mark_text_boxes(doc, text_boxes, rev, f, &mut ctx.marked_text_boxes);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2081,13 +2142,19 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 j += 1;
             }
             Op::Del => {
-                let props = output_props(&mut a_props, ta.get(i), &fallback);
-                put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
+                let tok = ta.get(i);
+                let props = output_props(&mut a_props, tok, &fallback);
+                let del = ctx.del;
+                put(&mut p, tok, &CharProps { del: Some(del), ..props });
+                mark_tok_text_boxes(doc, tok, del, &|c| c.del = Some(del), ctx);
                 i += 1;
             }
             Op::Ins => {
-                let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
-                put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
+                let tok = tb.get(j);
+                let props = tok.map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
+                let ins = ctx.ins;
+                put(&mut p, tok, &CharProps { ins: Some(ins), ..props });
+                mark_tok_text_boxes(doc, tok, ins, &|c| c.ins = Some(ins), ctx);
                 j += 1;
             }
         }
