@@ -388,6 +388,8 @@ pub(crate) struct RelsPart {
     pub incomplete: bool,
     /// Declaration or XML parse budgets truncated this relationships part.
     pub truncated: bool,
+    /// The relationships body could not be read or decoded, so none of its declarations were examined.
+    pub unreadable: bool,
     /// A negative package-wide target lookup requires a well-formed OPC container with no lost declarations.
     pub inventory_complete: bool,
 }
@@ -2310,7 +2312,14 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
             // An unreadable declaration source disables relationship-dependent joins too.
             acc.note(format!("{} declarations could not be read; dependent absence checks were skipped", e.name));
             acc.set_incomplete();
-            rels.push(RelsPart { name: e.name.clone(), rels: Vec::new(), incomplete: true, truncated: false, inventory_complete: false });
+            rels.push(RelsPart {
+                name: e.name.clone(),
+                rels: Vec::new(),
+                incomplete: true,
+                truncated: false,
+                unreadable: true,
+                inventory_complete: false,
+            });
             continue;
         };
         let mut guard = ParseGuard::new(limits.events, limits.depth);
@@ -2332,7 +2341,14 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
             acc.note(format!("{} declarations were not fully examined; dependent absence checks were skipped", e.name));
             acc.set_incomplete();
         }
-        rels.push(RelsPart { name: e.name.clone(), rels: parsed, incomplete: !complete, truncated: c || guard.exhausted(), inventory_complete });
+        rels.push(RelsPart {
+            name: e.name.clone(),
+            rels: parsed,
+            incomplete: !complete,
+            truncated: c || guard.exhausted(),
+            unreadable: false,
+            inventory_complete,
+        });
     }
     rels
 }
@@ -2563,7 +2579,7 @@ fn reachability(
     while let Some(index) = pending.pop() {
         let rp = &rels[index];
         let rp_lower = rp.name.to_ascii_lowercase();
-        if rp.truncated || in_suffix(&rp_lower) || has_unexamined_dup(&rp_lower) || is_collapsed(&rp_lower) {
+        if rp.truncated || rp.unreadable || in_suffix(&rp_lower) || has_unexamined_dup(&rp_lower) || is_collapsed(&rp_lower) {
             truncated = true;
         }
         for rel in &rp.rels {
@@ -3954,12 +3970,20 @@ mod tests {
         root_rels.push(make_rel("rCx", custom_xml, "word/document.xml"));
 
         let rels = vec![
-            RelsPart { name: "_rels/.rels".to_string(), rels: root_rels, incomplete: false, truncated: false, inventory_complete: true },
+            RelsPart {
+                name: "_rels/.rels".to_string(),
+                rels: root_rels,
+                incomplete: false,
+                truncated: false,
+                unreadable: false,
+                inventory_complete: true,
+            },
             RelsPart {
                 name: "word/_rels/document.xml.rels".to_string(),
                 rels: vec![make_rel("rH1", header, "word/header1.xml"), make_rel("rSelf", office, "")],
                 incomplete: false,
                 truncated: false,
+                unreadable: false,
                 inventory_complete: true,
             },
             RelsPart {
@@ -3967,6 +3991,7 @@ mod tests {
                 rels: vec![make_rel("rH2", header, "word/header2.xml")],
                 incomplete: false,
                 truncated: false,
+                unreadable: false,
                 inventory_complete: true,
             },
             RelsPart {
@@ -3974,6 +3999,7 @@ mod tests {
                 rels: Vec::new(),
                 incomplete: false,
                 truncated: false,
+                unreadable: false,
                 inventory_complete: true,
             },
             RelsPart {
@@ -3981,6 +4007,7 @@ mod tests {
                 rels: Vec::new(),
                 incomplete: false,
                 truncated: false,
+                unreadable: false,
                 inventory_complete: true,
             },
         ];
