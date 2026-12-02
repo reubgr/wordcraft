@@ -1196,8 +1196,7 @@ fn vml_textbox_edit_preserves_host_paragraph_section_break() {
     // `word_diff`; if that paragraph ends a section, the rebuilt paragraph must preserve its
     // section break and properties across both Accept All and Reject All.
     let template = vml_shape_template();
-    let mut sect = wordcraft_doc::section::SectionProps::default();
-    sect.landscape = true;
+    let mut sect = wordcraft_doc::section::SectionProps { landscape: true, ..Default::default() };
     sect.columns.count = 2;
     let make_doc = |bold: Option<bool>, section: &wordcraft_doc::section::SectionProps| -> Document {
         let mut d = Document::new();
@@ -1372,6 +1371,112 @@ fn vml_textbox_table_span_and_vmerge_edits_replace_root_shape_with_exact_endpoin
             let Block::Table(t) = &*resolved.doc.parts.get(&sid).unwrap().blocks[0] else { panic!("expected table") };
             let got_vmerges: Vec<_> = t.rows.iter().map(|r| r.cells[0].props.vmerge).collect();
             assert_eq!(got_vmerges, want_vmerges, "formatting={fmt} {cmd}: cell vmerge mismatch");
+        }
+    }
+}
+
+#[test]
+fn vml_textbox_case_changes_option_honoured() {
+    // Thread 4732513792: with `caseChanges: false`, a case-only edit inside a VML textbox
+    // (`Draft` -> `draft`) must produce equal paragraph object keys (0 changes, no spurious
+    // `word_diff`), while a true text edit (`Draft` -> `Final`) or `caseChanges: true` still
+    // records tracked changes with exact Accept All / Reject All endpoints.
+    let template = vml_shape_template();
+    let make_doc = |host_prefix: &str, tb_text: &str| -> Document {
+        let mut d = Document::new();
+        let sid = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text(tb_text, CharProps::default()))]);
+        let mut host = if host_prefix.is_empty() { Paragraph::new() } else { Paragraph::with_text(host_prefix, CharProps::default()) };
+        let at = host.len();
+        host.insert_object(at, shape_with_story(&template, sid), &CharProps::default()).unwrap();
+        d.body = vec![para_block(host)];
+        d
+    };
+
+    let dir = TempTestDir::new("wc-6257-textbox-case");
+    let orig_path = dir.path("orig.docx");
+    let case_rev_path = dir.path("case-rev.docx");
+    let true_rev_path = dir.path("true-rev.docx");
+    let host_orig_path = dir.path("host-orig.docx");
+    let host_rev_path = dir.path("host-rev.docx");
+    crate::io::save_path(&orig_path, &make_doc("", "Draft")).unwrap();
+    crate::io::save_path(&case_rev_path, &make_doc("", "draft")).unwrap();
+    crate::io::save_path(&true_rev_path, &make_doc("", "Final")).unwrap();
+    crate::io::save_path(&host_orig_path, &make_doc("Alpha ", "Draft")).unwrap();
+    crate::io::save_path(&host_rev_path, &make_doc("Beta ", "draft")).unwrap();
+
+    // 1. Case-only edit inside textbox with `caseChanges: false` -> 0 changes.
+    for fmt in [true, false] {
+        let mut s = Session::new(crate::io::open_path(&orig_path).unwrap());
+        let res = s.run("review.compare", &json!({ "path": case_rev_path.to_string_lossy(), "caseChanges": false, "formatting": fmt })).unwrap();
+        assert_eq!(res["changes"].as_u64().unwrap(), 0, "formatting={fmt}: case-only textbox edit must be ignored: {res}");
+        let shapes = body_shapes(&s.doc);
+        assert_eq!(shapes.len(), 1, "formatting={fmt}: {shapes:?}");
+        assert!(!shapes[0].0 && !shapes[0].1, "formatting={fmt}: shape must not be del/ins");
+        let sid = shapes[0].2.unwrap();
+        let tb_para = s.doc.parts.get(&sid).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(tb_para.plain_text(), "draft", "formatting={fmt}");
+        assert!(tb_para.runs.iter().all(|r| r.props.ins.is_none() && r.props.del.is_none()), "formatting={fmt}: expected no tracked runs");
+    }
+
+    // 2. Case-only edit inside textbox with `caseChanges: true` -> tracked in place with exact endpoints.
+    {
+        let mut s = Session::new(crate::io::open_path(&orig_path).unwrap());
+        let res = s.run("review.compare", &json!({ "path": case_rev_path.to_string_lossy(), "caseChanges": true })).unwrap();
+        assert!(res["changes"].as_u64().unwrap() > 0, "caseChanges=true must track case edit: {res}");
+        let shapes = body_shapes(&s.doc);
+        assert_eq!(shapes.len(), 1, "{shapes:?}");
+        assert!(!shapes[0].0 && !shapes[0].1);
+
+        let marked = serde_json::to_vec(&s.doc).unwrap();
+        for (cmd, want) in [("review.acceptAll", "draft"), ("review.rejectAll", "Draft")] {
+            let mut resolved = Session::new(serde_json::from_slice(&marked).unwrap());
+            resolved.run(cmd, &json!({})).unwrap();
+            let sid = body_shapes(&resolved.doc)[0].2.unwrap();
+            let got = resolved.doc.parts.get(&sid).unwrap().blocks[0].as_para().unwrap().plain_text();
+            assert_eq!(got, want, "caseChanges=true {cmd}");
+        }
+    }
+
+    // 3. True text edit inside textbox with `caseChanges: false` -> still tracked with exact endpoints.
+    {
+        let mut s = Session::new(crate::io::open_path(&orig_path).unwrap());
+        let res = s.run("review.compare", &json!({ "path": true_rev_path.to_string_lossy(), "caseChanges": false })).unwrap();
+        assert!(res["changes"].as_u64().unwrap() > 0, "true text edit must still be tracked with caseChanges=false: {res}");
+        let shapes = body_shapes(&s.doc);
+        assert_eq!(shapes.len(), 1, "{shapes:?}");
+        assert!(!shapes[0].0 && !shapes[0].1);
+
+        let marked = serde_json::to_vec(&s.doc).unwrap();
+        for (cmd, want) in [("review.acceptAll", "Final"), ("review.rejectAll", "Draft")] {
+            let mut resolved = Session::new(serde_json::from_slice(&marked).unwrap());
+            resolved.run(cmd, &json!({})).unwrap();
+            let sid = body_shapes(&resolved.doc)[0].2.unwrap();
+            let got = resolved.doc.parts.get(&sid).unwrap().blocks[0].as_para().unwrap().plain_text();
+            assert_eq!(got, want, "true text edit {cmd}");
+        }
+    }
+
+    // 4. Host paragraph text edit alongside case-only textbox edit with `caseChanges: false`:
+    // `word_diff` must also treat the shape as `Op::Same` instead of diffing its textbox.
+    {
+        let mut s = Session::new(crate::io::open_path(&host_orig_path).unwrap());
+        let res = s.run("review.compare", &json!({ "path": host_rev_path.to_string_lossy(), "caseChanges": false })).unwrap();
+        assert_eq!(res["changes"].as_u64().unwrap(), 1, "only host text edit should count: {res}");
+        let shapes = body_shapes(&s.doc);
+        assert_eq!(shapes.len(), 1, "{shapes:?}");
+        assert!(!shapes[0].0 && !shapes[0].1);
+        let sid = shapes[0].2.unwrap();
+        let tb_para = s.doc.parts.get(&sid).unwrap().blocks[0].as_para().unwrap();
+        assert!(tb_para.runs.iter().all(|r| r.props.ins.is_none() && r.props.del.is_none()), "textbox must not carry revisions");
+
+        let marked = serde_json::to_vec(&s.doc).unwrap();
+        for (cmd, want_host, want_tb) in [("review.acceptAll", "Beta ", "draft"), ("review.rejectAll", "Alpha ", "draft")] {
+            let mut resolved = Session::new(serde_json::from_slice(&marked).unwrap());
+            resolved.run(cmd, &json!({})).unwrap();
+            assert_eq!(resolved.doc.body[0].as_para().unwrap().plain_text(), want_host, "{cmd}: host text");
+            let sid = body_shapes(&resolved.doc)[0].2.unwrap();
+            let got = resolved.doc.parts.get(&sid).unwrap().blocks[0].as_para().unwrap().plain_text();
+            assert_eq!(got, want_tb, "{cmd}: textbox text");
         }
     }
 }

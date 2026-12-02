@@ -2138,12 +2138,13 @@ fn canonicalize_vml_for_key(o: &mut InlineObject) {
 /// expanded at most once per `(story_id, depth)` instead of exponentially per reference path.
 struct KeyBuilder {
     track_fmt: bool,
+    case: bool,
     parts: std::collections::HashMap<(u32, usize), Arc<PartKey>>,
 }
 
 impl KeyBuilder {
-    fn new(track_fmt: bool) -> Self {
-        Self { track_fmt, parts: std::collections::HashMap::new() }
+    fn new(track_fmt: bool, case: bool) -> Self {
+        Self { track_fmt, case, parts: std::collections::HashMap::new() }
     }
 
     fn obj_key(&mut self, parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> ObjKey {
@@ -2181,7 +2182,8 @@ impl KeyBuilder {
             Block::Para(p) => {
                 let objects = p.objects.iter().map(|o| self.obj_key_inner(parts, o, depth)).collect();
                 let fmt = self.track_fmt.then(|| Box::new(para_formatting_key(p)));
-                BlockKey::Para { text: p.text.clone(), objects, fmt }
+                let text = if self.case { p.text.clone() } else { p.text.to_lowercase() };
+                BlockKey::Para { text, objects, fmt }
             }
             Block::Table(t) if table_depth < wordcraft_doc::table::MAX_TABLE_DEPTH => BlockKey::Table(Box::new(TableBlockKey {
                 controls: t.controls.clone(),
@@ -2245,7 +2247,7 @@ fn same_objects(
     if a.objects.len() != b.objects.len() {
         return false;
     }
-    let mut builder = KeyBuilder::new(track_fmt);
+    let mut builder = KeyBuilder::new(track_fmt, opts.case);
     if !a.objects.iter().zip(&b.objects).all(|(x, y)| x == y || builder.obj_key(parts, x) == builder.obj_key(parts, y)) {
         return false;
     }
@@ -2613,7 +2615,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let plain_revised = ctx.plain_revised;
     let (ta, tb) = (tokens(a, chars), tokens(b, chars));
     let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
-    let mut builder = KeyBuilder::new(ctx.opts.formatting && !plain_revised);
+    let mut builder = KeyBuilder::new(ctx.opts.formatting && !plain_revised, ctx.opts.case);
     let (ka, kb): (Vec<_>, Vec<_>) = {
         let mut key = |t: &Tok<'_>| match t {
             Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
