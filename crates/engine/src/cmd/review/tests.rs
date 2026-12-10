@@ -3448,6 +3448,393 @@ fn resolving_linked_move_in_header_or_footer_remaps_saved_body_selection() {
     assert_eq!(s_term.sel, crate::Selection::caret(Pos::body(0, 4)), "saved caret in removed terminal source must clamp to end of Keep");
 }
 
+fn move_pair_revs() -> Vec<wordcraft_doc::Revision> {
+    use wordcraft_doc::{Revision, RevisionKind};
+    vec![
+        Revision {
+            kind: RevisionKind::Delete,
+            author: "Alice".into(),
+            date: "2026-11-29T00:00:00Z".into(),
+            move_name: Some("move1".into()),
+            date_utc: None,
+        },
+        Revision {
+            kind: RevisionKind::Insert,
+            author: "Alice".into(),
+            date: "2026-11-29T00:00:00Z".into(),
+            move_name: Some("move1".into()),
+            date_utc: None,
+        },
+    ]
+}
+
+fn moved_para_with_mark(text: &str, is_from: bool) -> wordcraft_doc::Paragraph {
+    use wordcraft_doc::{CharProps, Paragraph};
+    let mut props = CharProps::default();
+    if is_from {
+        props.del = Some(0);
+    } else {
+        props.ins = Some(1);
+    }
+    let mut p = Paragraph::with_text(text, props.clone());
+    p.mark = props;
+    p
+}
+
+fn table_2x2_with_cell_text() -> wordcraft_doc::Table {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph};
+    let mut tbl = sample_table_2x2();
+    tbl.rows[0].cells[0].blocks[0] = Arc::new(Block::Para(Paragraph::with_text("Cell", CharProps::default())));
+    tbl
+}
+
+struct HfUndoCase<'a> {
+    edit_cmd: &'a str,
+    cmd: &'a str,
+    orig_sel: &'a crate::Selection,
+    resolved_sel: &'a crate::Selection,
+    expected_before: &'a [&'a str],
+    expected_after: &'a [&'a str],
+    tag: &'a str,
+}
+
+fn assert_hf_resolve_undo_redo(build: &impl Fn() -> (Document, u32), case: &HfUndoCase<'_>) {
+    use wordcraft_doc::{Path, Pos, StoryRef};
+    let HfUndoCase { edit_cmd, cmd, orig_sel, resolved_sel, expected_before, expected_after, tag } = *case;
+
+    // Path A: resolve -> undo -> closeHeader -> redo -> closeHeader.
+    let (doc, part_id) = build();
+    let mut s = Session::new(doc);
+    s.sel = orig_sel.clone();
+    s.run(edit_cmd, &json!({})).unwrap();
+    s.sel = crate::Selection::caret(Pos { story: StoryRef::Part(part_id), path: Path::top(0), off: 2 });
+    s.run(cmd, &json!({})).unwrap();
+    assert_eq!(block_shapes(&s.doc.body), expected_after, "{tag}: after resolve");
+
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s.doc.body), expected_before, "{tag}: after undo");
+    assert_eq!(s.sel.focus.story, StoryRef::Part(part_id), "{tag}: undo keeps story");
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s.sel, *orig_sel, "{tag}: closeHeader after undo must restore original body selection");
+
+    s.run("edit.redo", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s.doc.body), expected_after, "{tag}: after redo from body");
+    assert_eq!(s.sel.focus.story, StoryRef::Part(part_id), "{tag}: redo re-enters header/footer");
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s.sel, *resolved_sel, "{tag}: closeHeader after redo must restore remapped body selection");
+
+    // Path B: resolve -> undo -> redo (while still in header/footer) -> closeHeader.
+    let (doc, part_id) = build();
+    let mut s = Session::new(doc);
+    s.sel = orig_sel.clone();
+    s.run(edit_cmd, &json!({})).unwrap();
+    s.sel = crate::Selection::caret(Pos { story: StoryRef::Part(part_id), path: Path::top(0), off: 2 });
+    s.run(cmd, &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    s.run("edit.redo", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s.doc.body), expected_after, "{tag}: after in-story redo");
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s.sel, *resolved_sel, "{tag}: closeHeader after in-story redo must restore remapped selection");
+
+    // Path C: resolve -> closeHeader -> undo (from body) -> closeHeader.
+    let (doc, part_id) = build();
+    let mut s = Session::new(doc);
+    s.sel = orig_sel.clone();
+    s.run(edit_cmd, &json!({})).unwrap();
+    s.sel = crate::Selection::caret(Pos { story: StoryRef::Part(part_id), path: Path::top(0), off: 2 });
+    s.run(cmd, &json!({})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s.sel, *resolved_sel, "{tag}: immediate closeHeader");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s.doc.body), expected_before, "{tag}: undo after closeHeader");
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s.sel, *orig_sel, "{tag}: closeHeader after body-triggered undo must restore original selection");
+}
+
+/// #8093 (#8152): Undo and Redo must keep `hf_return` in the current document's coordinate space
+/// across linked and bulk resolutions (whether Close Header runs after Undo, after Undo+Redo, or
+/// before Undo), for both table placements and before/at/after body positions.
+#[test]
+fn undo_and_redo_keep_saved_hf_return_in_current_document_coordinates() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Path, Pos, StoryRef, para_block};
+
+    let build_hf_doc = |body_is_from: bool, table_first: bool, is_header: bool| {
+        let mut doc = Document::new();
+        doc.revisions = move_pair_revs();
+        let kind = if is_header { PartKind::Header } else { PartKind::Footer };
+        let part_id = doc.add_part(kind, vec![para_block(moved_para_with_mark("Moved", !body_is_from))]);
+        if is_header {
+            doc.last_section.headers.default = Some(part_id);
+        } else {
+            doc.last_section.footers.default = Some(part_id);
+        }
+        doc.body = if table_first {
+            vec![
+                Arc::new(Block::Table(table_2x2_with_cell_text())),
+                Arc::new(Block::Para(moved_para_with_mark("Moved", body_is_from))),
+                Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+                Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+            ]
+        } else {
+            vec![
+                Arc::new(Block::Para(moved_para_with_mark("Moved", body_is_from))),
+                Arc::new(Block::Table(table_2x2_with_cell_text())),
+                Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+                Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+            ]
+        };
+        (doc, part_id)
+    };
+
+    let table_first_cases = [
+        (
+            "before",
+            crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 2 }),
+            crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 2 }),
+        ),
+        ("at", crate::Selection::caret(Pos::body(1, 2)), crate::Selection::caret(Pos::body(1, 0))),
+        ("after", crate::Selection::caret(Pos::body(2, 2)), crate::Selection::caret(Pos::body(1, 2))),
+    ];
+    let moved_first_cases = [
+        (
+            "at",
+            crate::Selection::caret(Pos::body(0, 2)),
+            crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 }),
+        ),
+        (
+            "after-cell",
+            crate::Selection {
+                anchor: Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 1 },
+                focus: Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 3 },
+            },
+            crate::Selection {
+                anchor: Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 1 },
+                focus: Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 3 },
+            },
+        ),
+        ("after", crate::Selection::caret(Pos::body(2, 2)), crate::Selection::caret(Pos::body(1, 2))),
+    ];
+
+    for (body_is_from, linked_cmd, bulk_cmd, dir_label) in
+        [(true, "review.accept", "review.acceptAll", "accept-src-in-body"), (false, "review.reject", "review.rejectAll", "reject-dest-in-body")]
+    {
+        for (table_first, place_label, expected_before, cases) in [
+            (true, "table-moved-keep-tail", ["T:2x2", "P:Moved", "P:Keep", "P:Tail"], &table_first_cases[..]),
+            (false, "moved-table-keep-tail", ["P:Moved", "T:2x2", "P:Keep", "P:Tail"], &moved_first_cases[..]),
+        ] {
+            for (is_header, edit_cmd, story_label) in [(true, "insert.editHeader", "header"), (false, "insert.editFooter", "footer")] {
+                let build = || build_hf_doc(body_is_from, table_first, is_header);
+                for cmd in [linked_cmd, bulk_cmd] {
+                    for (pos_label, orig_sel, resolved_sel) in cases {
+                        let tag = format!("{dir_label}/{place_label}/{story_label}/{cmd}/{pos_label}");
+                        assert_hf_resolve_undo_redo(
+                            &build,
+                            &HfUndoCase {
+                                edit_cmd,
+                                cmd,
+                                orig_sel,
+                                resolved_sel,
+                                expected_before: &expected_before,
+                                expected_after: &["T:2x2", "P:Keep", "P:Tail"],
+                                tag: &tag,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// #8093 (#8152): Undo and Redo preserve `hf_return` for a paragraph before the removed endpoint,
+/// a paragraph join, a removed terminal paragraph, multi-step `edit.undoTo`, and `hf_section` when
+/// resolving drops an earlier section break.
+#[test]
+fn undo_and_redo_keep_saved_hf_return_across_join_terminal_undo_to_and_section_break() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, SectionProps, StoryRef, para_block};
+
+    for cmd in ["review.accept", "review.acceptAll"] {
+        // Before removed paragraph in [First, Moved, Table, Keep, Tail].
+        let mut doc = Document::new();
+        doc.revisions = move_pair_revs();
+        let hdr = doc.add_part(PartKind::Header, vec![para_block(moved_para_with_mark("Moved", false))]);
+        doc.last_section.headers.default = Some(hdr);
+        doc.body = vec![
+            Arc::new(Block::Para(Paragraph::with_text("First", CharProps::default()))),
+            Arc::new(Block::Para(moved_para_with_mark("Moved", true))),
+            Arc::new(Block::Table(table_2x2_with_cell_text())),
+            Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+            Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+        ];
+        let mut s = Session::new(doc);
+        s.sel = crate::Selection::caret(Pos::body(0, 2));
+        s.run("insert.editHeader", &json!({})).unwrap();
+        s.sel = crate::Selection::caret(Pos { story: StoryRef::Part(hdr), path: Path::top(0), off: 2 });
+        s.run(cmd, &json!({})).unwrap();
+        s.run("edit.undo", &json!({})).unwrap();
+        s.run("insert.closeHeader", &json!({})).unwrap();
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 2)), "{cmd}: before-para undo");
+        s.run("edit.redo", &json!({})).unwrap();
+        s.run("insert.closeHeader", &json!({})).unwrap();
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 2)), "{cmd}: before-para redo");
+
+        // Paragraph join: [Pre+Moved(del), Keep, Tail], caret at Keep [1]@2.
+        let mut doc_join = Document::new();
+        doc_join.revisions = move_pair_revs();
+        let hdr_join = doc_join.add_part(PartKind::Header, vec![para_block(moved_para_with_mark("Moved", false))]);
+        doc_join.last_section.headers.default = Some(hdr_join);
+        let mut prefix = Paragraph::with_text("Pre", CharProps::default());
+        prefix.insert_text(3, "Moved", &CharProps { del: Some(0), ..Default::default() }).unwrap();
+        prefix.mark.del = Some(0);
+        doc_join.body = vec![
+            Arc::new(Block::Para(prefix)),
+            Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+            Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+        ];
+        let mut s_join = Session::new(doc_join);
+        s_join.sel = crate::Selection::caret(Pos::body(1, 2));
+        s_join.run("insert.editHeader", &json!({})).unwrap();
+        s_join.sel = crate::Selection::caret(Pos { story: StoryRef::Part(hdr_join), path: Path::top(0), off: 2 });
+        s_join.run(cmd, &json!({})).unwrap();
+        s_join.run("edit.undo", &json!({})).unwrap();
+        s_join.run("insert.closeHeader", &json!({})).unwrap();
+        assert_eq!(s_join.sel, crate::Selection::caret(Pos::body(1, 2)), "{cmd}: join undo");
+        s_join.run("edit.redo", &json!({})).unwrap();
+        s_join.run("insert.closeHeader", &json!({})).unwrap();
+        assert_eq!(s_join.sel, crate::Selection::caret(Pos::body(0, 5)), "{cmd}: join redo");
+
+        // Terminal paragraph: [Keep, Moved(del)], caret at Moved [1]@2.
+        let mut doc_term = Document::new();
+        doc_term.revisions = move_pair_revs();
+        let hdr_term = doc_term.add_part(PartKind::Header, vec![para_block(moved_para_with_mark("Moved", false))]);
+        doc_term.last_section.headers.default = Some(hdr_term);
+        doc_term.body = vec![
+            Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+            Arc::new(Block::Para(moved_para_with_mark("Moved", true))),
+        ];
+        let mut s_term = Session::new(doc_term);
+        s_term.sel = crate::Selection::caret(Pos::body(1, 2));
+        s_term.run("insert.editHeader", &json!({})).unwrap();
+        s_term.sel = crate::Selection::caret(Pos { story: StoryRef::Part(hdr_term), path: Path::top(0), off: 2 });
+        s_term.run(cmd, &json!({})).unwrap();
+        s_term.run("edit.undo", &json!({})).unwrap();
+        s_term.run("insert.closeHeader", &json!({})).unwrap();
+        assert_eq!(s_term.sel, crate::Selection::caret(Pos::body(1, 2)), "{cmd}: terminal undo");
+        s_term.run("edit.redo", &json!({})).unwrap();
+        s_term.run("insert.closeHeader", &json!({})).unwrap();
+        assert_eq!(s_term.sel, crate::Selection::caret(Pos::body(0, 4)), "{cmd}: terminal redo");
+    }
+
+    // Multi-step `edit.undoTo` across a header edit + move resolution.
+    let mut doc = Document::new();
+    doc.revisions = move_pair_revs();
+    let hdr = doc.add_part(PartKind::Header, vec![para_block(moved_para_with_mark("Moved", false))]);
+    doc.last_section.headers.default = Some(hdr);
+    doc.body = vec![
+        Arc::new(Block::Table(table_2x2_with_cell_text())),
+        Arc::new(Block::Para(moved_para_with_mark("Moved", true))),
+        Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+    ];
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection::caret(Pos::body(2, 2));
+    s.run("insert.editHeader", &json!({})).unwrap();
+    s.sel = crate::Selection::caret(Pos { story: StoryRef::Part(hdr), path: Path::top(0), off: 0 });
+    s.run("text.insert", &json!({"text": "!"})).unwrap();
+    s.sel = crate::Selection::caret(Pos { story: StoryRef::Part(hdr), path: Path::top(0), off: 2 });
+    s.run("review.accept", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s.doc.body), ["T:2x2", "P:Keep", "P:Tail"]);
+
+    s.run("edit.undoTo", &json!({"count": 2})).unwrap();
+    assert_eq!(block_shapes(&s.doc.body), ["T:2x2", "P:Moved", "P:Keep", "P:Tail"]);
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(2, 2)), "undoTo must restore pre-resolve hf_return");
+
+    s.run("edit.redo", &json!({})).unwrap();
+    s.run("edit.redo", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s.doc.body), ["T:2x2", "P:Keep", "P:Tail"]);
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(1, 2)), "redo after undoTo must restore remapped hf_return");
+
+    // Undo/Redo also keeps `hf_section` in the current document's section-index space.
+    let mut sec_doc = Document::new();
+    sec_doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    let h1 = sec_doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Sec1 Header", CharProps::default()))]);
+    let mut p0 = Paragraph::new();
+    p0.mark.del = Some(0);
+    p0.section = Some(Box::new(SectionProps::default()));
+    let mut sec1 = SectionProps::default();
+    sec1.headers.default = Some(h1);
+    let mut p2 = Paragraph::with_text("Sec1 body", CharProps::default());
+    p2.section = Some(Box::new(sec1));
+    sec_doc.body = vec![
+        Arc::new(Block::Para(p0)),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(p2)),
+        Arc::new(Block::Para(Paragraph::with_text("Sec2 body", CharProps::default()))),
+    ];
+    let mut ss = Session::new(sec_doc);
+    ss.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    assert_eq!(ss.hf_section, Some(1));
+    ss.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(ss.doc.sections().len(), 2);
+    assert_eq!(ss.hf_section, Some(0));
+
+    ss.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(ss.doc.sections().len(), 3);
+    assert_eq!(ss.hf_section, Some(1), "undo must restore hf_section back to 1");
+
+    ss.run("edit.redo", &json!({})).unwrap();
+    assert_eq!(ss.doc.sections().len(), 2);
+    assert_eq!(ss.hf_section, Some(0), "redo must restore remapped hf_section back to 0");
+}
+
+/// #8093 (#8152): no-header control — plain undo and redo after a body resolve must restore the
+/// exact body caret without setting or disturbing `hf_return`.
+#[test]
+fn plain_body_resolve_undo_and_redo_keep_caret_without_header_return() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Pos};
+
+    for (cmd, body_is_from, start_sel, want_after_resolve) in [
+        ("review.accept", true, crate::Selection::caret(Pos::body(3, 2)), crate::Selection::caret(Pos::body(2, 0))),
+        ("review.acceptAll", true, crate::Selection::caret(Pos::body(2, 2)), crate::Selection::caret(Pos::body(1, 2))),
+        ("review.reject", false, crate::Selection::caret(Pos::body(3, 2)), crate::Selection::caret(Pos::body(2, 0))),
+        ("review.rejectAll", false, crate::Selection::caret(Pos::body(2, 2)), crate::Selection::caret(Pos::body(1, 2))),
+    ] {
+        let mut doc = Document::new();
+        doc.revisions = move_pair_revs();
+        doc.body = vec![
+            Arc::new(Block::Table(table_2x2_with_cell_text())),
+            Arc::new(Block::Para(moved_para_with_mark("Moved", body_is_from))),
+            Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+            Arc::new(Block::Para(moved_para_with_mark("Moved", !body_is_from))),
+            Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+        ];
+        let mut s = Session::new(doc);
+        s.sel = start_sel.clone();
+        assert!(s.hf_return.is_none());
+
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(block_shapes(&s.doc.body), ["T:2x2", "P:Keep", "P:Moved", "P:Tail"], "no-header {cmd} resolve");
+        assert_eq!(s.sel, want_after_resolve, "no-header {cmd} resolved caret");
+        assert!(s.hf_return.is_none(), "no-header {cmd} keeps hf_return None");
+
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(block_shapes(&s.doc.body), ["T:2x2", "P:Moved", "P:Keep", "P:Moved", "P:Tail"], "no-header {cmd} undo");
+        assert_eq!(s.sel, start_sel, "no-header {cmd} undo restores body caret");
+        assert!(s.hf_return.is_none(), "no-header {cmd} undo keeps hf_return None");
+
+        s.run("edit.redo", &json!({})).unwrap();
+        assert_eq!(block_shapes(&s.doc.body), ["T:2x2", "P:Keep", "P:Moved", "P:Tail"], "no-header {cmd} redo");
+        assert_eq!(s.sel, want_after_resolve, "no-header {cmd} redo restores resolved body caret");
+        assert!(s.hf_return.is_none(), "no-header {cmd} redo keeps hf_return None");
+    }
+}
+
 /// Collect every revision reference `(location, idx, expected_kind)` surviving anywhere in `doc`
 /// and assert that each resolves to an existing entry in `doc.revisions` of the expected kind.
 fn assert_all_revision_refs_valid(doc: &Document, label: &str) -> usize {
