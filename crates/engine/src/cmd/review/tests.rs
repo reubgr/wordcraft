@@ -2993,6 +2993,71 @@ fn remove_resolved_mark_drops_section_breaks_with_and_without_open_hf() {
     assert!((secs[1].1.margin_top - 72.0).abs() < 0.01);
 }
 
+/// #8093 (#8152, thread 4871746136): range resolution (`resolve_sel`) batches header/footer
+/// candidate collection across the paragraph loop and prunes once after linked moves, checking
+/// liveness against the final document.
+#[test]
+fn range_accept_batches_hf_pruning_across_multiple_dropped_sections() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, SectionProps, StoryRef, para_block};
+
+    let build_doc = || {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+        let h_shared = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Shared Orphan", CharProps::default()))]);
+        let f_only0 = doc.add_part(PartKind::Footer, vec![para_block(Paragraph::with_text("Sec0 Footer", CharProps::default()))]);
+        let f_only1 = doc.add_part(PartKind::Footer, vec![para_block(Paragraph::with_text("Sec1 Footer", CharProps::default()))]);
+        let h_live = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Live Last", CharProps::default()))]);
+
+        let mut sec0 = SectionProps::default();
+        sec0.headers.default = Some(h_shared);
+        sec0.footers.default = Some(f_only0);
+        let mut p0 = Paragraph::new();
+        p0.mark.del = Some(0);
+        p0.section = Some(Box::new(sec0));
+
+        let mut sec1 = SectionProps::default();
+        sec1.headers.default = Some(h_shared);
+        sec1.footers.default = Some(f_only1);
+        let mut p3 = Paragraph::new();
+        p3.mark.del = Some(0);
+        p3.section = Some(Box::new(sec1));
+
+        doc.last_section.headers.default = Some(h_live);
+        doc.body = vec![
+            Arc::new(Block::Para(p0)),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(Paragraph::with_text("Between", CharProps::default()))),
+            Arc::new(Block::Para(p3)),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+        ];
+        (doc, h_shared, f_only0, f_only1, h_live)
+    };
+
+    // Range spanning both deleted sectioned paragraphs removes both and prunes shared + unique orphans.
+    let (doc_both, h_shared, f_only0, f_only1, h_live) = build_doc();
+    let mut s_both = Session::new(doc_both);
+    s_both.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos { story: StoryRef::Body, path: Path(vec![4, 0, 0, 0]), off: 0 } };
+    s_both.run("review.accept", &json!({})).unwrap();
+    assert_eq!(s_both.doc.sections().len(), 1);
+    assert!(!s_both.doc.parts.contains_key(&h_shared), "shared header unreferenced after both sections drop");
+    assert!(!s_both.doc.parts.contains_key(&f_only0), "sec0 footer pruned");
+    assert!(!s_both.doc.parts.contains_key(&f_only1), "sec1 footer pruned");
+    assert!(s_both.doc.parts.contains_key(&h_live), "live last_section header preserved");
+
+    // Range covering only section 0 prunes f_only0 but keeps h_shared alive for section 1.
+    let (doc_one, h_shared, f_only0, f_only1, h_live) = build_doc();
+    let mut s_one = Session::new(doc_one);
+    s_one.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 } };
+    s_one.run("review.accept", &json!({})).unwrap();
+    assert_eq!(s_one.doc.sections().len(), 2);
+    assert!(s_one.doc.parts.contains_key(&h_shared), "shared header kept while sec1 still references it");
+    assert!(!s_one.doc.parts.contains_key(&f_only0), "sec0 unique footer pruned");
+    assert!(s_one.doc.parts.contains_key(&f_only1), "sec1 unique footer preserved");
+    assert!(s_one.doc.parts.contains_key(&h_live), "live last_section header preserved");
+}
+
 /// #8093 (#8152, thread 4830744380): accepting or rejecting a tracked move via either linked
 /// endpoint must apply the same empty-paragraph removal rules before a table as resolving a range
 /// covering the paragraph mark directly, preserve a separating paragraph between two tables, and

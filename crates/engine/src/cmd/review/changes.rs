@@ -84,10 +84,9 @@ pub(crate) fn remove_resolved_mark(
 
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
 /// the section break on it), `props` the paragraph's own formatting change. Returns how removing
-/// the paragraph mark affected its block list, if at all.
-/// When `deferred_hf` is `Some`, header/footer part ids released by a dropped section or consumed
-/// section `fmt_change` snapshot are collected there so bulk resolution can prune once every
-/// section snapshot in the document has been resolved.
+/// the paragraph mark affected its block list, if at all. Any header/footer part ids released by a
+/// dropped section or consumed section `fmt_change` snapshot are collected in `hf_candidates` so
+/// the caller can prune once after all section mutations complete.
 fn resolve_para(
     s: &mut Session,
     story: StoryRef,
@@ -95,19 +94,18 @@ fn resolve_para(
     (from, to): (usize, usize),
     (mark, props): (bool, bool),
     accept: bool,
-    deferred_hf: Option<&mut std::collections::HashSet<u32>>,
+    hf_candidates: &mut std::collections::HashSet<u32>,
 ) -> Result<Option<MarkRemoval>, CmdError> {
     let para = s.doc.para_mut(story, path)?;
     resolve_runs(para, from, to, props, accept)?;
     if !mark {
         return Ok(None);
     }
-    let mut hf_candidates = std::collections::HashSet::new();
     if para.mark.fmt_change.is_some() || para.section.as_ref().is_some_and(|x| x.fmt_change.is_some()) {
         fmt_revisions::resolve_char(&mut para.mark, accept);
         if let Some(sec) = para.section.as_deref_mut() {
             if let Some(ch) = sec.fmt_change.as_deref() {
-                collect_section_hf_ids(&ch.old, &mut hf_candidates);
+                collect_section_hf_ids(&ch.old, hf_candidates);
             }
             fmt_revisions::resolve_section(sec, accept);
         }
@@ -130,7 +128,7 @@ fn resolve_para(
         // section (or rejecting an inserted one) does not resurrect references the surviving
         // section leaves unspecified.
         if (del.is_some() && accept) || (ins.is_some() && !accept) {
-            removal = remove_resolved_mark(s, story, path, prefix_len, &mut hf_candidates)?;
+            removal = remove_resolved_mark(s, story, path, prefix_len, hf_candidates)?;
         }
         if removal.is_none() {
             let para = s.doc.para_mut(story, path)?;
@@ -139,7 +137,6 @@ fn resolve_para(
             para.touch();
         }
     }
-    flush_hf_candidates(&mut s.doc, deferred_hf, hf_candidates);
     Ok(removal)
 }
 
@@ -172,22 +169,6 @@ fn collect_section_hf_ids(sec: &wordcraft_doc::SectionProps, out: &mut std::coll
             out.extend([set.default, set.first, set.even].into_iter().flatten());
         }
         cur = s.fmt_change.as_deref().map(|ch| &ch.old);
-    }
-}
-
-/// Forward released header/footer candidate ids to `deferred` when bulk resolution will prune
-/// after all section snapshots are consumed, or prune them immediately for single-change resolve.
-fn flush_hf_candidates(
-    doc: &mut wordcraft_doc::Document,
-    deferred: Option<&mut std::collections::HashSet<u32>>,
-    candidates: std::collections::HashSet<u32>,
-) {
-    if candidates.is_empty() {
-        return;
-    }
-    match deferred {
-        Some(buf) => buf.extend(candidates),
-        None => prune_unreferenced_hf_ids(doc, &candidates),
     }
 }
 
@@ -545,7 +526,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-            match resolve_para(s, st, &path, (0, len), (true, true), accept, Some(&mut deferred_hf))? {
+            match resolve_para(s, st, &path, (0, len), (true, true), accept, &mut deferred_hf)? {
                 Some(MarkRemoval::TrailingPara) => {
                     remap_after_trailing_paragraph(&s.doc, &mut s.sel, st, &path, &mut offsets);
                     if let (Some(ret), Some(offs)) = (s.hf_return.as_mut(), hf_offsets.as_mut()) {
@@ -1279,6 +1260,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // Moves with an end in the range: their other ends go with them.
     let moves = crate::cmd::moves::names_in(s, &a, &b, caret_mark.as_ref());
     let mut after = a.clone();
+    let mut hf_candidates = std::collections::HashSet::new();
     for path in s.doc.paths_between(&a, &b).into_iter().rev() {
         let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
         let from = if path == a.path { a.off } else { 0 };
@@ -1286,7 +1268,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let removal = resolve_para(s, a.story, &path, (from, to), (mark, props), accept, None)?;
+        let removal = resolve_para(s, a.story, &path, (from, to), (mark, props), accept, &mut hf_candidates)?;
         if matches!(removal, Some(MarkRemoval::TrailingPara)) && after.story == a.story && after.path == path {
             after = s.doc.clamp(&Pos { off: usize::MAX, ..after });
         }
@@ -1302,6 +1284,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         after = Pos { story: after.story, path: first, off: 0 };
     }
     crate::cmd::moves::resolve(s, &moves, accept, Some(&mut after))?;
+    prune_unreferenced_hf_ids(&mut s.doc, &hf_candidates);
     resolve_styles_sel(s, whole_body, accept)?;
     s.sel = Selection::caret(after);
     s.clamp_selection();
