@@ -15,6 +15,8 @@ impl Session {
             label: label.to_string(),
             doc: self.doc.clone(),
             sel: self.sel.clone(),
+            hf_return: self.hf_return.clone(),
+            hf_section: self.hf_section,
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
             column: self.column.clone(),
@@ -41,6 +43,8 @@ impl Session {
             label: label.to_string(),
             doc,
             sel,
+            hf_return: self.hf_return.clone(),
+            hf_section: self.hf_section,
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
             column: None,
@@ -228,8 +232,9 @@ impl Session {
     }
 
     /// Undoes the newest step: closes typing, records an AutoCorrect exception when the undone step
-    /// was its automatic capital, swaps the document, selection, pending formatting and column with
-    /// the redo snapshot, replaces the body identity, refreshes equation editing and touches layout.
+    /// was its automatic capital, swaps the document, selection, saved header/footer return
+    /// selection, pending formatting and column with the redo snapshot, replaces the body identity,
+    /// refreshes equation editing and touches layout.
     pub fn undo(&mut self) -> bool {
         self.typing_open = false;
         // Undoing the automatic capitalisation's own step makes its word an exception; any
@@ -243,6 +248,8 @@ impl Session {
             label: u.label.clone(),
             doc: std::mem::replace(&mut self.doc, u.doc),
             sel: std::mem::replace(&mut self.sel, u.sel),
+            hf_return: std::mem::replace(&mut self.hf_return, u.hf_return),
+            hf_section: std::mem::replace(&mut self.hf_section, u.hf_section),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             column: std::mem::replace(&mut self.column, u.column),
@@ -270,6 +277,8 @@ impl Session {
             label: u.label.clone(),
             doc: std::mem::replace(&mut self.doc, u.doc),
             sel: std::mem::replace(&mut self.sel, u.sel),
+            hf_return: std::mem::replace(&mut self.hf_return, u.hf_return),
+            hf_section: std::mem::replace(&mut self.hf_section, u.hf_section),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             column: std::mem::replace(&mut self.column, u.column),

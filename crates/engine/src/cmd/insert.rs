@@ -85,12 +85,15 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"page"?: number (0-based; default: the caret's section)} — the footer that page shows, created if it has none, with the caret in it"#),
         CommandSpec::new("insert.closeHeader", "Close Header and Footer", "Header & Footer", |s, _| {
             // Back where the caret was in the body, as Word does, not on page 1.
-            let back = s.hf_return.take().filter(|_| s.in_header_footer());
-            s.hf_section = None;
+            // Keep `hf_return` and `hf_section` intact while `insert.removeEmptyHeaders`
+            // checkpoints its undo step so undoing that step restores them too.
+            let back = s.hf_return.clone().filter(|_| s.in_header_footer());
             if !new_empty_headers(s).is_empty() {
                 // Its own undo step; a protected document keeps it, and the caret still leaves.
                 let _ = s.run("insert.removeEmptyHeaders", &json!({}));
             }
+            s.hf_return = None;
+            s.hf_section = None;
             s.sel = back.unwrap_or_else(|| Selection::caret(s.doc.start_of(StoryRef::Body)));
             sel_result(s)
         })
