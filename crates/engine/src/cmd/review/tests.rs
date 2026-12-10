@@ -3058,6 +3058,133 @@ fn range_accept_batches_hf_pruning_across_multiple_dropped_sections() {
     assert!(s_one.doc.parts.contains_key(&h_live), "live last_section header preserved");
 }
 
+/// #8093 (#8152, thread 4871746118): a range selection starting mid-paragraph inside a moved
+/// paragraph and spanning its mark into a following table must not clear the move's paragraph mark
+/// before `moves::resolve` deletes the remaining move text; the emptied paragraph is removed
+/// before a table, while a paragraph with surviving untracked text or separating two tables is
+/// preserved with a cleared mark.
+#[test]
+fn range_resolve_preserves_linked_move_mark_until_moves_resolve_deletes_remaining_text() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef};
+
+    let move_para = |text: &str, rev: u32, is_from: bool| {
+        let mut props = CharProps::default();
+        if is_from {
+            props.del = Some(rev);
+        } else {
+            props.ins = Some(rev);
+        }
+        let mut p = Paragraph::with_text(text, props.clone());
+        p.mark = props;
+        p
+    };
+
+    let make_revs = |doc: &mut Document| {
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Delete,
+            author: "Alice".into(),
+            date: "2026-11-29T00:00:00Z".into(),
+            move_name: Some("move1".into()),
+            date_utc: None,
+        });
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Insert,
+            author: "Alice".into(),
+            date: "2026-11-29T00:00:00Z".into(),
+            move_name: Some("move1".into()),
+            date_utc: None,
+        });
+    };
+
+    // 1. Accept: selection [2]@2 in deleted "Moved" (moveFrom) to first table cell [3,0,0,0]@0.
+    let mut doc_acc = Document::new();
+    make_revs(&mut doc_acc);
+    doc_acc.body = vec![
+        Arc::new(Block::Para(move_para("Moved", 1, false))),
+        Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+        Arc::new(Block::Para(move_para("Moved", 0, true))),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+    ];
+    let mut s_acc = Session::new(doc_acc);
+    s_acc.sel = crate::Selection { anchor: Pos::body(2, 2), focus: Pos { story: StoryRef::Body, path: Path(vec![3, 0, 0, 0]), off: 0 } };
+    s_acc.run("review.accept", &json!({})).unwrap();
+    assert_eq!(
+        block_shapes(&s_acc.doc.body),
+        ["P:Moved", "P:Keep", "T:2x2", "P:Tail"],
+        "accepting partial moveFrom + mark into table must not leave an untracked blank paragraph"
+    );
+    assert_eq!(s_acc.sel, crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 0 }));
+    assert!(s_acc.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+
+    // 2. Reject symmetric case: selection [2]@2 in inserted "Moved" (moveTo) to [3,0,0,0]@0.
+    let mut doc_rej = Document::new();
+    make_revs(&mut doc_rej);
+    doc_rej.body = vec![
+        Arc::new(Block::Para(move_para("Moved", 0, true))),
+        Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+        Arc::new(Block::Para(move_para("Moved", 1, false))),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+    ];
+    let mut s_rej = Session::new(doc_rej);
+    s_rej.sel = crate::Selection { anchor: Pos::body(2, 2), focus: Pos { story: StoryRef::Body, path: Path(vec![3, 0, 0, 0]), off: 0 } };
+    s_rej.run("review.reject", &json!({})).unwrap();
+    assert_eq!(
+        block_shapes(&s_rej.doc.body),
+        ["P:Moved", "P:Keep", "T:2x2", "P:Tail"],
+        "rejecting partial moveTo + mark into table must not leave an untracked blank paragraph"
+    );
+    assert_eq!(s_rej.sel, crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 0 }));
+    assert!(s_rej.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+
+    // 3. Control: untracked text survives in the moved paragraph -> paragraph stays with cleared mark.
+    let mut doc_keep = Document::new();
+    make_revs(&mut doc_keep);
+    let del_props = CharProps { del: Some(0), ..Default::default() };
+    let mut mixed = Paragraph::with_text("Mo", del_props.clone());
+    mixed.insert_text(mixed.len(), "Stay", &CharProps::default()).unwrap();
+    mixed.insert_text(mixed.len(), "ved", &del_props).unwrap();
+    mixed.mark = del_props;
+    doc_keep.body = vec![
+        Arc::new(Block::Para(move_para("Moved", 1, false))),
+        Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+        Arc::new(Block::Para(mixed)),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+    ];
+    let mut s_keep = Session::new(doc_keep);
+    s_keep.sel = crate::Selection { anchor: Pos::body(2, 6), focus: Pos { story: StoryRef::Body, path: Path(vec![3, 0, 0, 0]), off: 0 } };
+    s_keep.run("review.accept", &json!({})).unwrap();
+    assert_eq!(
+        block_shapes(&s_keep.doc.body),
+        ["P:Moved", "P:Keep", "P:Stay", "T:2x2", "P:Tail"],
+        "paragraph with surviving untracked text must be preserved"
+    );
+    assert!(s_keep.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+
+    // 4. Control: required separator paragraph between two tables stays empty with cleared mark.
+    let mut doc_sep = Document::new();
+    make_revs(&mut doc_sep);
+    doc_sep.body = vec![
+        Arc::new(Block::Para(move_para("Moved", 1, false))),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(move_para("Moved", 0, true))),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+    ];
+    let mut s_sep = Session::new(doc_sep);
+    s_sep.sel = crate::Selection { anchor: Pos::body(2, 2), focus: Pos { story: StoryRef::Body, path: Path(vec![3, 0, 0, 0]), off: 0 } };
+    s_sep.run("review.accept", &json!({})).unwrap();
+    assert_eq!(
+        block_shapes(&s_sep.doc.body),
+        ["P:Moved", "T:2x2", "P:", "T:2x2", "P:Tail"],
+        "required separator paragraph between two tables must be preserved"
+    );
+    assert!(s_sep.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+}
+
 /// #8093 (#8152, thread 4830744380): accepting or rejecting a tracked move via either linked
 /// endpoint must apply the same empty-paragraph removal rules before a table as resolving a range
 /// covering the paragraph mark directly, preserve a separating paragraph between two tables, and

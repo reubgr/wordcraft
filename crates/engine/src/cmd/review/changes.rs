@@ -82,23 +82,35 @@ pub(crate) fn remove_resolved_mark(
     Ok(removed)
 }
 
-/// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
-/// the section break on it), `props` the paragraph's own formatting change. Returns how removing
-/// the paragraph mark affected its block list, if at all. Any header/footer part ids released by a
-/// dropped section or consumed section `fmt_change` snapshot are collected in `hf_candidates` so
-/// the caller can prune once after all section mutations complete.
+/// Which portion of a paragraph [`resolve_para`] resolves.
+struct ParaScope {
+    from: usize,
+    to: usize,
+    mark: bool,
+    props: bool,
+}
+
+/// Accept or reject a revision range in one paragraph; `scope.mark` includes its paragraph mark
+/// (and the section break on it), `scope.props` the paragraph's own formatting change. Returns how
+/// removing the paragraph mark affected its block list, if at all. Any header/footer part ids
+/// released by a dropped section or consumed section `fmt_change` snapshot are collected in
+/// `hf_candidates` so the caller can prune once after all section mutations complete. When
+/// `deferred_moves` names linked moves that [`crate::cmd::moves::resolve`] will process next, a
+/// paragraph mark whose removal belongs to one of those moves is preserved whenever the paragraph
+/// still carries unresolved runs to be removed by those moves, so the linked resolver can delete
+/// the remaining text first and then apply the normal mark-removal rules.
 fn resolve_para(
     s: &mut Session,
     story: StoryRef,
     path: &wordcraft_doc::Path,
-    (from, to): (usize, usize),
-    (mark, props): (bool, bool),
+    scope: ParaScope,
     accept: bool,
     hf_candidates: &mut std::collections::HashSet<u32>,
+    deferred_moves: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Option<MarkRemoval>, CmdError> {
     let para = s.doc.para_mut(story, path)?;
-    resolve_runs(para, from, to, props, accept)?;
-    if !mark {
+    resolve_runs(para, scope.from, scope.to, scope.props, accept)?;
+    if !scope.mark {
         return Ok(None);
     }
     if para.mark.fmt_change.is_some() || para.section.as_ref().is_some_and(|x| x.fmt_change.is_some()) {
@@ -115,26 +127,51 @@ fn resolve_para(
     let mut removal = None;
     if ins.is_some() || del.is_some() {
         let prefix_len = para.len();
-        // An inserted paragraph mark that is rejected, or a deleted one that is accepted, goes away:
-        // the next paragraph joins this one (the split is undone). A paragraph left empty goes away
-        // whole when another block follows in the same container: a following paragraph keeps its
-        // own style and numbering, as in Word, and a following table is an independent block so no
-        // empty paragraph stays before it. An emptied terminal paragraph with a preceding paragraph
-        // in the same container goes away whole too (`remove_trailing_para`). An empty paragraph
-        // whose mark carries a section break goes whole too: before a paragraph its section joins
-        // the following one via `remove_section_break` (`SectionProps::absorb`), as when the break
-        // is deleted (#5667); before a table the removed section is discarded outright instead of
-        // absorbing its headers/footers into the surviving section (#8093), so accepting a deleted
-        // section (or rejecting an inserted one) does not resurrect references the surviving
-        // section leaves unspecified.
-        if (del.is_some() && accept) || (ins.is_some() && !accept) {
-            removal = remove_resolved_mark(s, story, path, prefix_len, hf_candidates)?;
-        }
-        if removal.is_none() {
-            let para = s.doc.para_mut(story, path)?;
-            para.mark.ins = None;
-            para.mark.del = None;
-            para.touch();
+        let removed_mark_rev = if accept { del } else { ins };
+        let defer_mark = deferred_moves.is_some_and(|names| {
+            !names.is_empty()
+                && s.doc.move_name(removed_mark_rev).is_some_and(|n| names.contains(n))
+                && s.doc.para(story, path).is_some_and(|p| {
+                    p.runs.iter().any(|r| {
+                        let rev = if accept { r.props.del } else { r.props.ins };
+                        s.doc.move_name(rev).is_some_and(|n| names.contains(n))
+                    })
+                })
+        });
+        if defer_mark {
+            // Keep the move mark intact for `moves::resolve`, clearing only the opposite-side
+            // non-removing revision if present.
+            if (accept && ins.is_some()) || (!accept && del.is_some()) {
+                let para = s.doc.para_mut(story, path)?;
+                if accept {
+                    para.mark.ins = None;
+                } else {
+                    para.mark.del = None;
+                }
+                para.touch();
+            }
+        } else {
+            // An inserted paragraph mark that is rejected, or a deleted one that is accepted, goes away:
+            // the next paragraph joins this one (the split is undone). A paragraph left empty goes away
+            // whole when another block follows in the same container: a following paragraph keeps its
+            // own style and numbering, as in Word, and a following table is an independent block so no
+            // empty paragraph stays before it. An emptied terminal paragraph with a preceding paragraph
+            // in the same container goes away whole too (`remove_trailing_para`). An empty paragraph
+            // whose mark carries a section break goes whole too: before a paragraph its section joins
+            // the following one via `remove_section_break` (`SectionProps::absorb`), as when the break
+            // is deleted (#5667); before a table the removed section is discarded outright instead of
+            // absorbing its headers/footers into the surviving section (#8093), so accepting a deleted
+            // section (or rejecting an inserted one) does not resurrect references the surviving
+            // section leaves unspecified.
+            if (del.is_some() && accept) || (ins.is_some() && !accept) {
+                removal = remove_resolved_mark(s, story, path, prefix_len, hf_candidates)?;
+            }
+            if removal.is_none() {
+                let para = s.doc.para_mut(story, path)?;
+                para.mark.ins = None;
+                para.mark.del = None;
+                para.touch();
+            }
         }
     }
     Ok(removal)
@@ -526,7 +563,8 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-            match resolve_para(s, st, &path, (0, len), (true, true), accept, &mut deferred_hf)? {
+            let scope = ParaScope { from: 0, to: len, mark: true, props: true };
+            match resolve_para(s, st, &path, scope, accept, &mut deferred_hf, None)? {
                 Some(MarkRemoval::TrailingPara) => {
                     remap_after_trailing_paragraph(&s.doc, &mut s.sel, st, &path, &mut offsets);
                     if let (Some(ret), Some(offs)) = (s.hf_return.as_mut(), hf_offsets.as_mut()) {
@@ -1268,7 +1306,8 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let removal = resolve_para(s, a.story, &path, (from, to), (mark, props), accept, &mut hf_candidates)?;
+        let scope = ParaScope { from, to, mark, props };
+        let removal = resolve_para(s, a.story, &path, scope, accept, &mut hf_candidates, Some(&moves))?;
         if matches!(removal, Some(MarkRemoval::TrailingPara)) && after.story == a.story && after.path == path {
             after = s.doc.clamp(&Pos { off: usize::MAX, ..after });
         }
