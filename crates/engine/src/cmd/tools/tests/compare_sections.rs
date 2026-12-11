@@ -2790,7 +2790,7 @@ fn deleted_final_section_after_inheriting_middle_section_strips_final_header_on_
         assert_part_live(&acc, s0_hdr, "A Header", label);
         assert_eq!(acc.last_section.headers.default, None, "{label}: final section inherits A's header");
         assert_eq!(stored_hf_ids(&acc).len(), 1, "{label}: deleted final header part stripped");
-        assert!(crate::cmd::insert::removed_final_hf_slots(&acc).is_none(), "{label}: marker cleaned up");
+        assert!(crate::cmd::insert::compare_hf_state(&acc).is_none(), "{label}: marker cleaned up");
     }
 
     let rej = resolve_and_roundtrip(&tmp, "rej-rt", reopened, false);
@@ -2799,7 +2799,7 @@ fn deleted_final_section_after_inheriting_middle_section_strips_final_header_on_
     assert_part_live(&rej, rej.sections()[0].1.headers.default.unwrap(), "A Header", "rej-a");
     assert_eq!(rej.sections()[1].1.headers.default, None, "Reject All keeps section B inheriting");
     assert_part_live(&rej, rej.last_section.headers.default.unwrap(), "Final Override Header", "rej-c");
-    assert!(crate::cmd::insert::removed_final_hf_slots(&rej).is_none(), "Reject All cleans up marker");
+    assert!(crate::cmd::insert::compare_hf_state(&rej).is_none(), "Reject All cleans up marker");
 }
 
 /// #6276 CR4 finding 2: when a surviving non-final section matched to the revised final section
@@ -3228,7 +3228,7 @@ fn deleted_final_section_with_shared_header_clears_obsolete_final_slot_on_accept
         assert_part_live(&acc, acc.sections()[1].1.headers.default.expect("A retains Header A"), "Header A", label);
         assert_eq!(acc.last_section.headers.default, None, "{label}: final section B must inherit Header A, not keep obsolete Header X");
         assert_eq!(stored_hf_ids(&acc).len(), 2, "{label}: Header X and Header A remain stored");
-        assert!(crate::cmd::insert::removed_final_hf_slots(&acc).is_none(), "{label}: marker cleaned up");
+        assert!(crate::cmd::insert::compare_hf_state(&acc).is_none(), "{label}: marker cleaned up");
     }
 
     for (label, doc) in [("rej-mem", compared), ("rej-rt", reopened)] {
@@ -3239,7 +3239,7 @@ fn deleted_final_section_with_shared_header_clears_obsolete_final_slot_on_accept
         assert_part_live(&rej, rej.sections()[1].1.headers.default.expect("A keeps Header A"), "Header A", label);
         assert_eq!(rej.sections()[2].1.headers.default, None, "{label}: B still inherits A");
         assert_part_live(&rej, rej.last_section.headers.default.expect("C keeps Header X"), "Header X", label);
-        assert!(crate::cmd::insert::removed_final_hf_slots(&rej).is_none(), "{label}: marker cleaned up");
+        assert!(crate::cmd::insert::compare_hf_state(&rej).is_none(), "{label}: marker cleaned up");
     }
 
     // Subcase B: surviving final section B owns its own Header B (while C shared Header X with X);
@@ -3601,4 +3601,288 @@ fn rejected_section_separator_before_table_is_removed_and_selection_remaps() {
     assert!(s_two.doc.body[0].as_table().is_some());
     assert!(s_two.doc.body[1].as_para().is_some_and(|p| p.is_empty() && p.mark.ins.is_none()));
     assert!(s_two.doc.body[2].as_table().is_some());
+}
+
+/// #6276 CR6 finding (thread 4872740680): Reject All must strip a header/footer slot only when
+/// Compare explicitly recorded creating that slot. A native document whose surviving section has
+/// an existing explicit header with wholly-inserted content by Alice (empty date) and an unrelated
+/// section-break deletion by Alice (empty date) must resolve the header insertions in place,
+/// preserving the explicit empty header instead of stripping the slot and inheriting the preceding
+/// section's header.
+#[test]
+fn native_wholly_inserted_header_on_surviving_section_resolves_in_place_on_reject() {
+    use wordcraft_doc::{Revision, RevisionKind};
+
+    let tmp = TempTestDir::new("wc-cmp-6276-native-ins-hdr");
+
+    let mut doc = Document::new();
+    // Both revisions share author "Alice" and empty date "", matching the exact collision pattern.
+    doc.revisions.push(Revision::new(RevisionKind::Insert, "Alice", ""));
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", ""));
+
+    let h0 = add_hf(&mut doc, false, "Preceding Section Header");
+    let mut h1_para = Paragraph::with_text("Alice Draft", CharProps { ins: Some(0), ..Default::default() });
+    h1_para.mark.ins = Some(0);
+    let h1 = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(h1_para))]);
+
+    let mut del_brk = Paragraph::new();
+    del_brk.section = Some(Box::new(SectionProps::default()));
+    del_brk.mark.del = Some(1);
+
+    doc.body = vec![
+        text_para("Section 0 body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h0), ..Default::default() }, ..Default::default() }),
+        text_para("Section 1 body (surviving explicit header with tracked insertion)."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h1), ..Default::default() }, ..Default::default() }),
+        text_para("Section 2 body."),
+        Arc::new(Block::Para(del_brk)),
+        text_para("Section 3 body."),
+    ];
+
+    let saved = tmp.path("native-ins.docx");
+    crate::io::save_path(&saved, &doc).unwrap();
+    let reopened = crate::io::open_path(&saved).unwrap();
+
+    for (label, input) in [("native-mem", doc), ("native-rt", reopened)] {
+        let rej = resolve_and_roundtrip(&tmp, label, input, false);
+        assert_no_dangling_or_orphaned_hf(&rej, label);
+        assert_eq!(rej.sections().len(), 4, "{label}: all 4 sections remain on Reject All");
+        let s0_hdr = rej.sections()[0].1.headers.default.expect("section 0 keeps Preceding Section Header");
+        assert_part_live(&rej, s0_hdr, "Preceding Section Header", label);
+        let s1_hdr = rej.sections()[1].1.headers.default.expect("section 1 MUST keep its explicit header slot (never stripped to inherit section 0)");
+        assert_ne!(s1_hdr, s0_hdr, "{label}: section 1 keeps its own distinct header part");
+        assert_part_live(&rej, s1_hdr, "", label);
+    }
+}
+
+/// #6276 CR6 finding (thread 4872740696): when Compare marks a final header slot for removal,
+/// editing or replacing that final header after Compare (via `insert.header` or direct story edit)
+/// must invalidate the removal record so Accept All preserves the user's new live header instead
+/// of clearing/deleting it. Unchanged obsolete final slots (including shared ones) still clear.
+#[test]
+fn post_compare_edit_of_final_header_preserves_live_header_on_accept() {
+    use wordcraft_doc::Pos;
+
+    let tmp = TempTestDir::new("wc-cmp-6276-post-cmp-edit");
+
+    // Fixture A: `[A (A Header), B (inherits), C (Old Final)]` -> `[A (A Header), B (inherits)]`.
+    let mut base = Document::new();
+    let h_a = add_hf(&mut base, false, "A Header");
+    let h_c = add_hf(&mut base, false, "Old Final Header");
+    base.body = vec![
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+        break_para(SectionProps::default()),
+        text_para("Section C body."),
+    ];
+    base.last_section.headers.default = Some(h_c);
+
+    let mut rev = Document::new();
+    let rh_a = add_hf(&mut rev, false, "A Header");
+    rev.body = vec![
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+    ];
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "edit-final", base, &rev);
+
+    // Case 1: User calls `insert.header` on the final section (reusing the part ID with unmarked text).
+    for (label, doc) in [("insert-hdr-mem", compared.clone()), ("insert-hdr-rt", reopened.clone())] {
+        let mut s = Session::new(doc);
+        let last_block = s.doc.body.len() - 1;
+        s.sel = crate::Selection::caret(Pos::body(last_block, 0));
+        s.run("insert.header", &json!({"text": "User Replacement Header"})).unwrap();
+        let after_edit_path = tmp.path(&format!("{label}-edited.docx"));
+        crate::io::save_path(&after_edit_path, &s.doc).unwrap();
+        let edited_rt = crate::io::open_path(&after_edit_path).unwrap();
+
+        let acc = resolve_and_roundtrip(&tmp, label, edited_rt, true);
+        assert_no_dangling_or_orphaned_hf(&acc, label);
+        assert_eq!(acc.sections().len(), 2, "{label}: 2 surviving sections");
+        let final_hdr = acc.last_section.headers.default.expect("edited final header must survive Accept All");
+        assert_part_live(&acc, final_hdr, "User Replacement Header", label);
+        assert_part_live(&acc, acc.sections()[0].1.headers.default.unwrap(), "A Header", label);
+    }
+
+    // Case 2: Direct edit to the final header story (without `insert.header`), exercising
+    // fingerprint validation even across DOCX round-trip.
+    {
+        let mut edited = reopened.clone();
+        let final_id = edited.last_section.headers.default.expect("final header exists");
+        edited.set_story(StoryRef::Part(final_id), vec![text_para("Direct Typed Final")]).unwrap();
+        let p = tmp.path("direct-edit.docx");
+        crate::io::save_path(&p, &edited).unwrap();
+        let edited_rt = crate::io::open_path(&p).unwrap();
+
+        let acc = resolve_and_roundtrip(&tmp, "direct-edit-acc", edited_rt, true);
+        assert_no_dangling_or_orphaned_hf(&acc, "direct-edit-acc");
+        let final_hdr = acc.last_section.headers.default.expect("directly edited final header must survive Accept All");
+        assert_part_live(&acc, final_hdr, "Direct Typed Final", "direct-edit-acc");
+    }
+
+    // Case 3: Compare also staged a gained final replacement on a trailing deleted break, then
+    // user replaces the final header via `insert.header`: Accept All must keep User Final and leave
+    // zero orphaned parts.
+    let mut base_staged = Document::new();
+    let old_fin = add_hf(&mut base_staged, false, "Old Final");
+    base_staged.body = vec![text_para("Keep body."), break_para(SectionProps::default()), text_para("Deleted tail.")];
+    base_staged.last_section.headers.default = Some(old_fin);
+
+    let mut rev_staged = Document::new();
+    let new_fin = add_hf(&mut rev_staged, false, "New Staged Final");
+    rev_staged.body = vec![text_para("Keep body.")];
+    rev_staged.last_section.headers.default = Some(new_fin);
+
+    let (_, staged_rt) = compare_and_roundtrip(&tmp, "staged-edit", base_staged, &rev_staged);
+    let mut s_staged = Session::new(staged_rt);
+    let last_blk = s_staged.doc.body.len() - 1;
+    s_staged.sel = crate::Selection::caret(Pos::body(last_blk, 0));
+    s_staged.run("insert.header", &json!({"text": "User Override Final"})).unwrap();
+    let acc_staged = resolve_and_roundtrip(&tmp, "staged-edit-acc", s_staged.doc, true);
+    assert_no_dangling_or_orphaned_hf(&acc_staged, "staged-edit-acc");
+    assert_eq!(acc_staged.sections().len(), 1);
+    let kept_id = acc_staged.last_section.headers.default.expect("user override final header survives");
+    assert_part_live(&acc_staged, kept_id, "User Override Final", "staged-edit-acc");
+    assert_eq!(stored_hf_ids(&acc_staged).len(), 1, "obsolete Compare-staged part cleaned up with zero orphans");
+}
+
+/// #6276 CR6 finding (thread 4872740734): comparing a pending Compare DOCX against an exact copy
+/// (e.g. with `formatting: false` or `true`) must preserve pending final-slot removal evidence when
+/// the corresponding trailing deleted break and final slot are unchanged, and must invalidate that
+/// evidence when either target changes.
+#[test]
+fn noop_compare_preserves_pending_final_slot_evidence_and_invalidates_when_targets_change() {
+    let tmp = TempTestDir::new("wc-cmp-6276-noop-final-slot");
+
+    // Shared-final-header fixture: `[X (Header X), A (Header A), B (inherits A), C (Header X)]`
+    // -> `[X (Header X), A (Header A), B (inherits A)]`.
+    let mut base = Document::new();
+    let h_x = add_hf(&mut base, false, "Header X");
+    let h_a = add_hf(&mut base, false, "Header A");
+    base.body = vec![
+        text_para("Section X body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_x), ..Default::default() }, ..Default::default() }),
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+        break_para(SectionProps::default()),
+        text_para("Section C deleted body."),
+    ];
+    base.last_section.headers.default = Some(h_x);
+
+    let mut rev = Document::new();
+    let rh_x = add_hf(&mut rev, false, "Header X");
+    let rh_a = add_hf(&mut rev, false, "Header A");
+    rev.body = vec![
+        text_para("Section X body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_x), ..Default::default() }, ..Default::default() }),
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+    ];
+
+    let (_, pending) = compare_and_roundtrip(&tmp, "noop-base", base, &rev);
+    let pending_copy_path = tmp.path("pending-copy.docx");
+    crate::io::save_path(&pending_copy_path, &pending).unwrap();
+
+    // Case 1: No-op Compare against an exact copy with both `formatting: false` and `formatting: true`.
+    for formatting in [false, true] {
+        let label = if formatting { "noop-fmt-true" } else { "noop-fmt-false" };
+        let mut s = Session::new(pending.clone());
+        s.run(
+            "review.compare",
+            &json!({
+                "path": pending_copy_path.to_string_lossy(),
+                "caseChanges": true,
+                "whiteSpace": true,
+                "formatting": formatting,
+                "level": "word",
+                "showIn": "new",
+            }),
+        )
+        .unwrap();
+        let cmp2_path = tmp.path(&format!("{label}-cmp2.docx"));
+        crate::io::save_path(&cmp2_path, &s.doc).unwrap();
+        let cmp2_rt = crate::io::open_path(&cmp2_path).unwrap();
+
+        assert!(
+            crate::cmd::insert::compare_hf_state(&cmp2_rt).is_some_and(|st| !st.removed_final.is_empty()),
+            "{label}: pending final-slot removal evidence preserved across no-op Compare"
+        );
+
+        let acc = resolve_and_roundtrip(&tmp, label, cmp2_rt, true);
+        assert_no_dangling_or_orphaned_hf(&acc, label);
+        assert_eq!(acc.sections().len(), 3, "{label}: X, A, B survive");
+        assert_part_live(&acc, acc.sections()[0].1.headers.default.expect("X keeps Header X"), "Header X", label);
+        assert_part_live(&acc, acc.sections()[1].1.headers.default.expect("A keeps Header A"), "Header A", label);
+        assert_eq!(acc.last_section.headers.default, None, "{label}: obsolete Header X reference cleared on final section B");
+        assert!(crate::cmd::insert::compare_hf_state(&acc).is_none(), "{label}: marker cleaned up after Accept All");
+    }
+
+    // Case 2: Invalidate when the target trailing deleted break changes (becomes a live break).
+    let mut live_break_rev = pending.clone();
+    for blk in &mut live_break_rev.body {
+        if let Block::Para(p) = Arc::make_mut(blk)
+            && p.section.is_some()
+            && p.mark.del.is_some()
+        {
+            p.mark.del = None;
+            p.touch();
+        }
+    }
+    let live_rev_path = tmp.path("live-break-rev.docx");
+    crate::io::save_path(&live_rev_path, &live_break_rev).unwrap();
+    let mut s_inv_brk = Session::new(pending.clone());
+    s_inv_brk
+        .run(
+            "review.compare",
+            &json!({
+                "path": live_rev_path.to_string_lossy(),
+                "caseChanges": true,
+                "whiteSpace": true,
+                "formatting": false,
+                "level": "word",
+                "showIn": "new",
+            }),
+        )
+        .unwrap();
+    assert!(
+        crate::cmd::insert::compare_hf_state(&s_inv_brk.doc).is_none(),
+        "invalidates pending final-slot evidence when the trailing break is no longer deleted"
+    );
+
+    // Case 3: Invalidate when the target final slot changes before a no-op Compare.
+    let mut edited_pending = pending;
+    let new_final_id = add_hf(&mut edited_pending, false, "Edited Before Noop");
+    edited_pending.last_section.headers.default = Some(new_final_id);
+    let edited_copy_path = tmp.path("edited-pending-copy.docx");
+    crate::io::save_path(&edited_copy_path, &edited_pending).unwrap();
+    let mut s_inv_slot = Session::new(edited_pending);
+    s_inv_slot
+        .run(
+            "review.compare",
+            &json!({
+                "path": edited_copy_path.to_string_lossy(),
+                "caseChanges": true,
+                "whiteSpace": true,
+                "formatting": false,
+                "level": "word",
+                "showIn": "new",
+            }),
+        )
+        .unwrap();
+    assert!(
+        crate::cmd::insert::compare_hf_state(&s_inv_slot.doc).is_none(),
+        "invalidates pending final-slot evidence when the final slot content changed"
+    );
+    let acc_edited = resolve_and_roundtrip(&tmp, "inv-slot-acc", s_inv_slot.doc, true);
+    assert_no_dangling_or_orphaned_hf(&acc_edited, "inv-slot-acc");
+    assert_part_live(
+        &acc_edited,
+        acc_edited.last_section.headers.default.expect("edited final header survives"),
+        "Edited Before Noop",
+        "inv-slot-acc",
+    );
 }

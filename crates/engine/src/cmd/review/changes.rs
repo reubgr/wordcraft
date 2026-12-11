@@ -298,6 +298,68 @@ fn section_hf_ids(sec: &wordcraft_doc::section::SectionProps) -> [Option<u32>; 6
     [sec.headers.default, sec.headers.first, sec.headers.even, sec.footers.default, sec.footers.first, sec.footers.even]
 }
 
+/// Mutable reference to header/footer slot `0..6` of `sec`.
+fn section_hf_slot_mut(sec: &mut wordcraft_doc::section::SectionProps, slot: usize) -> Option<&mut Option<u32>> {
+    match slot {
+        0 => Some(&mut sec.headers.default),
+        1 => Some(&mut sec.headers.first),
+        2 => Some(&mut sec.headers.even),
+        3 => Some(&mut sec.footers.default),
+        4 => Some(&mut sec.footers.first),
+        5 => Some(&mut sec.footers.even),
+        _ => None,
+    }
+}
+
+/// Removes any header/footer part IDs in `candidates` that are no longer referenced by any section.
+fn remove_unreferenced_hf_parts(doc: &mut wordcraft_doc::Document, candidates: &[u32]) {
+    if candidates.is_empty() {
+        return;
+    }
+    let mut referenced: std::collections::HashSet<u32> = section_hf_ids(&doc.last_section).into_iter().flatten().collect();
+    for b in &doc.body {
+        if let wordcraft_doc::Block::Para(p) = &**b
+            && let Some(sec) = p.section.as_deref()
+        {
+            referenced.extend(section_hf_ids(sec).into_iter().flatten());
+        }
+    }
+    for &id in candidates {
+        if !referenced.contains(&id)
+            && doc.parts.get(&id).is_some_and(|part| matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
+        {
+            doc.parts.remove(&id);
+        }
+    }
+}
+
+/// Which `doc.last_section` header/footer slots (`0..6`) still match their Compare-recorded
+/// removal evidence: the trailing merge group carries the recorded revision key `(author, date)`
+/// AND `doc.last_section`'s current part still has the exact obsolete content fingerprint recorded
+/// by Compare (so any post-Compare user edit or replacement invalidates the removal).
+fn active_removed_final_hf_slots(
+    doc: &wordcraft_doc::Document,
+    state: Option<&crate::cmd::insert::CompareHfState>,
+    group_revs: &std::collections::BTreeSet<(String, String)>,
+) -> [bool; 6] {
+    let mut out = [false; 6];
+    let Some(state) = state else { return out };
+    let last_slots = section_hf_ids(&doc.last_section);
+    for entry in &state.removed_final {
+        let slot = entry.slot as usize;
+        let rev_key = (entry.author.clone(), entry.date.clone());
+        if slot < 6
+            && group_revs.contains(&rev_key)
+            && let Some(pid) = last_slots.get(slot).copied().flatten()
+            && doc.parts.get(&pid).is_some_and(|p| crate::cmd::insert::hf_part_fingerprint(p) == entry.fingerprint)
+            && let Some(flag) = out.get_mut(slot)
+        {
+            *flag = true;
+        }
+    }
+    out
+}
+
 /// Whether `part` is a header or footer whose entire content (every paragraph's runs and
 /// paragraph mark, including inside any tables) is marked deleted by a revision in `allowed_revs`.
 fn is_wholly_deleted_hf_by(
@@ -341,16 +403,19 @@ fn is_wholly_deleted_hf_by(
 /// sections participating in a section-break deletion in this resolution (never referenced by any
 /// surviving section whose break is untouched) whose entire content is marked deleted by a
 /// revision matching a deleted section break in their merge group.
-fn deleted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
-    deleted_section_hf_parts_inner(doc).0
+fn deleted_section_hf_parts(doc: &wordcraft_doc::Document, state: Option<&crate::cmd::insert::CompareHfState>) -> (Vec<u32>, [bool; 6]) {
+    let (ids, _, active_removed) = deleted_section_hf_parts_inner(doc, state);
+    (ids, active_removed)
 }
 
 #[cfg(test)]
 pub(super) fn deleted_section_hf_parts_with_stats(doc: &wordcraft_doc::Document) -> (Vec<u32>, usize) {
-    deleted_section_hf_parts_inner(doc)
+    let state = crate::cmd::insert::compare_hf_state(doc);
+    let (ids, retained, _) = deleted_section_hf_parts_inner(doc, state.as_ref());
+    (ids, retained)
 }
 
-fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document) -> (Vec<u32>, usize) {
+fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document, state: Option<&crate::cmd::insert::CompareHfState>) -> (Vec<u32>, usize, [bool; 6]) {
     let mut sections: Vec<(&wordcraft_doc::section::SectionProps, Option<u32>)> = Vec::new();
     for b in &doc.body {
         if let wordcraft_doc::Block::Para(p) = &**b
@@ -360,7 +425,7 @@ fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document) -> (Vec<u32>, u
         }
     }
     if sections.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, [false; 6]);
     }
     sections.push((&doc.last_section, None));
 
@@ -368,6 +433,7 @@ fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document) -> (Vec<u32>, u
     let mut protected: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     let mut group_rev_sets: Vec<std::collections::BTreeSet<(String, String)>> = Vec::new();
     let mut candidate_groups: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+    let mut trailing_removed_final = [false; 6];
 
     let mut start = 0usize;
     while start < total {
@@ -392,14 +458,12 @@ fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document) -> (Vec<u32>, u
             } else {
                 // Trailing merge group: `last_section` has no deleted section break of its own, so
                 // its explicit header/footer references are retained unless the document carries
-                // explicit Compare evidence that the final slot itself is being removed with a
+                // still-valid Compare evidence that the final slot itself is being removed with a
                 // revision matching this merge group (and the part is not shared across every
                 // section in the group).
                 let group = sections.get(start..total).unwrap_or_default();
-                let removed_final = crate::cmd::insert::removed_final_hf_slots(doc)
-                    .filter(|(rev_key, _)| group_revs.contains(rev_key))
-                    .map(|(_, slots)| slots)
-                    .unwrap_or([false; 6]);
+                let removed_final = active_removed_final_hf_slots(doc, state, &group_revs);
+                trailing_removed_final = removed_final;
                 if let Some((last_sec, _)) = group.last() {
                     for (slot, last_id) in section_hf_ids(last_sec).into_iter().enumerate() {
                         let Some(id) = last_id else { continue };
@@ -442,7 +506,7 @@ fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document) -> (Vec<u32>, u
         })
         .map(|(id, _)| id)
         .collect();
-    (ids, retained_rev_keys)
+    (ids, retained_rev_keys, trailing_removed_final)
 }
 
 /// Whether `part` is a header or footer whose entire content (every paragraph's runs and
@@ -491,15 +555,24 @@ fn is_wholly_inserted_hf_by(
     saw_para
 }
 
-/// Header and footer part IDs eligible to be stripped on Reject All: parts whose entire content
-/// (including every paragraph mark) is marked inserted by a revision matching a tracked
-/// section-break deletion or insertion in the document body.
-fn inserted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
+/// Strips header/footer slots that Compare explicitly inserted (recorded in [`CompareHfState`])
+/// during Reject All, leaving ordinary tracked insertions inside pre-existing explicit headers
+/// intact to be resolved in place. Only clears a recorded slot when a matching tracked section
+/// break still exists in `doc.body`, the slot's part still matches Compare's fingerprint, and its
+/// content is wholly inserted by that revision; any part left unreferenced is removed from
+/// `doc.parts`.
+fn resolve_inserted_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&crate::cmd::insert::CompareHfState>) {
+    let Some(state) = state else { return };
+    if state.inserted.is_empty() {
+        return;
+    }
     let mut section_revs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
-    for b in &doc.body {
+    let mut break_body_indices: Vec<usize> = Vec::new();
+    for (idx, b) in doc.body.iter().enumerate() {
         if let wordcraft_doc::Block::Para(p) = &**b
             && p.section.is_some()
         {
+            break_body_indices.push(idx);
             if let Some(id) = p.mark.del {
                 section_revs.insert(del_rev_key(doc, id));
             }
@@ -509,53 +582,151 @@ fn inserted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
         }
     }
     if section_revs.is_empty() {
-        return Vec::new();
+        return;
     }
-    doc.parts.iter().filter(|(_, part)| is_wholly_inserted_hf_by(doc, part, &section_revs)).map(|(&id, _)| id).collect()
-}
 
-/// Resolves `doc.last_section` header/footer slots marked for removal by Compare during Accept
-/// All, when the trailing merge group's deleted section breaks match the marker's revision key.
-///
-/// If a wholly-inserted gained final part was staged on a deleted break in the trailing merge
-/// group, installs it onto `doc.last_section` (so it wins over any intervening deleted section's
-/// protected shared header/footer reference); otherwise clears the obsolete reference on
-/// `doc.last_section` so a shared part retained by another surviving section does not linger on
-/// the final section or shadow an inherited/surviving header. Any header/footer part left
-/// unreferenced by every section after clearing is removed from `doc.parts`.
-fn resolve_removed_final_hf_slots(doc: &mut wordcraft_doc::Document) {
-    let Some((rev_key, removed_final)) = crate::cmd::insert::removed_final_hf_slots(doc) else {
-        return;
-    };
-    let mut trailing_secs: Vec<[Option<u32>; 6]> = Vec::new();
-    let mut group_revs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
-    for b in doc.body.iter().rev() {
-        let wordcraft_doc::Block::Para(p) = &**b else { continue };
-        let Some(sec) = p.section.as_deref() else { continue };
-        let Some(del_id) = p.mark.del else { break };
-        group_revs.insert(del_rev_key(doc, del_id));
-        trailing_secs.push(section_hf_ids(sec));
-    }
-    if trailing_secs.is_empty() || !group_revs.contains(&rev_key) {
-        return;
-    }
-    let mut replacements: [Option<u32>; 6] = [None; 6];
-    for (slot, flag) in removed_final.into_iter().enumerate() {
-        if !flag {
+    let mut cleared_ids: Vec<u32> = Vec::new();
+    for entry in &state.inserted {
+        let slot = entry.slot as usize;
+        if slot >= 6 {
             continue;
         }
-        for slots in &trailing_secs {
-            if let Some(pid) = slots.get(slot).copied().flatten()
-                && doc.parts.get(&pid).is_some_and(|part| is_wholly_inserted_hf_by(doc, part, &group_revs))
-            {
-                if let Some(dst) = replacements.get_mut(slot) {
-                    *dst = Some(pid);
+        let rev_key = (entry.author.clone(), entry.date.clone());
+        if !section_revs.contains(&rev_key) {
+            continue;
+        }
+        let current_id = match entry.sec {
+            None => section_hf_ids(&doc.last_section).get(slot).copied().flatten(),
+            Some(ord) => break_body_indices
+                .get(ord)
+                .and_then(|&bi| doc.body.get(bi))
+                .and_then(|b| b.as_para())
+                .and_then(|p| p.section.as_deref())
+                .and_then(|sec| section_hf_ids(sec).get(slot).copied().flatten()),
+        };
+        let Some(pid) = current_id else { continue };
+        let allowed = std::collections::BTreeSet::from([rev_key]);
+        let verified = doc
+            .parts
+            .get(&pid)
+            .is_some_and(|part| crate::cmd::insert::hf_part_fingerprint(part) == entry.fingerprint && is_wholly_inserted_hf_by(doc, part, &allowed));
+        if !verified {
+            continue;
+        }
+        match entry.sec {
+            None => {
+                if let Some(dst) = section_hf_slot_mut(&mut doc.last_section, slot) {
+                    *dst = None;
+                    cleared_ids.push(pid);
                 }
-                break;
+            }
+            Some(ord) => {
+                if let Some(&bi) = break_body_indices.get(ord)
+                    && let Some(blk) = doc.body.get_mut(bi)
+                    && let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(blk)
+                    && let Some(sec) = p.section.as_deref_mut()
+                    && let Some(dst) = section_hf_slot_mut(sec, slot)
+                {
+                    *dst = None;
+                    p.touch();
+                    cleared_ids.push(pid);
+                }
             }
         }
     }
+    remove_unreferenced_hf_parts(doc, &cleared_ids);
+}
+
+/// Resolves `doc.last_section` header/footer slots whose Compare removal evidence (`active_removed`,
+/// validated against `doc.last_section`'s content fingerprint before header stripping) still holds
+/// during Accept All.
+///
+/// If a Compare-staged wholly-inserted gained final part sits on a deleted break in the trailing
+/// merge group, installs it onto `doc.last_section` (so it wins over any intervening deleted
+/// section's protected shared header/footer reference); otherwise clears the obsolete reference on
+/// `doc.last_section` so a shared part retained by another surviving section does not linger on
+/// the final section or shadow an inherited/surviving header. When a final slot's removal evidence
+/// was invalidated (e.g. the user edited the final header after Compare), preserves the edited
+/// header and discards any obsolete Compare-staged part sitting on a trailing deleted break so it
+/// never leaks as an orphaned part.
+fn resolve_removed_final_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&crate::cmd::insert::CompareHfState>, active_removed: [bool; 6]) {
+    let Some(state) = state else {
+        return;
+    };
+    let mut break_indices: Vec<(usize, usize)> = Vec::new();
+    for (idx, b) in doc.body.iter().enumerate() {
+        if matches!(&**b, wordcraft_doc::Block::Para(p) if p.section.is_some()) {
+            let ord = break_indices.len();
+            break_indices.push((idx, ord));
+        }
+    }
+    let mut trailing_secs: Vec<(usize, usize, [Option<u32>; 6])> = Vec::new();
+    let mut group_revs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    for &(body_idx, ord) in break_indices.iter().rev() {
+        let Some(wordcraft_doc::Block::Para(p)) = doc.body.get(body_idx).map(|b| &**b) else { continue };
+        let Some(sec) = p.section.as_deref() else { continue };
+        let Some(del_id) = p.mark.del else { break };
+        group_revs.insert(del_rev_key(doc, del_id));
+        trailing_secs.push((body_idx, ord, section_hf_ids(sec)));
+    }
+    if trailing_secs.is_empty() {
+        return;
+    }
+
+    let is_compare_staged = |doc: &wordcraft_doc::Document, ord: usize, slot: usize, pid: u32| -> bool {
+        state.inserted.iter().any(|entry| {
+            entry.sec == Some(ord)
+                && entry.slot as usize == slot
+                && group_revs.contains(&(entry.author.clone(), entry.date.clone()))
+                && doc.parts.get(&pid).is_some_and(|part| {
+                    let allowed = std::collections::BTreeSet::from([(entry.author.clone(), entry.date.clone())]);
+                    crate::cmd::insert::hf_part_fingerprint(part) == entry.fingerprint && is_wholly_inserted_hf_by(doc, part, &allowed)
+                })
+        })
+    };
+
+    let mut replacements: [Option<u32>; 6] = [None; 6];
     let mut cleared_ids: Vec<u32> = Vec::new();
+    let mut drop_staged: Vec<(usize, usize, u32)> = Vec::new();
+
+    for (slot, flag) in active_removed.into_iter().enumerate() {
+        if flag {
+            for &(_, ord, slots) in &trailing_secs {
+                if let Some(pid) = slots.get(slot).copied().flatten()
+                    && is_compare_staged(doc, ord, slot, pid)
+                {
+                    if let Some(dst) = replacements.get_mut(slot) {
+                        *dst = Some(pid);
+                    }
+                    break;
+                }
+            }
+        } else {
+            // The final slot was edited/invalidated: discard any obsolete Compare-staged part on a
+            // trailing deleted break so accepting the break doesn't orphan it in `doc.parts`.
+            for &(body_idx, ord, slots) in &trailing_secs {
+                if let Some(pid) = slots.get(slot).copied().flatten()
+                    && is_compare_staged(doc, ord, slot, pid)
+                {
+                    drop_staged.push((body_idx, slot, pid));
+                }
+            }
+        }
+    }
+
+    for (body_idx, slot, pid) in drop_staged {
+        if let Some(blk) = doc.body.get_mut(body_idx)
+            && let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(blk)
+            && let Some(sec) = p.section.as_deref_mut()
+            && let Some(dst) = section_hf_slot_mut(sec, slot)
+            && *dst == Some(pid)
+        {
+            *dst = None;
+            p.touch();
+            cleared_ids.push(pid);
+        }
+    }
+
     let targets = [
         &mut doc.last_section.headers.default,
         &mut doc.last_section.headers.first,
@@ -564,7 +735,7 @@ fn resolve_removed_final_hf_slots(doc: &mut wordcraft_doc::Document) {
         &mut doc.last_section.footers.first,
         &mut doc.last_section.footers.even,
     ];
-    for ((dst, flag), new_id) in targets.into_iter().zip(removed_final).zip(replacements) {
+    for ((dst, flag), new_id) in targets.into_iter().zip(active_removed).zip(replacements) {
         if !flag {
             continue;
         }
@@ -575,24 +746,7 @@ fn resolve_removed_final_hf_slots(doc: &mut wordcraft_doc::Document) {
         }
         *dst = new_id;
     }
-    if cleared_ids.is_empty() {
-        return;
-    }
-    let mut referenced: std::collections::HashSet<u32> = section_hf_ids(&doc.last_section).into_iter().flatten().collect();
-    for b in &doc.body {
-        if let wordcraft_doc::Block::Para(p) = &**b
-            && let Some(sec) = p.section.as_deref()
-        {
-            referenced.extend(section_hf_ids(sec).into_iter().flatten());
-        }
-    }
-    for id in cleared_ids {
-        if !referenced.contains(&id)
-            && doc.parts.get(&id).is_some_and(|part| matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
-        {
-            doc.parts.remove(&id);
-        }
-    }
+    remove_unreferenced_hf_parts(doc, &cleared_ids);
 }
 
 /// Byte offset after resolving the runs in the endpoint's original paragraph.
@@ -665,12 +819,15 @@ fn remap_after_removed_para(s: &mut Session, story: StoryRef, path: &wordcraft_d
 }
 
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
-    let strip_hf = if accept { deleted_section_hf_parts(&s.doc) } else { inserted_section_hf_parts(&s.doc) };
-    crate::cmd::insert::strip_headers(&mut s.doc, &strip_hf);
+    let compare_state = crate::cmd::insert::compare_hf_state(&s.doc);
     if accept {
-        resolve_removed_final_hf_slots(&mut s.doc);
+        let (strip_hf, active_removed) = deleted_section_hf_parts(&s.doc, compare_state.as_ref());
+        crate::cmd::insert::strip_headers(&mut s.doc, &strip_hf);
+        resolve_removed_final_hf_slots(&mut s.doc, compare_state.as_ref(), active_removed);
+    } else {
+        resolve_inserted_hf_slots(&mut s.doc, compare_state.as_ref());
     }
-    crate::cmd::insert::clear_removed_final_hf_slots(&mut s.doc);
+    crate::cmd::insert::clear_compare_hf_state(&mut s.doc);
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, accept));
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];

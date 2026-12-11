@@ -55,14 +55,19 @@ fn three_column_hf(s: &Session, style: &str) -> wordcraft_doc::Blocks {
 }
 
 pub(super) fn header_footer(s: &mut Session, v: &Value, header: bool) -> CmdResult {
+    let before = s.doc.parts.len();
     let id = hf_part(s, header);
+    let created = s.doc.parts.len() > before;
     let style = if header { "Header" } else { "Footer" };
+    let mut edited = created;
     if let Some(text) = p::str(v, "text") {
         let blocks = text.split('\n').map(|l| para_block(Paragraph::with_text(l, CharProps::default()).styled(style))).collect();
         s.doc.set_story(StoryRef::Part(id), blocks)?;
+        edited = true;
     } else if p::str(v, "preset") == Some("blankThree") {
         let blocks = three_column_hf(s, style);
         s.doc.set_story(StoryRef::Part(id), blocks)?;
+        edited = true;
     } else if let Some(preset) = p::str(v, "preset") {
         let mut para = Paragraph::new().styled(style);
         match preset {
@@ -83,6 +88,10 @@ pub(super) fn header_footer(s: &mut Session, v: &Value, header: bool) -> CmdResu
             }
         }
         s.doc.set_story(StoryRef::Part(id), vec![para_block(para)])?;
+        edited = true;
+    }
+    if edited {
+        invalidate_compare_hf_for_part(&mut s.doc, id);
     }
     s.sel = Selection::caret(s.doc.start_of(StoryRef::Part(id)));
     Ok(json!({"story": id}))
@@ -145,6 +154,8 @@ pub(super) fn remove_first_hf(s: &mut Session, header: bool) -> Result<bool, Cmd
     let section = if last { &mut s.doc.last_section } else { s.doc.section_mut(end) };
     let set = if header { &mut section.headers } else { &mut section.footers };
     set.first = replacement;
+    let first_slot = if header { 1u8 } else { 4u8 };
+    invalidate_compare_hf_slot(&mut s.doc, if last { None } else { Some(index) }, first_slot);
     s.sel = s.hf_return.take().unwrap_or_else(|| Selection::caret(s.doc.start_of(StoryRef::Body)));
     Ok(true)
 }
@@ -169,6 +180,7 @@ pub(super) fn create_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
             let id = hf_part(s, header);
             if s.doc.parts.len() > before {
                 s.new_header_parts.push(id);
+                invalidate_compare_hf_for_part(&mut s.doc, id);
             }
             id
         }
@@ -275,26 +287,127 @@ pub(crate) fn strip_headers(doc: &mut wordcraft_doc::Document, ids: &[u32]) -> b
     any
 }
 
-/// Custom XML part storing which `doc.last_section` header/footer slots (`0..6`) Compare marked
-/// for removal on Accept All when the original final section was deleted (#6276). Stored via
-/// `Document::passthrough` (the same OPC customXml mechanism used by `fit_state`) so it survives
-/// DOCX round-trip without adding model fields or touching unrelated user metadata, and cleared
-/// when Accept All / Reject All resolves the document.
-const REMOVED_FINAL_HF_PART: &str = "customxml/wordcraft_compare_final_hf.xml";
-const REMOVED_FINAL_HF_EMBEDDED: &str = "wordcraft:embedded.parts";
-const REMOVED_FINAL_HF_ROOTS: &str = "wordcraft:customXml.roots";
-const REMOVED_FINAL_HF_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml";
-const REMOVED_FINAL_HF_KIND: &str = "wordcraft-compare-final-hf-v1";
-const REMOVED_FINAL_HF_TAG: &str = "wordcraftCompareFinalHf";
-const REMOVED_FINAL_HF_OPEN: &str =
-    r#"<?xml version="1.0" encoding="UTF-8"?><wordcraftCompareFinalHf xmlns="urn:wordcraft:compare" kind="wordcraft-compare-final-hf-v1">"#;
-const REMOVED_FINAL_HF_CLOSE: &str = "</wordcraftCompareFinalHf>";
+/// Custom XML part storing Compare's section header/footer slot evidence (#6276):
+/// - which `doc.last_section` slots (`0..6`) Compare marked for removal on Accept All when the
+///   original final section was deleted (with revision key and obsolete-part content fingerprint);
+/// - which section slots (`sec: Option<usize>`, `slot: 0..6`) Compare explicitly populated with a
+///   wholly-inserted header/footer part (so Reject All strips only Compare-created slots while
+///   resolving ordinary tracked insertions in pre-existing explicit headers in place).
+///
+/// Stored via `Document::passthrough` (the same OPC customXml mechanism used by `fit_state`) so it
+/// survives DOCX round-trip without adding model fields or touching unrelated user metadata, and
+/// cleared when Accept All / Reject All resolves the document.
+const COMPARE_HF_PART: &str = "customxml/wordcraft_compare_final_hf.xml";
+const COMPARE_HF_EMBEDDED: &str = "wordcraft:embedded.parts";
+const COMPARE_HF_ROOTS: &str = "wordcraft:customXml.roots";
+const COMPARE_HF_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml";
+const COMPARE_HF_KIND: &str = "wordcraft-compare-hf-v2";
+const COMPARE_HF_TAG: &str = "wordcraftCompareFinalHf";
+const COMPARE_HF_OPEN: &str =
+    r#"<?xml version="1.0" encoding="UTF-8"?><wordcraftCompareFinalHf xmlns="urn:wordcraft:compare" kind="wordcraft-compare-hf-v2">"#;
+const COMPARE_HF_CLOSE: &str = "</wordcraftCompareFinalHf>";
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct RemovedFinalHfRecord {
-    author: String,
-    date: String,
-    slots: Vec<u8>,
+/// One `doc.last_section` header/footer slot (`0..6`) Compare marked for removal on Accept All.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RemovedFinalHfSlot {
+    pub slot: u8,
+    pub author: String,
+    pub date: String,
+    pub fingerprint: u64,
+}
+
+/// One section header/footer slot (`sec`: `Some(break_ordinal)` or `None` for `doc.last_section`,
+/// `slot`: `0..6`) explicitly populated by Compare with a wholly-inserted part.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct InsertedHfSlot {
+    pub sec: Option<usize>,
+    pub slot: u8,
+    pub author: String,
+    pub date: String,
+    pub fingerprint: u64,
+}
+
+/// Persisted Compare header/footer slot-evidence state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CompareHfState {
+    #[serde(default)]
+    pub removed_final: Vec<RemovedFinalHfSlot>,
+    #[serde(default)]
+    pub inserted: Vec<InsertedHfSlot>,
+}
+
+impl CompareHfState {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.removed_final.is_empty() && self.inserted.is_empty()
+    }
+}
+
+fn fnv1a_byte(h: &mut u64, b: u8) {
+    *h ^= u64::from(b);
+    *h = h.wrapping_mul(0x1000_0000_01b3);
+}
+
+fn fnv1a_bytes(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        fnv1a_byte(h, b);
+    }
+}
+
+fn fnv1a_u64(h: &mut u64, v: u64) {
+    fnv1a_bytes(h, &v.to_le_bytes());
+}
+
+fn fnv1a_blocks(h: &mut u64, blocks: &[std::sync::Arc<Block>]) {
+    fnv1a_u64(h, blocks.len() as u64);
+    for blk in blocks {
+        match &**blk {
+            Block::Para(p) => {
+                fnv1a_byte(h, 1);
+                let mark_flags = u8::from(p.mark.ins.is_some()) | (u8::from(p.mark.del.is_some()) << 1);
+                fnv1a_byte(h, mark_flags);
+                fnv1a_u64(h, p.objects.len() as u64);
+                let mut prev_flags: Option<u8> = None;
+                for (range, cp) in p.run_ranges() {
+                    let slice = p.text.get(range).unwrap_or_default();
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    let flags = u8::from(cp.ins.is_some()) | (u8::from(cp.del.is_some()) << 1);
+                    if prev_flags != Some(flags) {
+                        fnv1a_byte(h, 0xFF);
+                        fnv1a_byte(h, flags);
+                        prev_flags = Some(flags);
+                    }
+                    fnv1a_bytes(h, slice.as_bytes());
+                }
+                fnv1a_byte(h, 0xFE);
+            }
+            Block::Table(t) => {
+                fnv1a_byte(h, 2);
+                fnv1a_u64(h, t.rows.len() as u64);
+                for row in &t.rows {
+                    fnv1a_u64(h, row.cells.len() as u64);
+                    for cell in &row.cells {
+                        fnv1a_blocks(h, &cell.blocks);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic FNV-1a 64-bit fingerprint of a header/footer part's content and tracked-change
+/// state, invariant across DOCX save/reopen (where part IDs and revision indices are renumbered).
+pub(crate) fn hf_part_fingerprint(part: &wordcraft_doc::Part) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let kind_tag = match part.kind {
+        PartKind::Header => 1u8,
+        PartKind::Footer => 2u8,
+        _ => 0u8,
+    };
+    fnv1a_byte(&mut h, kind_tag);
+    fnv1a_blocks(&mut h, &part.blocks);
+    h
 }
 
 fn xml_escape_text(s: &str) -> String {
@@ -344,7 +457,7 @@ fn append_manifest_line(doc: &mut wordcraft_doc::Document, key: &str, line: &str
     let updated = match doc.passthrough.get(key) {
         Some(existing) => {
             let mut text = String::from_utf8_lossy(existing).into_owned();
-            if text.lines().any(|l| l.split('\t').any(|f| f.eq_ignore_ascii_case(REMOVED_FINAL_HF_PART))) {
+            if text.lines().any(|l| l.split('\t').any(|f| f.eq_ignore_ascii_case(COMPARE_HF_PART))) {
                 return;
             }
             if !text.is_empty() && !text.ends_with('\n') {
@@ -363,7 +476,7 @@ fn remove_manifest_lines(doc: &mut wordcraft_doc::Document, key: &str) {
     let text = String::from_utf8_lossy(existing);
     let mut kept = String::new();
     for line in text.lines() {
-        if !line.split('\t').any(|f| f.eq_ignore_ascii_case(REMOVED_FINAL_HF_PART)) {
+        if !line.split('\t').any(|f| f.eq_ignore_ascii_case(COMPARE_HF_PART)) {
             kept.push_str(line);
             kept.push('\n');
         }
@@ -375,55 +488,102 @@ fn remove_manifest_lines(doc: &mut wordcraft_doc::Document, key: &str) {
     }
 }
 
-/// Clears any Compare final-section header/footer slot-removal record from `doc.passthrough`.
-pub(crate) fn clear_removed_final_hf_slots(doc: &mut wordcraft_doc::Document) {
-    let keys: Vec<String> = doc.passthrough.keys().filter(|k| k.eq_ignore_ascii_case(REMOVED_FINAL_HF_PART)).cloned().collect();
+/// Clears any Compare header/footer slot-evidence record from `doc.passthrough`.
+pub(crate) fn clear_compare_hf_state(doc: &mut wordcraft_doc::Document) {
+    let keys: Vec<String> = doc.passthrough.keys().filter(|k| k.eq_ignore_ascii_case(COMPARE_HF_PART)).cloned().collect();
     for key in keys {
         doc.passthrough.remove(&key);
     }
-    remove_manifest_lines(doc, REMOVED_FINAL_HF_EMBEDDED);
-    remove_manifest_lines(doc, REMOVED_FINAL_HF_ROOTS);
+    remove_manifest_lines(doc, COMPARE_HF_EMBEDDED);
+    remove_manifest_lines(doc, COMPARE_HF_ROOTS);
 }
 
-/// Records which `doc.last_section` header/footer slots (`0..6`) Compare marked for removal under
-/// revision key `(author, date)`. Replaces any prior record and clears it when no slots are set.
-pub(crate) fn set_removed_final_hf_slots(doc: &mut wordcraft_doc::Document, author: &str, date: &str, slots: [bool; 6]) {
-    clear_removed_final_hf_slots(doc);
-    let slot_indices: Vec<u8> = slots.iter().enumerate().filter_map(|(i, &on)| on.then_some(i as u8)).collect();
-    if slot_indices.is_empty() {
+/// Writes Compare header/footer slot-evidence state into `doc.passthrough`, clearing it when empty.
+pub(crate) fn set_compare_hf_state(doc: &mut wordcraft_doc::Document, state: &CompareHfState) {
+    clear_compare_hf_state(doc);
+    if state.is_empty() {
         return;
     }
-    let rec = RemovedFinalHfRecord { author: author.to_string(), date: date.to_string(), slots: slot_indices };
-    let Ok(json) = serde_json::to_string(&rec) else { return };
-    let xml = format!("{REMOVED_FINAL_HF_OPEN}{}{REMOVED_FINAL_HF_CLOSE}", xml_escape_text(&json));
-    doc.passthrough.insert(REMOVED_FINAL_HF_PART.into(), std::sync::Arc::new(xml.into_bytes()));
-    append_manifest_line(doc, REMOVED_FINAL_HF_EMBEDDED, &format!("P\t{REMOVED_FINAL_HF_PART}\tapplication/xml\n"));
-    append_manifest_line(doc, REMOVED_FINAL_HF_ROOTS, &format!("D\t{REMOVED_FINAL_HF_REL}\t{REMOVED_FINAL_HF_PART}\n"));
+    let Ok(json) = serde_json::to_string(state) else { return };
+    let xml = format!("{COMPARE_HF_OPEN}{}{COMPARE_HF_CLOSE}", xml_escape_text(&json));
+    doc.passthrough.insert(COMPARE_HF_PART.into(), std::sync::Arc::new(xml.into_bytes()));
+    append_manifest_line(doc, COMPARE_HF_EMBEDDED, &format!("P\t{COMPARE_HF_PART}\tapplication/xml\n"));
+    append_manifest_line(doc, COMPARE_HF_ROOTS, &format!("D\t{COMPARE_HF_REL}\t{COMPARE_HF_PART}\n"));
 }
 
-/// Reads the Compare final-section header/footer slot-removal record from `doc.passthrough`, if
-/// present and well-formed, returning `((author, date), slots_mask)`.
-pub(crate) fn removed_final_hf_slots(doc: &wordcraft_doc::Document) -> Option<((String, String), [bool; 6])> {
-    let bytes = doc.passthrough.iter().find(|(k, _)| k.eq_ignore_ascii_case(REMOVED_FINAL_HF_PART)).map(|(_, v)| v)?;
+/// Reads the Compare header/footer slot-evidence state from `doc.passthrough`, if present and
+/// well-formed.
+pub(crate) fn compare_hf_state(doc: &wordcraft_doc::Document) -> Option<CompareHfState> {
+    let bytes = doc.passthrough.iter().find(|(k, _)| k.eq_ignore_ascii_case(COMPARE_HF_PART)).map(|(_, v)| v)?;
     let xml = std::str::from_utf8(bytes).ok()?;
-    let open_start = xml.find(&format!("<{REMOVED_FINAL_HF_TAG}"))?;
+    let open_start = xml.find(&format!("<{COMPARE_HF_TAG}"))?;
     let after_open = xml.get(open_start..)?;
     let open_end = after_open.find('>')?;
     let open_tag = after_open.get(..open_end)?;
-    if !open_tag.contains(REMOVED_FINAL_HF_KIND) {
+    if !open_tag.contains(COMPARE_HF_KIND) {
         return None;
     }
     let body = after_open.get(open_end + 1..)?;
-    let close_start = body.find(REMOVED_FINAL_HF_CLOSE)?;
+    let close_start = body.find(COMPARE_HF_CLOSE)?;
     let json = xml_unescape_text(body.get(..close_start)?);
-    let rec: RemovedFinalHfRecord = serde_json::from_str(&json).ok()?;
-    let mut slots = [false; 6];
-    for idx in rec.slots {
-        if let Some(flag) = slots.get_mut(idx as usize) {
-            *flag = true;
+    let state: CompareHfState = serde_json::from_str(&json).ok()?;
+    (!state.is_empty()).then_some(state)
+}
+
+fn sec_slot_ids(sec: &wordcraft_doc::section::SectionProps) -> [Option<u32>; 6] {
+    [sec.headers.default, sec.headers.first, sec.headers.even, sec.footers.default, sec.footers.first, sec.footers.even]
+}
+
+/// Invalidates Compare slot evidence targeting `part_id` (e.g. after a user edits or replaces a
+/// final header/footer via `insert.header` / `insert.footer`).
+pub(crate) fn invalidate_compare_hf_for_part(doc: &mut wordcraft_doc::Document, part_id: u32) {
+    let Some(mut state) = compare_hf_state(doc) else { return };
+    let last_slots = sec_slot_ids(&doc.last_section);
+    let mut break_slots: Vec<[Option<u32>; 6]> = Vec::new();
+    for b in &doc.body {
+        if let Block::Para(p) = &**b
+            && let Some(sec) = p.section.as_deref()
+        {
+            break_slots.push(sec_slot_ids(sec));
         }
     }
-    Some(((rec.author, rec.date), slots))
+    let before = (state.removed_final.len(), state.inserted.len());
+    state.removed_final.retain(|entry| last_slots.get(entry.slot as usize).copied().flatten() != Some(part_id));
+    state.inserted.retain(|entry| {
+        let cur = match entry.sec {
+            None => last_slots.get(entry.slot as usize).copied().flatten(),
+            Some(ord) => break_slots.get(ord).and_then(|s| s.get(entry.slot as usize).copied().flatten()),
+        };
+        cur != Some(part_id)
+    });
+    if (state.removed_final.len(), state.inserted.len()) != before {
+        set_compare_hf_state(doc, &state);
+    }
+}
+
+/// Invalidates Compare slot evidence for one `(sec, slot)` pair.
+pub(crate) fn invalidate_compare_hf_slot(doc: &mut wordcraft_doc::Document, sec: Option<usize>, slot: u8) {
+    let Some(mut state) = compare_hf_state(doc) else { return };
+    let before = (state.removed_final.len(), state.inserted.len());
+    if sec.is_none() {
+        state.removed_final.retain(|entry| entry.slot != slot);
+    }
+    state.inserted.retain(|entry| !(entry.sec == sec && entry.slot == slot));
+    if (state.removed_final.len(), state.inserted.len()) != before {
+        set_compare_hf_state(doc, &state);
+    }
+}
+
+/// Invalidates Compare slot evidence for all header slots (`0..3`) or footer slots (`3..6`).
+pub(crate) fn invalidate_compare_hf_kind(doc: &mut wordcraft_doc::Document, header: bool, all_sections: bool) {
+    let Some(mut state) = compare_hf_state(doc) else { return };
+    let matches_kind = |slot: u8| if header { slot < 3 } else { (3..6).contains(&slot) };
+    let before = (state.removed_final.len(), state.inserted.len());
+    state.removed_final.retain(|entry| !matches_kind(entry.slot));
+    state.inserted.retain(|entry| !(matches_kind(entry.slot) && (all_sections || entry.sec.is_none())));
+    if (state.removed_final.len(), state.inserted.len()) != before {
+        set_compare_hf_state(doc, &state);
+    }
 }
 
 #[cfg(test)]

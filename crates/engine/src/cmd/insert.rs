@@ -13,8 +13,11 @@ mod items;
 mod links;
 mod objects;
 
-pub(crate) use header_footer::{clear_removed_final_hf_slots, removed_final_hf_slots, saved_copy, set_removed_final_hf_slots, strip_headers};
-use header_footer::{create_hf, edit_hf, header_footer, new_empty_headers, remove_first_hf};
+pub(crate) use header_footer::{
+    CompareHfState, InsertedHfSlot, RemovedFinalHfSlot, clear_compare_hf_state, compare_hf_state, hf_part_fingerprint, saved_copy,
+    set_compare_hf_state, strip_headers,
+};
+use header_footer::{create_hf, edit_hf, header_footer, invalidate_compare_hf_kind, new_empty_headers, remove_first_hf};
 pub use items::{
     DropCapState, default_date_picture, default_time_picture, drop_cap_state, format_date, format_date_at, format_date_at_in, format_date_in,
     format_date_parts, format_date_parts_in,
@@ -114,11 +117,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     sec.headers = Default::default();
                 }
             }
+            invalidate_compare_hf_kind(&mut s.doc, true, true);
             sel_result(s)
         }),
         CommandSpec::new("insert.removeFooter", "Remove Footer", "Insert › Header & Footer › Footer", |s, _| {
             if !remove_first_hf(s, false)? {
                 s.doc.last_section.footers = Default::default();
+                invalidate_compare_hf_kind(&mut s.doc, false, false);
             }
             sel_result(s)
         }),
