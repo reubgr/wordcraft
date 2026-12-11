@@ -25,25 +25,29 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
     Ok(())
 }
 
-/// Removes a resolved empty trailing paragraph at the end of a container when preceded by a
-/// paragraph (so the container stays non-empty and never ends with a table or a surviving section
-/// break whose final section would become empty).
-fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, accept: bool) -> Result<bool, CmdError> {
+/// Removes a resolved empty paragraph when preceded by a paragraph and either at the end of its
+/// container (`next` is `None`, avoiding a surviving trailing section break whose final section
+/// would become empty) or immediately before a table (`next` is `Block::Table`, e.g. a rejected
+/// section-break separator inserted before a table). Never removes a paragraph separating two
+/// tables or a container's sole paragraph.
+fn remove_trailing_or_pre_table_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, accept: bool) -> Result<bool, CmdError> {
     if !s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none()) {
         return Ok(false);
     }
     let idx = path.last();
-    if s.doc.block(story, &path.with_last(idx.saturating_add(1))).is_some() {
-        return Ok(false);
-    }
+    let next = s.doc.block(story, &path.with_last(idx.saturating_add(1)));
     let prev = idx.checked_sub(1).and_then(|i| s.doc.block(story, &path.with_last(i)));
-    let can_remove = matches!(
-        prev,
-        Some(wordcraft_doc::Block::Para(prev_p))
-            if !(story == StoryRef::Body && path.0.len() == 1 && prev_p.section.is_some())
-                || (prev_p.mark.del.is_some() && accept)
-                || (prev_p.mark.ins.is_some() && !accept)
-    );
+    let can_remove = match next {
+        None => matches!(
+            prev,
+            Some(wordcraft_doc::Block::Para(prev_p))
+                if !(story == StoryRef::Body && path.0.len() == 1 && prev_p.section.is_some())
+                    || (prev_p.mark.del.is_some() && accept)
+                    || (prev_p.mark.ins.is_some() && !accept)
+        ),
+        Some(wordcraft_doc::Block::Table(_)) => matches!(prev, Some(wordcraft_doc::Block::Para(_))),
+        Some(wordcraft_doc::Block::Para(_)) => false,
+    };
     if !can_remove {
         return Ok(false);
     }
@@ -54,7 +58,7 @@ fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::
 enum ParaResolution {
     Unchanged,
     Joined(usize),
-    RemovedTrailing,
+    RemovedEmpty,
 }
 
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
@@ -107,8 +111,8 @@ fn resolve_para(
         if crate::cmd::join_next_para(s, story, path)? {
             return Ok(ParaResolution::Joined(prefix_len));
         }
-        if remove_trailing_para(s, story, path, accept)? {
-            return Ok(ParaResolution::RemovedTrailing);
+        if remove_trailing_or_pre_table_para(s, story, path, accept)? {
+            return Ok(ParaResolution::RemovedEmpty);
         }
     }
     let para = s.doc.para_mut(story, path)?;
@@ -631,6 +635,35 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
     }
 }
 
+/// An empty paragraph at `path` (trailing or immediately before a table) was removed whole.
+/// Endpoints inside `path` move to the end of the preceding paragraph; later siblings (including
+/// a following table and any endpoints inside its cells) shift one block back.
+fn remap_after_removed_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, accept: bool, offsets: &mut [usize; 2]) {
+    let depth = path.parent().len();
+    let prev_path = path.with_last(path.last().saturating_sub(1));
+    let prev_end_off =
+        s.doc.para(story, &prev_path).map(|p| resolved_offset(s, &Pos { story, path: prev_path.clone(), off: p.len() }, accept)).unwrap_or(0);
+    for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(offsets) {
+        if end.story != story || !end.path.0.starts_with(path.parent()) {
+            continue;
+        }
+        let Some(&block) = end.path.0.get(depth) else { continue };
+        if block as usize > path.last() {
+            let mut dest = end.path.clone();
+            dest.0[depth] -= 1;
+            if s.doc.para(story, &dest).is_none() {
+                continue;
+            }
+            end.path = dest;
+            end.off = *offset;
+        } else if &end.path == path {
+            end.path = prev_path.clone();
+            *offset = prev_end_off;
+            end.off = prev_end_off;
+        }
+    }
+}
+
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let strip_hf = if accept { deleted_section_hf_parts(&s.doc) } else { inserted_section_hf_parts(&s.doc) };
     crate::cmd::insert::strip_headers(&mut s.doc, &strip_hf);
@@ -649,15 +682,8 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
                 ParaResolution::Joined(prefix_len) => {
                     remap_after_middle_paragraph(s, st, &path, prefix_len, &mut offsets);
                 }
-                ParaResolution::RemovedTrailing => {
-                    // Selection ends in the removed paragraph go to the end of the one before it;
-                    // keep that offset through any later remapping when earlier edits resolve.
-                    for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(&mut offsets) {
-                        if end.story == st && end.path == path {
-                            *end = s.doc.clamp(&Pos { off: usize::MAX, ..end.clone() });
-                            *offset = end.off;
-                        }
-                    }
+                ParaResolution::RemovedEmpty => {
+                    remap_after_removed_para(s, st, &path, accept, &mut offsets);
                 }
                 ParaResolution::Unchanged => {}
             }

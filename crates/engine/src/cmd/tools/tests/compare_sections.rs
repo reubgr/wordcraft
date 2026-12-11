@@ -3517,3 +3517,88 @@ fn header_signature_bucket_key_separates_run_colors_without_quadratic_probes() {
         stats.sig_eq_probes
     );
 }
+
+/// #6276 CR6 finding (thread 4872740662): rejecting a Compare-inserted empty section separator
+/// immediately before a table (`[A, table, Tail]` vs `[A (inline break), table, Tail]`) must
+/// remove the empty separator and remap selections inside/after the table, while a paragraph
+/// separating two tables must still be preserved.
+#[test]
+fn rejected_section_separator_before_table_is_removed_and_selection_remaps() {
+    use wordcraft_doc::{Path, Pos, Revision, RevisionKind, table::Table};
+
+    let tmp = TempTestDir::new("wc-cmp-6276-sep-before-table");
+
+    let make_table = |cell_text: &str| -> Arc<Block> {
+        let mut t = Table::new(1, 1, 200.0);
+        t.rows[0].cells[0].blocks = vec![text_para(cell_text)];
+        Arc::new(Block::Table(t))
+    };
+
+    let mut base = Document::new();
+    base.body = vec![text_para("Alpha"), make_table("Cell text"), text_para("Tail")];
+
+    let mut rev = Document::new();
+    let mut p_a = Paragraph::with_text("Alpha", CharProps::default());
+    p_a.section = Some(Box::new(SectionProps::default()));
+    rev.body = vec![Arc::new(Block::Para(p_a)), make_table("Cell text"), text_para("Tail")];
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "sep-tbl", base.clone(), &rev);
+    // Compare inserts an empty tracked separator paragraph at index 1 before the table at index 2.
+    assert_eq!(compared.body.len(), 4);
+    assert!(compared.body[1].as_para().is_some_and(|p| p.is_empty() && p.section.is_some() && p.mark.ins.is_some()));
+    assert!(compared.body[2].as_table().is_some());
+
+    // Accept All: joins separator into Alpha, yielding [Alpha (with break), table, Tail].
+    for (label, doc) in [("acc-mem", compared.clone()), ("acc-rt", reopened.clone())] {
+        let acc = resolve_and_roundtrip(&tmp, label, doc, true);
+        assert_eq!(acc.body.len(), 3, "{label}: exact 3 blocks after Accept All");
+        assert!(acc.body[0].as_para().is_some_and(|p| p.plain_text() == "Alpha" && p.section.is_some()), "{label}: Alpha carries break");
+        assert!(acc.body[1].as_table().is_some(), "{label}: table at index 1");
+        assert_eq!(acc.body[2].as_para().unwrap().plain_text(), "Tail", "{label}: Tail at index 2");
+    }
+
+    // Reject All: removes the empty separator before the table AND remaps selection cleanly.
+    for (label, doc) in [("rej-mem", compared.clone()), ("rej-rt", reopened.clone())] {
+        let rej = resolve_and_roundtrip(&tmp, label, doc, false);
+        assert_eq!(rej.body.len(), 3, "{label}: no extra blank paragraph before table after Reject All");
+        assert!(rej.body[0].as_para().is_some_and(|p| p.plain_text() == "Alpha" && p.section.is_none()), "{label}: Alpha without break");
+        assert!(rej.body[1].as_table().is_some(), "{label}: table shifted back to index 1");
+        assert_eq!(rej.body[2].as_para().unwrap().plain_text(), "Tail", "{label}: Tail shifted back to index 2");
+    }
+
+    // Verify selection remapping across all three positions during Reject All.
+    // 1) Caret inside the removed separator [1] moves to end of Alpha [0].
+    let mut s_sep = Session::new(compared.clone());
+    s_sep.sel = crate::Selection::caret(Pos::body(1, 0));
+    s_sep.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_sep.sel.focus, Pos::body(0, "Alpha".len()), "caret in removed separator moves to end of preceding para");
+
+    // 2) Caret inside the following table cell [2, 0, 0, 0] off 4 shifts to [1, 0, 0, 0] off 4.
+    let mut s_cell = Session::new(compared.clone());
+    s_cell.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 4 });
+    s_cell.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(
+        s_cell.sel.focus,
+        Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 4 },
+        "caret in following table cell shifts one block back"
+    );
+
+    // 3) Caret inside Tail [3] off 2 shifts to [2] off 2.
+    let mut s_tail = Session::new(compared);
+    s_tail.sel = crate::Selection::caret(Pos::body(3, 2));
+    s_tail.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_tail.sel.focus, Pos::body(2, 2), "caret in following Tail shifts one block back");
+
+    // Guard: an empty inserted paragraph separating TWO tables must NOT be removed on Reject All.
+    let mut two_tbl = Document::new();
+    two_tbl.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-12-01T00:00:00Z"));
+    let mut between = Paragraph::new();
+    between.mark.ins = Some(0);
+    two_tbl.body = vec![make_table("T1"), Arc::new(Block::Para(between)), make_table("T2"), text_para("End")];
+    let mut s_two = Session::new(two_tbl);
+    s_two.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_two.doc.body.len(), 4, "paragraph separating two tables must remain");
+    assert!(s_two.doc.body[0].as_table().is_some());
+    assert!(s_two.doc.body[1].as_para().is_some_and(|p| p.is_empty() && p.mark.ins.is_none()));
+    assert!(s_two.doc.body[2].as_table().is_some());
+}
