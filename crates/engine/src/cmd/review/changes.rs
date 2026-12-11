@@ -1313,6 +1313,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // Moves with an end in the range: their other ends go with them.
     let moves = crate::cmd::moves::names_in(s, &a, &b, caret_mark.as_ref());
     let mut after = a.clone();
+    let active_hf_before = s.in_header_footer();
     let mut hf_candidates = std::collections::HashSet::new();
     for path in s.doc.paths_between(&a, &b).into_iter().rev() {
         let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
@@ -1321,6 +1322,19 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
+        // Evaluate collected candidates before an in-range section break is absorbed into a
+        // following paragraph so absorption cannot drop a part that was still live when an
+        // earlier paragraph in the range released it.
+        if !hf_candidates.is_empty()
+            && a.story == StoryRef::Body
+            && path.0.len() == 1
+            && mark
+            && crate::cmd::has_next_para(s, a.story, &path)
+            && s.doc.para(a.story, &path).is_some_and(|p| p.section.is_some() && if accept { p.mark.del.is_some() } else { p.mark.ins.is_some() })
+        {
+            prune_unreferenced_hf_ids(&mut s.doc, &hf_candidates);
+            hf_candidates.clear();
+        }
         let scope = ParaScope { from, to, mark, props };
         let removal = resolve_para(s, a.story, &path, scope, accept, &mut hf_candidates, Some(&moves))?;
         if matches!(removal, Some(MarkRemoval::TrailingPara)) && after.story == a.story && after.path == path {
@@ -1330,6 +1344,9 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             resolve_cell(s, a.story, &path, accept)?;
         }
     }
+    // Evaluate range-released candidates before linked-move resolution so a move's section
+    // absorption cannot drop a reference that was still live during the range pass.
+    prune_unreferenced_hf_ids(&mut s.doc, &hf_candidates);
     // If removing an empty paragraph before a table replaced the selection's start path with that
     // table, start from the first paragraph inside the table before linked-move resolution so any
     // subsequent paragraph joins remap the anchor with the table instead of leaving it at a stale
@@ -1337,9 +1354,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     if let Some(first) = first_para_in_table(&s.doc, after.story, &after.path) {
         after = Pos { story: after.story, path: first, off: 0 };
     }
-    let active_hf_before = s.in_header_footer();
     crate::cmd::moves::resolve(s, &moves, accept, Some(&mut after))?;
-    prune_unreferenced_hf_ids(&mut s.doc, &hf_candidates);
     resolve_styles_sel(s, whole_body, accept)?;
     if !restore_pruned_active_hf(s, active_hf_before) {
         s.sel = Selection::caret(after);

@@ -2994,8 +2994,8 @@ fn remove_resolved_mark_drops_section_breaks_with_and_without_open_hf() {
 }
 
 /// #8093 (#8152, thread 4871746136): range resolution (`resolve_sel`) batches header/footer
-/// candidate collection across the paragraph loop and prunes once after linked moves, checking
-/// liveness against the final document.
+/// candidate collection across the paragraph loop and prunes before any in-range section
+/// absorption and before linked moves.
 #[test]
 fn range_accept_batches_hf_pruning_across_multiple_dropped_sections() {
     use std::sync::Arc;
@@ -3056,6 +3056,183 @@ fn range_accept_batches_hf_pruning_across_multiple_dropped_sections() {
     assert!(!s_one.doc.parts.contains_key(&f_only0), "sec0 unique footer pruned");
     assert!(s_one.doc.parts.contains_key(&f_only1), "sec1 unique footer preserved");
     assert!(s_one.doc.parts.contains_key(&h_live), "live last_section header preserved");
+}
+
+/// #8093 (#8152, review6 Low 1): range-released header/footer candidates must be evaluated before
+/// linked-move resolution (or an earlier in-range section absorption) can remove a remaining
+/// reference to the same part without submitting it to pruning.
+#[test]
+fn range_accept_evaluates_hf_candidates_before_move_or_section_absorption() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Pos, Revision, RevisionKind, SectionProps, para_block};
+
+    // 1. Review6 shape: [moveFrom(sec=H), Keep, empty_del(sec=H), Table, moveTo], last_section=K.
+    //    Select Keep [1]@0 through moveTo [4]@5 and accept. Dropping [2] before Table collects H
+    //    while [0] still references H; the linked phase then removes [0] via section absorption
+    //    into K without submitting H to moves::resolve's prune, so H must survive.
+    let mut doc = Document::new();
+    doc.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Alice".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: Some("move1".into()),
+        date_utc: None,
+    });
+    doc.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Alice".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: Some("move1".into()),
+        date_utc: None,
+    });
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    let h = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header H", CharProps::default()))]);
+    let k = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header K", CharProps::default()))]);
+
+    let mut sec_h = SectionProps::default();
+    sec_h.headers.default = Some(h);
+
+    let mut move_from = Paragraph::with_text("Moved", CharProps { del: Some(0), ..Default::default() });
+    move_from.mark.del = Some(0);
+    move_from.section = Some(Box::new(sec_h.clone()));
+
+    let mut empty_del = Paragraph::new();
+    empty_del.mark.del = Some(2);
+    empty_del.section = Some(Box::new(sec_h.clone()));
+
+    let move_to = Paragraph::with_text("Moved", CharProps { ins: Some(1), ..Default::default() });
+
+    doc.last_section.headers.default = Some(k);
+    doc.body = vec![
+        Arc::new(Block::Para(move_from)),
+        Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+        Arc::new(Block::Para(empty_del)),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(move_to)),
+    ];
+
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection { anchor: Pos::body(1, 0), focus: Pos::body(4, 5) };
+    s.run("review.accept", &json!({})).unwrap();
+    assert_eq!(s.doc.body.len(), 3, "body should be [Keep, Table, Moved]");
+    assert_eq!(s.doc.body[0].as_para().map(|p| p.text.as_str()), Some("Keep"));
+    assert!(matches!(&*s.doc.body[1], Block::Table(_)));
+    assert_eq!(s.doc.body[2].as_para().map(|p| p.text.as_str()), Some("Moved"));
+    assert_eq!(s.doc.sections().len(), 1);
+    assert_eq!(s.doc.last_section.headers.default, Some(k));
+    assert!(s.doc.parts.contains_key(&k), "explicit final header K must survive");
+    assert!(s.doc.parts.contains_key(&h), "header H must survive when [0] still referenced it at [2]'s release point before linked-move absorption");
+
+    // 2. In-range absorption shape (no moves): [empty_del(sec=H), Keep, empty_del(sec=H), Table, Tail],
+    //    last_section=K. Accepting [0]@0..[4]@4 drops [2] before Table while [0] still references H,
+    //    then [0] absorbs into K; evaluating [2]'s candidates before [0]'s absorption keeps H.
+    let mut doc_abs = Document::new();
+    doc_abs.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    let h2 = doc_abs.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header H", CharProps::default()))]);
+    let k2 = doc_abs.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header K", CharProps::default()))]);
+    let mut sec_h2 = SectionProps::default();
+    sec_h2.headers.default = Some(h2);
+    let mut p0 = Paragraph::new();
+    p0.mark.del = Some(0);
+    p0.section = Some(Box::new(sec_h2.clone()));
+    let mut p2 = Paragraph::new();
+    p2.mark.del = Some(0);
+    p2.section = Some(Box::new(sec_h2));
+    doc_abs.last_section.headers.default = Some(k2);
+    doc_abs.body = vec![
+        Arc::new(Block::Para(p0)),
+        Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+        Arc::new(Block::Para(p2)),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+    ];
+
+    let mut s_abs = Session::new(doc_abs);
+    s_abs.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(4, 4) };
+    s_abs.run("review.accept", &json!({})).unwrap();
+    assert_eq!(s_abs.doc.sections().len(), 1);
+    assert_eq!(s_abs.doc.last_section.headers.default, Some(k2));
+    assert!(s_abs.doc.parts.contains_key(&k2), "explicit final header K must survive");
+    assert!(s_abs.doc.parts.contains_key(&h2), "header H must survive when [0] still referenced it before in-range absorption");
+
+    // 3. Control: when the linked moveFrom paragraph is itself before a table, moves::resolve
+    //    discards that section and prunes H via its own prune at moves.rs.
+    let mut doc_ctrl = Document::new();
+    doc_ctrl.revisions.push(Revision {
+        kind: RevisionKind::Delete,
+        author: "Alice".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: Some("move1".into()),
+        date_utc: None,
+    });
+    doc_ctrl.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Alice".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: Some("move1".into()),
+        date_utc: None,
+    });
+    doc_ctrl.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    let h3 = doc_ctrl.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header H", CharProps::default()))]);
+    let k3 = doc_ctrl.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header K", CharProps::default()))]);
+    let mut sec_h3 = SectionProps::default();
+    sec_h3.headers.default = Some(h3);
+    let mut move_from3 = Paragraph::with_text("Moved", CharProps { del: Some(0), ..Default::default() });
+    move_from3.mark.del = Some(0);
+    move_from3.section = Some(Box::new(sec_h3.clone()));
+    let mut empty_del3 = Paragraph::new();
+    empty_del3.mark.del = Some(2);
+    empty_del3.section = Some(Box::new(sec_h3));
+    let move_to3 = Paragraph::with_text("Moved", CharProps { ins: Some(1), ..Default::default() });
+    doc_ctrl.last_section.headers.default = Some(k3);
+    doc_ctrl.body = vec![
+        Arc::new(Block::Para(move_from3)),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+        Arc::new(Block::Para(empty_del3)),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(move_to3)),
+    ];
+
+    let mut s_ctrl = Session::new(doc_ctrl);
+    s_ctrl.sel = crate::Selection { anchor: Pos::body(2, 0), focus: Pos::body(5, 5) };
+    s_ctrl.run("review.accept", &json!({})).unwrap();
+    assert_eq!(s_ctrl.doc.sections().len(), 1);
+    assert_eq!(s_ctrl.doc.last_section.headers.default, Some(k3));
+    assert!(s_ctrl.doc.parts.contains_key(&k3), "explicit final header K must survive");
+    assert!(!s_ctrl.doc.parts.contains_key(&h3), "header H must be pruned when moves::resolve discards the last reference before a table");
+
+    // 4. Non-empty paragraph join absorption: [Lead(mark.del, sec=H), Keep, empty_del(sec=H),
+    //    Table, Tail], last_section=K. Joining [0] into Keep absorbs [0]'s section into K without
+    //    submitting H to pruning, so H released at [2] must be evaluated before [0] joins.
+    let mut doc_join = Document::new();
+    doc_join.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    let h4 = doc_join.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header H", CharProps::default()))]);
+    let k4 = doc_join.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header K", CharProps::default()))]);
+    let mut sec_h4 = SectionProps::default();
+    sec_h4.headers.default = Some(h4);
+    let mut p0_join = Paragraph::with_text("Lead", CharProps::default());
+    p0_join.mark.del = Some(0);
+    p0_join.section = Some(Box::new(sec_h4.clone()));
+    let mut p2_join = Paragraph::new();
+    p2_join.mark.del = Some(0);
+    p2_join.section = Some(Box::new(sec_h4));
+    doc_join.last_section.headers.default = Some(k4);
+    doc_join.body = vec![
+        Arc::new(Block::Para(p0_join)),
+        Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+        Arc::new(Block::Para(p2_join)),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+    ];
+
+    let mut s_join = Session::new(doc_join);
+    s_join.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(4, 4) };
+    s_join.run("review.accept", &json!({})).unwrap();
+    assert_eq!(s_join.doc.sections().len(), 1);
+    assert_eq!(s_join.doc.last_section.headers.default, Some(k4));
+    assert!(s_join.doc.parts.contains_key(&k4), "explicit final header K must survive");
+    assert!(s_join.doc.parts.contains_key(&h4), "header H must survive when [0] still referenced it before join_next_para absorption");
 }
 
 /// #8093 (#8152, thread 4871746118): a range selection starting mid-paragraph inside a moved
