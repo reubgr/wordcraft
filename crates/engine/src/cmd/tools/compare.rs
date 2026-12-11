@@ -396,7 +396,8 @@ fn adopt_revised_blocks(
 /// Top-level body alignment facts captured by [`diff_blocks`] for [`reconcile_deleted_sections`].
 #[derive(Default)]
 struct BodySectionTrace {
-    /// Matched `(old_block_idx, new_block_idx)` pairs from `Op::Same` and paired `word_diff`.
+    /// Matched `(old_block_idx, new_block_idx)` pairs from `Op::Same` and `word_diff` pairs that
+    /// actually retained content (or matched section breaks on both sides).
     block_matches: Vec<(usize, usize)>,
     /// `(out_block_idx, old_block_idx)` for each section-break paragraph in `out` originating from `old`.
     out_breaks: Vec<(usize, usize)>,
@@ -541,18 +542,23 @@ fn diff_blocks(
         match ops.get(k) {
             Some(Op::Same) => {
                 let (a, b) = (old.get(i), new.get(j));
-                if let Some(trace) = body_trace.as_deref_mut() {
-                    trace.block_matches.push((i, j));
-                }
                 // The revised block, with its formatting and object changes tracked.
                 if let (Some(Block::Para(pa)), Some(Block::Para(pb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
                     if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
-                        let p = word_diff(doc, pa, pb, ctx);
+                        let (p, retained) = word_diff(doc, pa, pb, ctx);
+                        if let Some(trace) = body_trace.as_deref_mut()
+                            && (retained || (pa.section.is_some() && pb.section.is_some()))
+                        {
+                            trace.block_matches.push((i, j));
+                        }
                         push_matched_para(doc, (pa, pb), p, (i, false), (&mut out, body_trace.as_deref_mut()), ctx);
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
+                        if let Some(trace) = body_trace.as_deref_mut() {
+                            trace.block_matches.push((i, j));
+                        }
                         let mut p = pb.clone();
                         if ctx.opts.formatting && pa.text == pb.text {
                             let before = doc.revisions.len();
@@ -564,8 +570,14 @@ fn diff_blocks(
                         push_matched_para(doc, (pa, pb), p, (i, true), (&mut out, body_trace.as_deref_mut()), ctx);
                     }
                 } else if let (Some(Block::Table(ta)), Some(Block::Table(tb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
+                    if let Some(trace) = body_trace.as_deref_mut() {
+                        trace.block_matches.push((i, j));
+                    }
                     diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
                 } else if let Some(x) = b.or(a) {
+                    if let Some(trace) = body_trace.as_deref_mut() {
+                        trace.block_matches.push((i, j));
+                    }
                     out.push(x.clone());
                 }
                 i += 1;
@@ -584,10 +596,12 @@ fn diff_blocks(
                     let break_mismatch = track_sections && (is_empty_section_break(a_ref) != is_empty_section_break(b_ref));
                     match (a_ref, b_ref) {
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) if !break_mismatch => {
-                            if let Some(trace) = body_trace.as_deref_mut() {
+                            let (p, retained) = word_diff(doc, pa, pb, ctx);
+                            if let Some(trace) = body_trace.as_deref_mut()
+                                && (retained || (pa.section.is_some() && pb.section.is_some()))
+                            {
                                 trace.block_matches.push((i + x, j + x));
                             }
-                            let p = word_diff(doc, pa, pb, ctx);
                             push_matched_para(doc, (pa, pb), p, (i + x, false), (&mut out, body_trace.as_deref_mut()), ctx);
                         }
                         _ => {
@@ -4096,10 +4110,11 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
 }
 
 /// Diffs two matched paragraphs either at word granularity or at character granularity according
-/// to `ctx.opts.characters`. When character-level diff is requested but either paragraph exceeds
-/// [`MAX_CHAR_DIFF`] characters, falls back to word-level diff and increments `ctx.char_fallbacks`
-/// so callers can discover the fallback.
-fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
+/// to `ctx.opts.characters`, returning the diffed paragraph and whether at least one non-whitespace
+/// text token or inline object was retained across the diff (`Op::Same`). When character-level diff
+/// is requested but either paragraph exceeds [`MAX_CHAR_DIFF`] characters, falls back to word-level
+/// diff and increments `ctx.char_fallbacks` so callers can discover the fallback.
+fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> (Paragraph, bool) {
     let chars = if ctx.opts.characters {
         if para_exceeds_char_limit(a, MAX_CHAR_DIFF) || para_exceeds_char_limit(b, MAX_CHAR_DIFF) {
             *ctx.char_fallbacks = ctx.char_fallbacks.saturating_add(1);
@@ -4146,9 +4161,13 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let (mut i, mut j) = (0, 0);
+    let mut retained_content = false;
     for op in ops {
         match op {
             Op::Same => {
+                if matches!(tb.get(j), Some(Tok::Obj(..))) || matches!(tb.get(j), Some(Tok::Text(t, _)) if !t.trim().is_empty()) {
+                    retained_content = true;
+                }
                 // Equal as compared (perhaps up to case or spacing): the revised text, but the
                 // formatting of the run it stands for. For a document revised side that is the
                 // revised run, as issue #3749 prescribes ("Copy unchanged tokens from the revised
@@ -4180,5 +4199,5 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             }
         }
     }
-    p
+    (p, retained_content)
 }

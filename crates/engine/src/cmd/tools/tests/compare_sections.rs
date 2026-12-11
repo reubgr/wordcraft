@@ -3357,3 +3357,108 @@ fn inherited_slot_first_survivor_check_avoids_quadratic_prefix_rescan_at_10k_sec
         linear_bound
     );
 }
+
+/// #6276 CR6 finding (thread 4872740710): a changed-block positional paragraph pair whose word diff
+/// retains no content (`Old` vs `New`) must not count as shared section body evidence. Comparing
+/// `[Old (inline break, Old Header), Keep End]` against `[New, empty break (New Header), Keep End]`
+/// must mark `Old Header` deleted and adopt `New Header` on the inserted break so Accept All keeps
+/// `New Header` (never absorbing `Old Header` into the surviving break) and Reject All restores
+/// `Old` + inline break + `Old Header`. When the paired paragraphs do retain shared content, the
+/// moved break still matches and preserves its header.
+#[test]
+fn positional_paragraph_pair_without_retained_text_does_not_suppress_new_section_header() {
+    let tmp = TempTestDir::new("wc-cmp-6276-positional-pair");
+
+    let mut base = Document::new();
+    let h_old = add_hf(&mut base, false, "Old Header");
+    let h_end = add_hf(&mut base, false, "End Header");
+    let mut p_old = Paragraph::with_text("Old", CharProps::default());
+    p_old.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_old), ..Default::default() }, ..Default::default() }));
+    base.body = vec![Arc::new(Block::Para(p_old)), text_para("Keep End")];
+    base.last_section.headers.default = Some(h_end);
+
+    let mut rev = Document::new();
+    let rh_new = add_hf(&mut rev, false, "New Header");
+    let rh_end = add_hf(&mut rev, false, "End Header");
+    rev.body = vec![
+        text_para("New"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_new), ..Default::default() }, ..Default::default() }),
+        text_para("Keep End"),
+    ];
+    rev.last_section.headers.default = Some(rh_end);
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "pos-pair", base.clone(), &rev);
+    for (label, doc) in [("pos-mem", &compared), ("pos-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let del_brk = doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .find(|p| p.section.is_some() && p.mark.del.is_some())
+            .expect("deleted original inline break present");
+        assert_part_wholly_deleted(doc, del_brk.section.as_ref().unwrap().headers.default.expect("old header ref"), label);
+
+        let ins_brk = doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .find(|p| p.section.is_some() && p.mark.ins.is_some() && p.mark.del.is_none())
+            .expect("inserted replacement break present");
+        assert_part_wholly_inserted(
+            doc,
+            ins_brk.section.as_ref().unwrap().headers.default.expect("inserted break adopts New Header"),
+            "New Header",
+            label,
+        );
+    }
+
+    for (label, doc) in [("pos-acc-mem", compared.clone()), ("pos-acc-rt", reopened.clone())] {
+        let acc = resolve_and_roundtrip(&tmp, label, doc, true);
+        assert_no_dangling_or_orphaned_hf(&acc, label);
+        assert_eq!(acc.sections().len(), 2);
+        assert_eq!(acc.plain_text(StoryRef::Body), rev.plain_text(StoryRef::Body));
+        assert!(!stored_hf_ids(&acc).iter().any(|&id| live_part_text(&acc, id).contains("Old Header")), "{label}: Old Header removed");
+        assert_part_live(&acc, acc.sections()[0].1.headers.default.unwrap(), "New Header", label);
+        assert_part_live(&acc, acc.last_section.headers.default.unwrap(), "End Header", label);
+    }
+
+    for (label, doc) in [("pos-rej-mem", compared), ("pos-rej-rt", reopened)] {
+        let rej = resolve_and_roundtrip(&tmp, label, doc, false);
+        assert_no_dangling_or_orphaned_hf(&rej, label);
+        assert_eq!(rej.sections().len(), 2);
+        assert_eq!(rej.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
+        assert!(rej.body[0].as_para().unwrap().section.is_some(), "{label}: inline break restored on Old");
+        assert!(!stored_hf_ids(&rej).iter().any(|&id| live_part_text(&rej, id).contains("New Header")), "{label}: New Header removed");
+        assert_part_live(&rej, rej.sections()[0].1.headers.default.unwrap(), "Old Header", label);
+        assert_part_live(&rej, rej.last_section.headers.default.unwrap(), "End Header", label);
+    }
+
+    // Control: genuinely edited paragraph with retained text and moved break still matches and
+    // keeps its shared header live through Accept All and Reject All.
+    let mut base_shared = Document::new();
+    let sh_old = add_hf(&mut base_shared, false, "Shared Header");
+    let sh_end = add_hf(&mut base_shared, false, "End Header");
+    let mut p_shared = Paragraph::with_text("Shared intro old", CharProps::default());
+    p_shared.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(sh_old), ..Default::default() }, ..Default::default() }));
+    base_shared.body = vec![Arc::new(Block::Para(p_shared)), text_para("Keep End")];
+    base_shared.last_section.headers.default = Some(sh_end);
+
+    let mut rev_shared = Document::new();
+    let rsh_same = add_hf(&mut rev_shared, false, "Shared Header");
+    let rsh_end = add_hf(&mut rev_shared, false, "End Header");
+    rev_shared.body = vec![
+        text_para("Shared intro new"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rsh_same), ..Default::default() }, ..Default::default() }),
+        text_para("Keep End"),
+    ];
+    rev_shared.last_section.headers.default = Some(rsh_end);
+
+    let (_, rt_shared) = compare_and_roundtrip(&tmp, "pos-shared", base_shared, &rev_shared);
+    assert_no_dangling_or_orphaned_hf(&rt_shared, "pos-shared-rt");
+    let acc_shared = resolve_and_roundtrip(&tmp, "pos-shared-acc", rt_shared.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_shared, "pos-shared-acc");
+    assert_part_live(&acc_shared, acc_shared.sections()[0].1.headers.default.unwrap(), "Shared Header", "pos-shared-acc");
+    let rej_shared = resolve_and_roundtrip(&tmp, "pos-shared-rej", rt_shared, false);
+    assert_no_dangling_or_orphaned_hf(&rej_shared, "pos-shared-rej");
+    assert_part_live(&rej_shared, rej_shared.sections()[0].1.headers.default.unwrap(), "Shared Header", "pos-shared-rej");
+}
