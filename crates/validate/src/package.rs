@@ -1427,7 +1427,10 @@ fn classified_xml_parts(
             }
             let xml_role = is_xml_relationship_kind(&r.kind)
                 || (is_package_rels && r.target_mode == TargetMode::Internal && is_core_properties_relationship(&r.kind));
-            if xml_role && let Some(t) = &r.target_abs {
+            if xml_role
+                && !r.is_effective_external()
+                && let Some(t) = &r.target_abs
+            {
                 role_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
         }
