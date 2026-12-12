@@ -432,14 +432,25 @@ impl CompareHfState {
     }
 }
 
-fn fnv1a_byte(h: &mut u64, b: u8) {
+const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+#[inline]
+fn fnv1a_step(h: &mut u64, b: u8) {
     *h ^= u64::from(b);
     *h = h.wrapping_mul(0x1000_0000_01b3);
 }
 
+fn fnv1a_byte(h: &mut u64, b: u8) {
+    #[cfg(test)]
+    HF_FINGERPRINT_BYTES.with(|c| c.set(c.get().saturating_add(1)));
+    fnv1a_step(h, b);
+}
+
 fn fnv1a_bytes(h: &mut u64, bytes: &[u8]) {
+    #[cfg(test)]
+    HF_FINGERPRINT_BYTES.with(|c| c.set(c.get().saturating_add(bytes.len())));
     for &b in bytes {
-        fnv1a_byte(h, b);
+        fnv1a_step(h, b);
     }
 }
 
@@ -457,18 +468,94 @@ fn fnv1a_pt_as_emu(h: &mut u64, pt: f32) {
     fnv1a_u64(h, emu as u64);
 }
 
-fn fnv1a_media(h: &mut u64, doc: &wordcraft_doc::Document, key: &str) {
-    if let Some(bytes) = doc.media.get(key) {
-        fnv1a_byte(h, 1);
-        fnv1a_u64(h, bytes.len() as u64);
-        fnv1a_bytes(h, bytes);
-    } else {
-        fnv1a_byte(h, 0);
-        fnv1a_str(h, key);
+/// Per-operation memoization cache for header/footer and block fingerprinting: caches top-level
+/// part fingerprints alongside independent digests of distinct media payloads, embedded
+/// passthrough parts, and referenced stories so repeated occurrences hash each dependency once.
+#[derive(Default)]
+pub(crate) struct HfFingerprintCache {
+    parts: std::collections::HashMap<u32, Option<u64>>,
+    media: std::collections::HashMap<String, u64>,
+    passthrough: std::collections::HashMap<String, u64>,
+    stories: std::collections::HashMap<(u32, usize), u64>,
+}
+
+impl HfFingerprintCache {
+    fn media_digest(&mut self, doc: &wordcraft_doc::Document, key: &str) -> u64 {
+        if let Some(&digest) = self.media.get(key) {
+            return digest;
+        }
+        let mut mh = FNV1A_OFFSET;
+        if let Some(bytes) = doc.media.get(key) {
+            fnv1a_byte(&mut mh, 1);
+            fnv1a_u64(&mut mh, bytes.len() as u64);
+            fnv1a_bytes(&mut mh, bytes);
+        } else {
+            fnv1a_byte(&mut mh, 0);
+            fnv1a_str(&mut mh, key);
+        }
+        self.media.insert(key.to_string(), mh);
+        mh
+    }
+
+    fn passthrough_digest(&mut self, doc: &wordcraft_doc::Document, target: &str) -> u64 {
+        if let Some(&digest) = self.passthrough.get(target) {
+            return digest;
+        }
+        let mut ph = FNV1A_OFFSET;
+        if let Some(bytes) = doc.passthrough.get(target) {
+            fnv1a_byte(&mut ph, 1);
+            fnv1a_u64(&mut ph, bytes.len() as u64);
+            fnv1a_bytes(&mut ph, bytes);
+        } else {
+            fnv1a_byte(&mut ph, 0);
+            fnv1a_str(&mut ph, target);
+        }
+        self.passthrough.insert(target.to_string(), ph);
+        ph
+    }
+
+    /// Deterministic FNV-1a 64-bit fingerprint of a header/footer part, memoized by part ID and
+    /// sharing dependency digests across calls within this cache.
+    pub(crate) fn part(&mut self, doc: &wordcraft_doc::Document, part_id: u32) -> Option<u64> {
+        if let Some(&cached) = self.parts.get(&part_id) {
+            return cached;
+        }
+        let Some(part) = doc.parts.get(&part_id) else {
+            self.parts.insert(part_id, None);
+            return None;
+        };
+        #[cfg(test)]
+        HF_FINGERPRINT_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+        let mut h = FNV1A_OFFSET;
+        let kind_tag = match part.kind {
+            PartKind::Header => 1u8,
+            PartKind::Footer => 2u8,
+            _ => 0u8,
+        };
+        fnv1a_byte(&mut h, kind_tag);
+        let mut active_stories = vec![part_id];
+        let mut hit_cycle = false;
+        fnv1a_blocks(&mut h, doc, &part.blocks, 0, &mut active_stories, self, &mut hit_cycle);
+        self.parts.insert(part_id, Some(h));
+        Some(h)
+    }
+
+    /// Deterministic FNV-1a 64-bit fingerprint of a single body block, sharing dependency digests.
+    pub(crate) fn block(&mut self, doc: &wordcraft_doc::Document, blk: &std::sync::Arc<Block>) -> u64 {
+        let mut h = FNV1A_OFFSET;
+        let mut active_stories = Vec::new();
+        let mut hit_cycle = false;
+        fnv1a_blocks(&mut h, doc, std::slice::from_ref(blk), 0, &mut active_stories, self, &mut hit_cycle);
+        h
     }
 }
 
-fn fnv1a_embedded(h: &mut u64, doc: &wordcraft_doc::Document, emb: &wordcraft_doc::graphic::Embedded) {
+fn fnv1a_media(h: &mut u64, doc: &wordcraft_doc::Document, key: &str, cache: &mut HfFingerprintCache) {
+    let digest = cache.media_digest(doc, key);
+    fnv1a_u64(h, digest);
+}
+
+fn fnv1a_embedded(h: &mut u64, doc: &wordcraft_doc::Document, emb: &wordcraft_doc::graphic::Embedded, cache: &mut HfFingerprintCache) {
     fnv1a_str(h, &emb.xml);
     fnv1a_u64(h, emb.refs.len() as u64);
     for r in &emb.refs {
@@ -476,21 +563,25 @@ fn fnv1a_embedded(h: &mut u64, doc: &wordcraft_doc::Document, emb: &wordcraft_do
         fnv1a_byte(h, u8::from(r.external));
         if r.external {
             fnv1a_str(h, &r.target);
-        } else if let Some(bytes) = doc.passthrough.get(&r.target) {
-            fnv1a_byte(h, 1);
-            fnv1a_u64(h, bytes.len() as u64);
-            fnv1a_bytes(h, bytes);
         } else {
-            fnv1a_byte(h, 0);
-            fnv1a_str(h, &r.target);
+            let digest = cache.passthrough_digest(doc, &r.target);
+            fnv1a_u64(h, digest);
         }
     }
 }
 
 const MAX_FINGERPRINT_STORY_DEPTH: usize = 8;
 
-fn fnv1a_referenced_story(h: &mut u64, doc: &wordcraft_doc::Document, story_id: u32, active_stories: &mut Vec<u32>) {
+fn fnv1a_referenced_story(
+    h: &mut u64,
+    doc: &wordcraft_doc::Document,
+    story_id: u32,
+    active_stories: &mut Vec<u32>,
+    cache: &mut HfFingerprintCache,
+    hit_cycle: &mut bool,
+) {
     if let Some(rel_depth) = active_stories.iter().rev().position(|&id| id == story_id) {
+        *hit_cycle = true;
         fnv1a_byte(h, 1);
         fnv1a_u64(h, rel_depth as u64);
         return;
@@ -503,13 +594,33 @@ fn fnv1a_referenced_story(h: &mut u64, doc: &wordcraft_doc::Document, story_id: 
         fnv1a_byte(h, 0);
         return;
     };
-    fnv1a_byte(h, 3);
+    let remaining_depth = MAX_FINGERPRINT_STORY_DEPTH.saturating_sub(active_stories.len());
+    if let Some(&digest) = cache.stories.get(&(story_id, remaining_depth)) {
+        fnv1a_byte(h, 3);
+        fnv1a_u64(h, digest);
+        return;
+    }
+    let mut sh = FNV1A_OFFSET;
+    let mut child_cycle = false;
     active_stories.push(story_id);
-    fnv1a_blocks(h, doc, &part.blocks, 0, active_stories);
+    fnv1a_blocks(&mut sh, doc, &part.blocks, 0, active_stories, cache, &mut child_cycle);
     active_stories.pop();
+    if !child_cycle {
+        cache.stories.insert((story_id, remaining_depth), sh);
+    }
+    *hit_cycle |= child_cycle;
+    fnv1a_byte(h, 3);
+    fnv1a_u64(h, sh);
 }
 
-fn fnv1a_inline_object(h: &mut u64, doc: &wordcraft_doc::Document, obj: &InlineObject, active_stories: &mut Vec<u32>) {
+fn fnv1a_inline_object(
+    h: &mut u64,
+    doc: &wordcraft_doc::Document,
+    obj: &InlineObject,
+    active_stories: &mut Vec<u32>,
+    cache: &mut HfFingerprintCache,
+    hit_cycle: &mut bool,
+) {
     match obj {
         InlineObject::Field { instr, result, locked, dirty, form, .. } => {
             // `code` is a view-only toggle never written to DOCX; omit it so the fingerprint is
@@ -530,7 +641,7 @@ fn fnv1a_inline_object(h: &mut u64, doc: &wordcraft_doc::Document, obj: &InlineO
         }
         InlineObject::Image { media, w, h: height, alt, crop, ole, .. } => {
             fnv1a_byte(h, 4);
-            fnv1a_media(h, doc, media);
+            fnv1a_media(h, doc, media, cache);
             fnv1a_pt_as_emu(h, *w);
             fnv1a_pt_as_emu(h, *height);
             fnv1a_str(h, alt);
@@ -541,7 +652,7 @@ fn fnv1a_inline_object(h: &mut u64, doc: &wordcraft_doc::Document, obj: &InlineO
             match ole {
                 Some(emb) => {
                     fnv1a_byte(h, 1);
-                    fnv1a_embedded(h, doc, emb);
+                    fnv1a_embedded(h, doc, emb, cache);
                 }
                 None => fnv1a_byte(h, 0),
             }
@@ -558,7 +669,7 @@ fn fnv1a_inline_object(h: &mut u64, doc: &wordcraft_doc::Document, obj: &InlineO
             match &graphic.source {
                 Some(emb) => {
                     fnv1a_byte(h, 1);
-                    fnv1a_embedded(h, doc, emb);
+                    fnv1a_embedded(h, doc, emb, cache);
                 }
                 None => fnv1a_byte(h, 0),
             }
@@ -590,7 +701,7 @@ fn fnv1a_inline_object(h: &mut u64, doc: &wordcraft_doc::Document, obj: &InlineO
             match *story {
                 Some(sid) => {
                     fnv1a_byte(h, 1);
-                    fnv1a_referenced_story(h, doc, sid, active_stories);
+                    fnv1a_referenced_story(h, doc, sid, active_stories, cache, hit_cycle);
                 }
                 None => fnv1a_byte(h, 0),
             }
@@ -601,7 +712,7 @@ fn fnv1a_inline_object(h: &mut u64, doc: &wordcraft_doc::Document, obj: &InlineO
             fnv1a_pt_as_emu(h, *height);
             fnv1a_u64(h, children.len() as u64);
             for child in children {
-                fnv1a_inline_object(h, doc, &child.obj, active_stories);
+                fnv1a_inline_object(h, doc, &child.obj, active_stories, cache, hit_cycle);
             }
         }
         InlineObject::ControlStart { control } => {
@@ -624,7 +735,7 @@ fn fnv1a_inline_object(h: &mut u64, doc: &wordcraft_doc::Document, obj: &InlineO
                 },
             );
             fnv1a_str(h, custom);
-            fnv1a_referenced_story(h, doc, *id, active_stories);
+            fnv1a_referenced_story(h, doc, *id, active_stories, cache, hit_cycle);
         }
         InlineObject::BookmarkStart { name } => {
             fnv1a_byte(h, 11);
@@ -693,7 +804,15 @@ fn fnv1a_inline_object(h: &mut u64, doc: &wordcraft_doc::Document, obj: &InlineO
     }
 }
 
-fn fnv1a_blocks(h: &mut u64, doc: &wordcraft_doc::Document, blocks: &[std::sync::Arc<Block>], depth: usize, active_stories: &mut Vec<u32>) {
+fn fnv1a_blocks(
+    h: &mut u64,
+    doc: &wordcraft_doc::Document,
+    blocks: &[std::sync::Arc<Block>],
+    depth: usize,
+    active_stories: &mut Vec<u32>,
+    cache: &mut HfFingerprintCache,
+    hit_cycle: &mut bool,
+) {
     fnv1a_u64(h, blocks.len() as u64);
     for blk in blocks {
         match &**blk {
@@ -703,7 +822,7 @@ fn fnv1a_blocks(h: &mut u64, doc: &wordcraft_doc::Document, blocks: &[std::sync:
                 fnv1a_byte(h, mark_flags);
                 fnv1a_u64(h, p.objects.len() as u64);
                 for obj in &p.objects {
-                    fnv1a_inline_object(h, doc, obj, active_stories);
+                    fnv1a_inline_object(h, doc, obj, active_stories, cache, hit_cycle);
                 }
                 let mut prev_state: Option<(u8, Option<&str>)> = None;
                 for (range, cp) in p.run_ranges() {
@@ -737,11 +856,11 @@ fn fnv1a_blocks(h: &mut u64, doc: &wordcraft_doc::Document, blocks: &[std::sync:
                     for cell in &row.cells {
                         if let Some(pic) = &cell.props.picture {
                             fnv1a_byte(h, 1);
-                            fnv1a_media(h, doc, &pic.media);
+                            fnv1a_media(h, doc, &pic.media, cache);
                         } else {
                             fnv1a_byte(h, 0);
                         }
-                        fnv1a_blocks(h, doc, &cell.blocks, depth.saturating_add(1), active_stories);
+                        fnv1a_blocks(h, doc, &cell.blocks, depth.saturating_add(1), active_stories, cache, hit_cycle);
                     }
                 }
             }
@@ -755,11 +874,13 @@ fn fnv1a_blocks(h: &mut u64, doc: &wordcraft_doc::Document, blocks: &[std::sync:
 #[cfg(test)]
 std::thread_local! {
     static HF_FINGERPRINT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HF_FINGERPRINT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn reset_hf_fingerprint_calls() {
     HF_FINGERPRINT_CALLS.with(|c| c.set(0));
+    HF_FINGERPRINT_BYTES.with(|c| c.set(0));
 }
 
 #[cfg(test)]
@@ -767,38 +888,30 @@ pub(crate) fn hf_fingerprint_calls() -> usize {
     HF_FINGERPRINT_CALLS.with(std::cell::Cell::get)
 }
 
-/// Deterministic FNV-1a 64-bit fingerprint of a header/footer part's full story content — text,
-/// tracked-change flags, inline objects (fields, pictures, shapes, groups, equations, controls,
-/// opaque objects…), and referenced media bytes / text-box stories — invariant across DOCX
-/// save/reopen (where part IDs, media keys, and revision indices can be renumbered).
-pub(crate) fn hf_part_fingerprint(doc: &wordcraft_doc::Document, part_id: u32) -> Option<u64> {
-    let part = doc.parts.get(&part_id)?;
-    #[cfg(test)]
-    HF_FINGERPRINT_CALLS.with(|c| c.set(c.get().saturating_add(1)));
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let kind_tag = match part.kind {
-        PartKind::Header => 1u8,
-        PartKind::Footer => 2u8,
-        _ => 0u8,
-    };
-    fnv1a_byte(&mut h, kind_tag);
-    let mut active_stories = vec![part_id];
-    fnv1a_blocks(&mut h, doc, &part.blocks, 0, &mut active_stories);
-    Some(h)
+#[cfg(test)]
+pub(crate) fn hf_fingerprint_bytes() -> usize {
+    HF_FINGERPRINT_BYTES.with(std::cell::Cell::get)
 }
 
-/// Deterministic FNV-1a 64-bit fingerprint of a single body block (paragraph or table), invariant
-/// across DOCX save/reopen, used to verify exact Compare-emitted pre-table separator carriers.
-pub(crate) fn block_fingerprint(doc: &wordcraft_doc::Document, blk: &std::sync::Arc<Block>) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut active_stories = Vec::new();
-    fnv1a_blocks(&mut h, doc, std::slice::from_ref(blk), 0, &mut active_stories);
-    h
+/// Deterministic FNV-1a 64-bit fingerprint of a header/footer part's full story content — text,
+/// tracked-change flags, link targets, inline objects (fields, pictures, shapes, groups,
+/// equations, controls, opaque objects…), and referenced media bytes / text-box stories —
+/// invariant across DOCX save/reopen (where part IDs, media keys, and revision indices can be
+/// renumbered). Memoizes dependency digests within the call so repeated references to the same
+/// media or story payload hash it once.
+#[cfg(test)]
+pub(crate) fn hf_part_fingerprint(doc: &wordcraft_doc::Document, part_id: u32) -> Option<u64> {
+    HfFingerprintCache::default().part(doc, part_id)
 }
 
 /// Verifies that `body[entry.block_idx]` is still the exact Compare-emitted synthetic pre-table
 /// inline-section separator captured in `entry`.
-pub(crate) fn verify_compare_sep_carrier(doc: &wordcraft_doc::Document, body: &[std::sync::Arc<Block>], entry: &CompareSepCarrier) -> bool {
+pub(crate) fn verify_compare_sep_carrier(
+    doc: &wordcraft_doc::Document,
+    body: &[std::sync::Arc<Block>],
+    entry: &CompareSepCarrier,
+    fp_cache: &mut HfFingerprintCache,
+) -> bool {
     let Some(prev_idx) = entry.block_idx.checked_sub(1) else { return false };
     let (Some(prev), Some(sep), Some(next)) = (body.get(prev_idx), body.get(entry.block_idx), body.get(entry.block_idx.saturating_add(1))) else {
         return false;
@@ -815,8 +928,8 @@ pub(crate) fn verify_compare_sep_carrier(doc: &wordcraft_doc::Document, body: &[
     let expected = (std::sync::Arc::clone(&entry.author), std::sync::Arc::clone(&entry.date));
     compare_rev_key(doc, del_id) == expected
         && compare_rev_key(doc, ins_id) == expected
-        && block_fingerprint(doc, prev) == entry.prev_fp
-        && block_fingerprint(doc, next) == entry.table_fp
+        && fp_cache.block(doc, prev) == entry.prev_fp
+        && fp_cache.block(doc, next) == entry.table_fp
 }
 
 fn xml_escape_text(s: &str) -> String {
@@ -1206,7 +1319,7 @@ pub(crate) fn resolve_compare_inserted_pids_for_breaks(
     entries: &[InsertedHfSlot],
     allowed_revs: &std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)>,
     only_staged_deleted: bool,
-    fp_cache: &mut std::collections::HashMap<u32, Option<u64>>,
+    fp_cache: &mut HfFingerprintCache,
 ) -> [std::collections::HashSet<u32>; 6] {
     let mut verified: [std::collections::HashSet<u32>; 6] = std::array::from_fn(|_| std::collections::HashSet::new());
     if entries.is_empty() || allowed_revs.is_empty() {
@@ -1253,7 +1366,7 @@ pub(crate) fn resolve_compare_inserted_pids_for_breaks(
             if !allowed_revs.contains(&rev_key) {
                 continue;
             }
-            let Some(fp) = *fp_cache.entry(pid).or_insert_with(|| hf_part_fingerprint(doc, pid)) else {
+            let Some(fp) = fp_cache.part(doc, pid) else {
                 continue;
             };
             let key: EntryKey = (slot as u8, rev_key.0, rev_key.1, fp);

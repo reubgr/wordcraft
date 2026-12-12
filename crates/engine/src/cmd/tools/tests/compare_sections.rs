@@ -5360,3 +5360,144 @@ fn removed_or_replaced_header_does_not_reappear_via_absorb_or_orphan_in_memory()
         assert_part_live(&s_acc.doc, secs[1].1.headers.default.expect("End keeps Header O"), "Header O", "deleted-cover-end");
     }
 }
+
+/// #6276 Astra round-2 finding 6: fingerprinting a header/footer containing 200 image paragraphs
+/// referencing one 64 KiB media payload (or 200 shapes referencing one large text-box story) must
+/// memoize dependency digests so each distinct payload is hashed ONCE per operation (O(payload +
+/// occurrences)) rather than O(occurrences × payload) (~12.5 MiB), and warm-cache fingerprints
+/// must equal fresh standalone fingerprints.
+#[test]
+fn fingerprint_memoizes_shared_media_and_referenced_story_digests_per_operation() {
+    use wordcraft_doc::para::{Float, InlineObject, ShapeKind};
+
+    let tmp = TempTestDir::new("wc-cmp-6276-memo-media");
+    const REFS: usize = 200;
+    const PAYLOAD_BYTES: usize = 65_536;
+
+    // 1. 200 image paragraphs in one gained header referencing ONE 64 KiB media key.
+    let mut base = Document::new();
+    let h_cover = add_hf(&mut base, false, "Cover Header");
+    base.body = vec![
+        text_para("Deleted Cover."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_cover), ..Default::default() }, ..Default::default() }),
+        text_para("Surviving body."),
+    ];
+
+    let mut rev = Document::new();
+    let mut payload = vec![0u8; PAYLOAD_BYTES];
+    // Give it a valid PNG signature prefix + deterministic non-zero payload so DOCX stores it verbatim.
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(31) ^ (i >> 8)) & 0xFF) as u8;
+    }
+    rev.media.insert("word/media/shared64k.png".to_string(), Arc::new(payload));
+    let mut img_blocks = Vec::with_capacity(REFS);
+    for i in 0..REFS {
+        let mut p = Paragraph::new();
+        p.insert_object(
+            0,
+            InlineObject::Image {
+                media: "word/media/shared64k.png".to_string(),
+                w: 72.0,
+                h: 36.0,
+                alt: format!("img-{i}"),
+                crop: [0.0; 4],
+                float: Float::default(),
+                ole: None,
+                fx: Default::default(),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        img_blocks.push(Arc::new(Block::Para(p)));
+    }
+    let h_imgs = rev.add_part(PartKind::Header, img_blocks);
+    rev.body = vec![text_para("Surviving body.")];
+    rev.last_section.headers.default = Some(h_imgs);
+
+    let rev_path = tmp.path("memo-media-rev.docx");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+
+    // Measure bytes traversed during Compare adoption.
+    crate::cmd::insert::reset_hf_fingerprint_calls();
+    let mut s = Session::new(base);
+    s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    let cmp_bytes = crate::cmd::insert::hf_fingerprint_bytes();
+    assert!(
+        cmp_bytes < PAYLOAD_BYTES * 2,
+        "Compare adoption of 200 refs to one 64 KiB media payload must hash payload once, not 200x (traversed {cmp_bytes} bytes)"
+    );
+
+    let cmp_path = tmp.path("memo-media-cmp.docx");
+    crate::io::save_path(&cmp_path, &s.doc).unwrap();
+    let reopened = crate::io::open_path(&cmp_path).unwrap();
+    assert_eq!(reopened.media.len(), 1, "exactly one shared media entry stored after DOCX round-trip");
+    assert_eq!(reopened.media.values().next().unwrap().len(), PAYLOAD_BYTES);
+
+    // Measure bytes traversed during Reject All after reopening.
+    crate::cmd::insert::reset_hf_fingerprint_calls();
+    let mut s_rej = Session::new(reopened);
+    s_rej.run("review.rejectAll", &json!({})).unwrap();
+    let rej_bytes = crate::cmd::insert::hf_fingerprint_bytes();
+    assert!(
+        rej_bytes < PAYLOAD_BYTES * 2,
+        "Reject All over 200 refs to one 64 KiB media payload must hash payload once, not 200x (traversed {rej_bytes} bytes)"
+    );
+    assert_no_dangling_or_orphaned_hf(&s_rej.doc, "memo-media-rej");
+    assert_eq!(s_rej.doc.sections().len(), 2);
+    assert_eq!(s_rej.doc.last_section.headers.default, None, "gained 200-image header stripped back to inherited");
+    assert_part_live(&s_rej.doc, s_rej.doc.sections()[0].1.headers.default.unwrap(), "Cover Header", "memo-media-cover");
+
+    // 2. 200 sibling shapes × 2 headers referencing ONE 64 KiB text-box story: story payload
+    //    hashed ONCE (~64 KiB + per-occurrence metadata << 400 × 64 KiB = 26.2 MiB), and warm
+    //    shared HfFingerprintCache agrees identically with fresh hf_part_fingerprint.
+    let mut story_doc = Document::new();
+    const STORY_BYTES: usize = 65_536;
+    let tb_text = "TextBox64KPayload".repeat(STORY_BYTES / 17);
+    let tb_id = story_doc.add_part(PartKind::TextBox, vec![text_para(&tb_text)]);
+    let mut shape_blocks = Vec::with_capacity(REFS);
+    for _ in 0..REFS {
+        let mut p = Paragraph::new();
+        p.insert_object(
+            0,
+            InlineObject::Shape {
+                kind: ShapeKind::TextBox,
+                w: 100.0,
+                h: 40.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 0.0,
+                float: Float::default(),
+                story: Some(tb_id),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        shape_blocks.push(Arc::new(Block::Para(p)));
+    }
+    let h_shapes_1 = story_doc.add_part(PartKind::Header, shape_blocks.clone());
+    let h_shapes_2 = story_doc.add_part(PartKind::Header, shape_blocks);
+
+    crate::cmd::insert::reset_hf_fingerprint_calls();
+    let mut shared_cache = crate::cmd::insert::HfFingerprintCache::default();
+    let fp1_warm = shared_cache.part(&story_doc, h_shapes_1).unwrap();
+    let fp2_warm = shared_cache.part(&story_doc, h_shapes_2).unwrap();
+    let story_bytes_traversed = crate::cmd::insert::hf_fingerprint_bytes();
+    assert!(
+        story_bytes_traversed < STORY_BYTES * 2,
+        "200 sibling shapes × 2 headers referencing one 64 KiB story must hash story once (traversed {story_bytes_traversed} bytes)"
+    );
+    assert_eq!(fp1_warm, fp2_warm);
+    assert_eq!(
+        fp1_warm,
+        crate::cmd::insert::hf_part_fingerprint(&story_doc, h_shapes_1).unwrap(),
+        "warm shared cache fingerprint must match fresh standalone fingerprint"
+    );
+    assert_eq!(
+        fp2_warm,
+        crate::cmd::insert::hf_part_fingerprint(&story_doc, h_shapes_2).unwrap(),
+        "second warm cached part must match fresh standalone fingerprint"
+    );
+}

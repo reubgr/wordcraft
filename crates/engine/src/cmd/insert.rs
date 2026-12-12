@@ -14,13 +14,13 @@ mod links;
 mod objects;
 
 pub(crate) use header_footer::{
-    CompareHfState, CompareSepCarrier, InsertedHfSlot, RemovedHfSlot, block_fingerprint, clear_compare_hf_state, compare_hf_state,
-    hf_part_fingerprint, resolve_compare_inserted_pids_for_breaks, saved_copy, strip_headers, try_set_compare_hf_state, verify_compare_sep_carrier,
+    CompareHfState, CompareSepCarrier, HfFingerprintCache, InsertedHfSlot, RemovedHfSlot, clear_compare_hf_state, compare_hf_state,
+    resolve_compare_inserted_pids_for_breaks, saved_copy, strip_headers, try_set_compare_hf_state, verify_compare_sep_carrier,
     wholly_inserted_single_rev,
 };
 use header_footer::{create_hf, edit_hf, header_footer, invalidate_compare_hf_kind, new_empty_headers, remove_first_hf};
 #[cfg(test)]
-pub(crate) use header_footer::{hf_fingerprint_calls, reset_hf_fingerprint_calls};
+pub(crate) use header_footer::{hf_fingerprint_bytes, hf_fingerprint_calls, hf_part_fingerprint, reset_hf_fingerprint_calls};
 pub use items::{
     DropCapState, default_date_picture, default_time_picture, drop_cap_state, format_date, format_date_at, format_date_at_in, format_date_in,
     format_date_parts, format_date_parts_in,

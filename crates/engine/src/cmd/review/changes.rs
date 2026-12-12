@@ -361,11 +361,11 @@ fn active_removed_final_hf_slots(
     doc: &wordcraft_doc::Document,
     state: Option<&crate::cmd::insert::CompareHfState>,
     group_revs: &std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)>,
+    fp_cache: &mut crate::cmd::insert::HfFingerprintCache,
 ) -> [bool; 6] {
     let mut out = [false; 6];
     let Some(state) = state else { return out };
     let last_slots = section_hf_ids(&doc.last_section);
-    let mut fp_cache: std::collections::HashMap<u32, Option<u64>> = std::collections::HashMap::new();
     for entry in &state.removed {
         if entry.sec.is_some() {
             continue;
@@ -375,7 +375,7 @@ fn active_removed_final_hf_slots(
         if slot < 6
             && group_revs.contains(&rev_key)
             && let Some(pid) = last_slots.get(slot).copied().flatten()
-            && *fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)) == Some(entry.fingerprint)
+            && fp_cache.part(doc, pid) == Some(entry.fingerprint)
             && let Some(flag) = out.get_mut(slot)
         {
             *flag = true;
@@ -425,19 +425,28 @@ fn wholly_deleted_hf_revs(
 /// sections participating in a section-break deletion in this resolution (never referenced by any
 /// surviving section whose break is untouched) whose entire content is marked deleted by a
 /// revision matching a deleted section break in their merge group.
-fn deleted_section_hf_parts(doc: &wordcraft_doc::Document, state: Option<&crate::cmd::insert::CompareHfState>) -> (Vec<u32>, [bool; 6]) {
-    let (ids, _, active_removed) = deleted_section_hf_parts_inner(doc, state);
+fn deleted_section_hf_parts(
+    doc: &wordcraft_doc::Document,
+    state: Option<&crate::cmd::insert::CompareHfState>,
+    fp_cache: &mut crate::cmd::insert::HfFingerprintCache,
+) -> (Vec<u32>, [bool; 6]) {
+    let (ids, _, active_removed) = deleted_section_hf_parts_inner(doc, state, fp_cache);
     (ids, active_removed)
 }
 
 #[cfg(test)]
 pub(super) fn deleted_section_hf_parts_with_stats(doc: &wordcraft_doc::Document) -> (Vec<u32>, usize) {
     let state = crate::cmd::insert::compare_hf_state(doc);
-    let (ids, retained, _) = deleted_section_hf_parts_inner(doc, state.as_ref());
+    let mut fp_cache = crate::cmd::insert::HfFingerprintCache::default();
+    let (ids, retained, _) = deleted_section_hf_parts_inner(doc, state.as_ref(), &mut fp_cache);
     (ids, retained)
 }
 
-fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document, state: Option<&crate::cmd::insert::CompareHfState>) -> (Vec<u32>, usize, [bool; 6]) {
+fn deleted_section_hf_parts_inner(
+    doc: &wordcraft_doc::Document,
+    state: Option<&crate::cmd::insert::CompareHfState>,
+    fp_cache: &mut crate::cmd::insert::HfFingerprintCache,
+) -> (Vec<u32>, usize, [bool; 6]) {
     let mut sections: Vec<(&wordcraft_doc::section::SectionProps, Option<u32>)> = Vec::new();
     for b in &doc.body {
         if let wordcraft_doc::Block::Para(p) = &**b
@@ -484,7 +493,7 @@ fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document, state: Option<&
                 // revision matching this merge group (and the part is not shared across every
                 // section in the group).
                 let group = sections.get(start..total).unwrap_or_default();
-                let removed_final = active_removed_final_hf_slots(doc, state, &group_revs);
+                let removed_final = active_removed_final_hf_slots(doc, state, &group_revs, fp_cache);
                 trailing_removed_final = removed_final;
                 if let Some((last_sec, _)) = group.last() {
                     for (slot, last_id) in section_hf_ids(last_sec).into_iter().enumerate() {
@@ -539,6 +548,7 @@ fn resolve_compare_inserted_pids(
     entries: &[crate::cmd::insert::InsertedHfSlot],
     allowed_revs: &std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)>,
     only_staged_deleted: bool,
+    fp_cache: &mut crate::cmd::insert::HfFingerprintCache,
 ) -> [std::collections::HashSet<u32>; 6] {
     if entries.is_empty() || allowed_revs.is_empty() {
         return std::array::from_fn(|_| std::collections::HashSet::new());
@@ -552,16 +562,7 @@ fn resolve_compare_inserted_pids(
         }
     }
     let last_slots = section_hf_ids(&doc.last_section);
-    let mut fp_cache = std::collections::HashMap::new();
-    crate::cmd::insert::resolve_compare_inserted_pids_for_breaks(
-        doc,
-        &break_info,
-        last_slots,
-        entries,
-        allowed_revs,
-        only_staged_deleted,
-        &mut fp_cache,
-    )
+    crate::cmd::insert::resolve_compare_inserted_pids_for_breaks(doc, &break_info, last_slots, entries, allowed_revs, only_staged_deleted, fp_cache)
 }
 
 /// Strips header/footer slots that Compare explicitly inserted (recorded in [`CompareHfState`])
@@ -570,7 +571,11 @@ fn resolve_compare_inserted_pids(
 /// as `layout.break` splits) while requiring a matching tracked section break in `doc.body`, an
 /// intact Compare content fingerprint, and wholly-inserted content by that revision; any part left
 /// unreferenced is removed from `doc.parts`.
-fn resolve_inserted_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&crate::cmd::insert::CompareHfState>) {
+fn resolve_inserted_hf_slots(
+    doc: &mut wordcraft_doc::Document,
+    state: Option<&crate::cmd::insert::CompareHfState>,
+    fp_cache: &mut crate::cmd::insert::HfFingerprintCache,
+) {
     let Some(state) = state else { return };
     if state.inserted.is_empty() {
         return;
@@ -592,7 +597,7 @@ fn resolve_inserted_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&c
         return;
     }
 
-    let verified = resolve_compare_inserted_pids(doc, &state.inserted, &section_revs, false);
+    let verified = resolve_compare_inserted_pids(doc, &state.inserted, &section_revs, false, fp_cache);
     if verified.iter().all(std::collections::HashSet::is_empty) {
         return;
     }
@@ -658,7 +663,12 @@ fn resolve_inserted_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&c
 /// - For `doc.last_section` (`entry.sec == None`, validated in `active_removed`), installs any
 ///   Compare-staged gained final part or clears the obsolete final reference, discarding obsolete
 ///   staged parts when the final slot was edited post-Compare.
-fn resolve_removed_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&crate::cmd::insert::CompareHfState>, active_removed: [bool; 6]) {
+fn resolve_removed_hf_slots(
+    doc: &mut wordcraft_doc::Document,
+    state: Option<&crate::cmd::insert::CompareHfState>,
+    active_removed: [bool; 6],
+    fp_cache: &mut crate::cmd::insert::HfFingerprintCache,
+) {
     let Some(state) = state else {
         return;
     };
@@ -678,8 +688,6 @@ fn resolve_removed_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&cr
     //    removed shared reference into a vacant slot when the old break disappears).
     let non_final: Vec<&crate::cmd::insert::RemovedHfSlot> = state.removed.iter().filter(|e| e.sec.is_some()).collect();
     if !non_final.is_empty() {
-        let mut fp_cache: std::collections::HashMap<u32, Option<u64>> = std::collections::HashMap::new();
-        let mut cached_fp = |pid: u32| -> Option<u64> { *fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)) };
         let mut claimed: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
         let mut to_clear: Vec<(usize, usize, u32)> = Vec::new();
         let mut unmatched: Vec<&crate::cmd::insert::RemovedHfSlot> = Vec::new();
@@ -694,7 +702,7 @@ fn resolve_removed_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&cr
             if let Some(&(body_idx, Some(ref del_key), slots)) = break_info.get(ord)
                 && *del_key == rev_key
                 && let Some(pid) = slots.get(slot).copied().flatten()
-                && cached_fp(pid) == Some(entry.fingerprint)
+                && fp_cache.part(doc, pid) == Some(entry.fingerprint)
                 && claimed.insert((body_idx, slot))
             {
                 to_clear.push((body_idx, slot, pid));
@@ -715,7 +723,7 @@ fn resolve_removed_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&cr
                 }
                 if del_opt.as_ref() == Some(&rev_key)
                     && let Some(pid) = slots.get(slot).copied().flatten()
-                    && cached_fp(pid) == Some(entry.fingerprint)
+                    && fp_cache.part(doc, pid) == Some(entry.fingerprint)
                 {
                     if found.is_some() {
                         ambiguous = true;
@@ -756,7 +764,7 @@ fn resolve_removed_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&cr
         trailing_secs.push((body_idx, ord, section_hf_ids(sec)));
     }
     if !trailing_secs.is_empty() {
-        let verified_staged = resolve_compare_inserted_pids(doc, &state.inserted, &group_revs, true);
+        let verified_staged = resolve_compare_inserted_pids(doc, &state.inserted, &group_revs, true, fp_cache);
         let is_compare_staged = |slot: usize, pid: u32| -> bool { verified_staged.get(slot).is_some_and(|s| s.contains(&pid)) };
 
         let mut replacements: [Option<u32>; 6] = [None; 6];
@@ -895,6 +903,7 @@ fn remap_after_removed_para(s: &mut Session, story: StoryRef, path: &wordcraft_d
 
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let compare_state = crate::cmd::insert::compare_hf_state(&s.doc);
+    let mut fp_cache = crate::cmd::insert::HfFingerprintCache::default();
     // Verify exact Compare-emitted pre-table synthetic separator carriers up front before the
     // reverse resolution loop mutates trailing tables or paragraphs.
     let compare_sep_blocks: std::collections::BTreeSet<usize> = if !accept {
@@ -903,7 +912,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             .map(|st| {
                 st.sep_carriers
                     .iter()
-                    .filter(|c| crate::cmd::insert::verify_compare_sep_carrier(&s.doc, &s.doc.body, c))
+                    .filter(|c| crate::cmd::insert::verify_compare_sep_carrier(&s.doc, &s.doc.body, c, &mut fp_cache))
                     .map(|c| c.block_idx)
                     .collect()
             })
@@ -912,11 +921,11 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
         std::collections::BTreeSet::new()
     };
     if accept {
-        let (strip_hf, active_removed) = deleted_section_hf_parts(&s.doc, compare_state.as_ref());
+        let (strip_hf, active_removed) = deleted_section_hf_parts(&s.doc, compare_state.as_ref(), &mut fp_cache);
         crate::cmd::insert::strip_headers(&mut s.doc, &strip_hf);
-        resolve_removed_hf_slots(&mut s.doc, compare_state.as_ref(), active_removed);
+        resolve_removed_hf_slots(&mut s.doc, compare_state.as_ref(), active_removed, &mut fp_cache);
     } else {
-        resolve_inserted_hf_slots(&mut s.doc, compare_state.as_ref());
+        resolve_inserted_hf_slots(&mut s.doc, compare_state.as_ref(), &mut fp_cache);
     }
     crate::cmd::insert::clear_compare_hf_state(&mut s.doc);
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, accept));

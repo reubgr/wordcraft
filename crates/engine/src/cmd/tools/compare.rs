@@ -2498,6 +2498,7 @@ fn adopt_gained_section_parts(
     out: &mut [Arc<Block>],
     gained_slots: &[GainedSlot],
     ctx: &mut DiffCtx<'_>,
+    fp_cache: &mut crate::cmd::insert::HfFingerprintCache,
 ) -> (Vec<crate::cmd::insert::InsertedHfSlot>, std::collections::HashSet<u32>) {
     if gained_slots.is_empty() {
         return (Vec::new(), std::collections::HashSet::new());
@@ -2534,7 +2535,7 @@ fn adopt_gained_section_parts(
             }
             let marked: Vec<Arc<Block>> = adopted.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins), &|c| c.del = None))).collect();
             let id = doc.add_part(kind, marked);
-            let Some(fp) = crate::cmd::insert::hf_part_fingerprint(doc, id) else {
+            let Some(fp) = fp_cache.part(doc, id) else {
                 continue;
             };
             adopted_parts.insert(g.rev_part_id, (id, fp));
@@ -2609,7 +2610,7 @@ fn populate_compare_part_ranks(
     out: &[Arc<Block>],
     entries: &mut [crate::cmd::insert::InsertedHfSlot],
     compare_pids: &std::collections::HashSet<u32>,
-    fp_cache: &mut std::collections::HashMap<u32, Option<u64>>,
+    fp_cache: &mut crate::cmd::insert::HfFingerprintCache,
 ) {
     if entries.is_empty() {
         return;
@@ -2642,7 +2643,7 @@ fn populate_compare_part_ranks(
                 .or_insert_with(|| doc.parts.get(&pid).and_then(|part| crate::cmd::insert::wholly_inserted_single_rev(doc, part)))
                 .clone();
             let Some((author, date)) = rev_opt else { continue };
-            let Some(fp) = *fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)) else {
+            let Some(fp) = fp_cache.part(doc, pid) else {
                 continue;
             };
             let key = (slot as u8, author, date, fp);
@@ -2725,6 +2726,7 @@ fn collect_emitted_pre_table_seps(
     emitted_seps: &[usize],
     del_id: u32,
     ins_id: u32,
+    fp_cache: &mut crate::cmd::insert::HfFingerprintCache,
 ) -> Vec<crate::cmd::insert::CompareSepCarrier> {
     if emitted_seps.is_empty() {
         return Vec::new();
@@ -2756,8 +2758,8 @@ fn collect_emitted_pre_table_seps(
                 author: Arc::clone(&ins_key.0),
                 date: Arc::clone(&ins_key.1),
                 sep_has_section: sep_p.section.is_some(),
-                prev_fp: crate::cmd::insert::block_fingerprint(doc, prev),
-                table_fp: crate::cmd::insert::block_fingerprint(doc, next),
+                prev_fp: fp_cache.block(doc, prev),
+                table_fp: fp_cache.block(doc, next),
             });
         }
     }
@@ -2774,7 +2776,7 @@ fn prune_compare_hf_state(
     out: &[Arc<Block>],
     trace: &BodySectionTrace,
     prior: crate::cmd::insert::CompareHfState,
-    fp_cache: &mut std::collections::HashMap<u32, Option<u64>>,
+    fp_cache: &mut crate::cmd::insert::HfFingerprintCache,
 ) -> crate::cmd::insert::CompareHfState {
     if prior.is_empty() {
         return prior;
@@ -2846,18 +2848,14 @@ fn prune_compare_hf_state(
             match entry.sec {
                 None => {
                     let ok = out_trailing_revs.contains(&rev_key)
-                        && section_slot(&doc.last_section, slot)
-                            .and_then(|pid| *fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)))
-                            .is_some_and(|fp| fp == entry.fingerprint);
+                        && section_slot(&doc.last_section, slot).and_then(|pid| fp_cache.part(doc, pid)).is_some_and(|fp| fp == entry.fingerprint);
                     (ok && seen_removed.insert((None, entry.slot))).then_some(entry)
                 }
                 Some(o_ord) => {
                     let &n_ord = old_ord_to_out_ord.get(&o_ord)?;
                     let &(sec, ref del_key) = out_break_secs.get(n_ord)?;
                     let ok = del_key.as_ref() == Some(&rev_key)
-                        && section_slot(sec, slot)
-                            .and_then(|pid| *fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)))
-                            .is_some_and(|fp| fp == entry.fingerprint);
+                        && section_slot(sec, slot).and_then(|pid| fp_cache.part(doc, pid)).is_some_and(|fp| fp == entry.fingerprint);
                     (ok && seen_removed.insert((Some(n_ord), entry.slot))).then(|| crate::cmd::insert::RemovedHfSlot { sec: Some(n_ord), ..entry })
                 }
             }
@@ -2886,7 +2884,7 @@ fn prune_compare_hf_state(
             false,
             fp_cache,
         );
-        let mut cached_fp = |pid: u32| -> Option<u64> { *fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)) };
+        let mut cached_fp = |pid: u32| -> Option<u64> { fp_cache.part(doc, pid) };
         let mut old_carriers_by_slot_pid: std::collections::HashMap<(u8, u32), Vec<usize>> = std::collections::HashMap::new();
         for (ord, &(_, slots)) in old_break_info.iter().enumerate() {
             for (slot, pid) in slots.into_iter().enumerate() {
@@ -2960,11 +2958,11 @@ fn prune_compare_hf_state(
             .sep_carriers
             .into_iter()
             .filter_map(|entry| {
-                if !crate::cmd::insert::verify_compare_sep_carrier(doc, old, &entry) {
+                if !crate::cmd::insert::verify_compare_sep_carrier(doc, old, &entry, fp_cache) {
                     return None;
                 }
                 // Check exact block index first, then mapped break position if earlier blocks shifted.
-                let candidate_idx = if crate::cmd::insert::verify_compare_sep_carrier(doc, out, &entry) {
+                let candidate_idx = if crate::cmd::insert::verify_compare_sep_carrier(doc, out, &entry, fp_cache) {
                     Some(entry.block_idx)
                 } else {
                     let mapped = if entry.sep_has_section {
@@ -2974,7 +2972,7 @@ fn prune_compare_hf_state(
                     };
                     mapped.filter(|&new_idx| {
                         let shifted = crate::cmd::insert::CompareSepCarrier { block_idx: new_idx, ..entry.clone() };
-                        crate::cmd::insert::verify_compare_sep_carrier(doc, out, &shifted)
+                        crate::cmd::insert::verify_compare_sep_carrier(doc, out, &shifted, fp_cache)
                     })
                 }?;
                 seen.insert(candidate_idx).then(|| crate::cmd::insert::CompareSepCarrier { block_idx: candidate_idx, ..entry })
@@ -3009,12 +3007,12 @@ fn reconcile_deleted_sections(
     ctx: &mut DiffCtx<'_>,
 ) -> Result<(), CmdError> {
     let prior_state = crate::cmd::insert::compare_hf_state(doc).unwrap_or_default();
-    let new_sep_carriers = collect_emitted_pre_table_seps(doc, out, &trace.emitted_inline_break_seps, ctx.del, ctx.ins);
+    let mut shared_fp_cache = crate::cmd::insert::HfFingerprintCache::default();
+    let new_sep_carriers = collect_emitted_pre_table_seps(doc, out, &trace.emitted_inline_break_seps, ctx.del, ctx.ins, &mut shared_fp_cache);
     // Fast path: when no original section break was marked deleted in the body trace, preserve
     // any still-valid pending Compare HF evidence (e.g. across a no-op Compare) and any newly
     // emitted pre-table inline-break separator provenance, skipping section metadata collection
     // and header/footer signature building completely.
-    let mut shared_fp_cache: std::collections::HashMap<u32, Option<u64>> = std::collections::HashMap::new();
     if !has_deleted_section_break(trace, out, ctx.del) {
         let mut state = prune_compare_hf_state(doc, old, out, trace, prior_state, &mut shared_fp_cache);
         if !state.inserted.is_empty() {
@@ -3085,7 +3083,7 @@ fn reconcile_deleted_sections(
                 return None;
             }
             let pid = section_slot(&doc.last_section, slot)?;
-            let fingerprint = (*shared_fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)))?;
+            let fingerprint = shared_fp_cache.part(doc, pid)?;
             Some(crate::cmd::insert::RemovedHfSlot {
                 sec: None,
                 slot: slot as u8,
@@ -3113,7 +3111,7 @@ fn reconcile_deleted_sections(
             }
             let Some(sec) = p.section.as_deref() else { continue };
             let Some(pid) = section_slot(sec, slot) else { continue };
-            let Some(fingerprint) = *shared_fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)) else {
+            let Some(fingerprint) = shared_fp_cache.part(doc, pid) else {
                 continue;
             };
             new_removed.push(crate::cmd::insert::RemovedHfSlot {
@@ -3125,8 +3123,16 @@ fn reconcile_deleted_sections(
             });
         }
     }
-    let (new_inserted, mut compare_pids) =
-        adopt_gained_section_parts(doc, revised, media, (&orig_secs, rev_secs.len(), &live_breaks, &trace.out_breaks), out, &gained_slots, ctx);
+    let (new_inserted, mut compare_pids) = adopt_gained_section_parts(
+        doc,
+        revised,
+        media,
+        (&orig_secs, rev_secs.len(), &live_breaks, &trace.out_breaks),
+        out,
+        &gained_slots,
+        ctx,
+        &mut shared_fp_cache,
+    );
 
     // Prune preserved prior evidence once against the updated document state (avoiding double
     // remapping of `old` break ordinals) and merge new records in O(|old| + |new|).
