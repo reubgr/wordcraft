@@ -4,7 +4,9 @@ use super::{
     Arc, Block, CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, RevisionKind, Selection, Session, StoryRef, Value, json, p,
     para_block,
 };
-use crate::cmd::fmt_revisions::{clean_matched_block_revisions, clean_matched_para_revisions, clean_revised_block_revisions};
+use crate::cmd::fmt_revisions::{
+    clean_matched_block_revisions, clean_matched_para_revisions, clean_revised_block_revisions, clear_para_prop_revisions,
+};
 use wordcraft_doc::para::OBJ;
 
 /// Compare and Combine take the same settings.
@@ -122,6 +124,11 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         }
         std::mem::take(&mut revised.body)
     };
+    // Clear foreign paragraph-property revision snapshots before list adoption so `adopt_lists`
+    // sees only live numbering references, not discarded foreign `w:pPrChange` history.
+    for b in &mut new {
+        clear_para_prop_revisions(b);
+    }
     // Its paragraphs name the revised document's lists: they name the result's (the original's
     // where the definitions match), so a copied paragraph keeps its list and its number (#6900).
     s.doc.adopt_lists(&revised.numbering, &mut new);

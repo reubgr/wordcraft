@@ -586,6 +586,60 @@ pub(crate) fn clean_matched_para_revisions(orig: &Paragraph, p: &mut Paragraph, 
     new_del_change
 }
 
+/// Clears foreign paragraph-property revision snapshots (`p.props.fmt_change` and
+/// `p.props.num_change`) across `b` (including inside nested tables at any depth) without altering
+/// live properties, text `ins`/`del`, or table-family revisions. Called before list adoption so
+/// discarded foreign `w:pPrChange` numbering snapshots cannot reserve an equivalent original list
+/// ahead of a paragraph's live list.
+pub(crate) fn clear_para_prop_revisions(b: &mut Arc<Block>) {
+    fn has_any(b: &Block) -> bool {
+        let mut stack = vec![b];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Block::Para(p) => {
+                    if p.props.fmt_change.is_some() || p.props.num_change.is_some() {
+                        return true;
+                    }
+                }
+                Block::Table(t) => {
+                    for row in &t.rows {
+                        for cell in &row.cells {
+                            for cb in &cell.blocks {
+                                stack.push(cb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+    if !has_any(b) {
+        return;
+    }
+    let mut stack = vec![Arc::make_mut(b)];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Block::Para(p) => {
+                if p.props.fmt_change.take().is_some() || p.props.num_change.take().is_some() {
+                    p.touch();
+                }
+            }
+            Block::Table(t) => {
+                for row in &mut t.rows {
+                    for cell in &mut row.cells {
+                        for cb in &mut cell.blocks {
+                            if has_any(cb) {
+                                stack.push(Arc::make_mut(cb));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Whether `b` (a paragraph, table, or any nested block inside table cells at any depth) carries
 /// any tracked revision record.
 fn block_has_revisions(b: &Block) -> bool {

@@ -5770,6 +5770,56 @@ fn compare_diff_table_excludes_row_grid_offsets_from_row_revisions() {
     assert_eq!(rej_row.props.w_before, Some(80.0));
 }
 
+/// Regression (#5570 item 6): foreign paragraph formatting snapshots (`w:pPrChange`) must be
+/// cleared before `adopt_lists` runs so a discarded old numbering reference cannot claim the
+/// equivalent original list ahead of the revised paragraph's live list.
+#[test]
+fn compare_clears_foreign_para_history_before_list_adoption() {
+    use wordcraft_doc::numbering::{AbstractNum, Level, Num};
+    use wordcraft_doc::props::{NumRef, ParaProps, PropChange};
+
+    let make_abs = |id: u32| AbstractNum { id, levels: vec![Level::default()], ..Default::default() };
+
+    // Original uses list 1.
+    let mut orig = Document::from_text("Item");
+    {
+        let num = Arc::make_mut(&mut orig.numbering);
+        num.abstracts.push(make_abs(0));
+        num.nums.push(Num { id: 1, abstract_id: 0, ..Default::default() });
+    }
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        p.props.numbering = Some(NumRef { num: 1, level: 0 });
+    }
+
+    // Revised has equivalent lists 1 and 2; live paragraph uses list 2, while its foreign
+    // pending `fmt_change` snapshot still references equivalent list 1.
+    let mut rev = Document::from_text("Item");
+    {
+        let num = Arc::make_mut(&mut rev.numbering);
+        num.abstracts.push(make_abs(0));
+        num.nums.push(Num { id: 1, abstract_id: 0, ..Default::default() });
+        num.nums.push(Num { id: 2, abstract_id: 0, ..Default::default() });
+    }
+    rev.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "RevisedPrior".into(),
+        date: "2020-01-01T00:00:00Z".into(),
+        date_utc: None,
+        move_name: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        p.props.numbering = Some(NumRef { num: 2, level: 0 });
+        p.props.fmt_change = PropChange::boxed(0, ParaProps { numbering: Some(NumRef { num: 1, level: 0 }), ..Default::default() });
+    }
+
+    let (s, r) = compare_saved_json("list_adoption_order", orig, &rev, json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "equivalent list must be reused with zero formatting changes: {r}");
+    assert_eq!(s.doc.numbering.nums.len(), 1, "must reuse original list 1 instead of creating a new list");
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.props.numbering, Some(NumRef { num: 1, level: 0 }));
+    assert!(p.props.fmt_change.is_none());
+}
+
 /// A pre-existing revised-side `run.ins = Some(0)` must not collide with Compare's own `Insert`
 /// revision at index 0 (`own_insert` check in `Recorder::para`) and suppress recording a real
 /// formatting difference on the same run.
