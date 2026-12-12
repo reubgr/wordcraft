@@ -401,6 +401,9 @@ struct BodySectionTrace {
     block_matches: Vec<(usize, usize)>,
     /// `(out_block_idx, old_block_idx)` for each section-break paragraph in `out` originating from `old`.
     out_breaks: Vec<(usize, usize)>,
+    /// `true` when `apply_matched_section` emitted at least one synthetic empty separator paragraph
+    /// for a mismatched inline section break.
+    emitted_inline_break_sep: bool,
 }
 
 /// Strip revision bookkeeping and header/footer story references from section properties.
@@ -508,10 +511,13 @@ fn push_matched_para(
     ctx: &mut DiffCtx<'_>,
 ) {
     let extra_sep = if body_trace.is_some() { apply_matched_section(doc, pa, pb, &mut p, ctx, count_change) } else { None };
-    if let Some(trace) = body_trace
-        && pa.section.is_some()
-    {
-        trace.out_breaks.push((out.len(), old_idx));
+    if let Some(trace) = body_trace {
+        if pa.section.is_some() {
+            trace.out_breaks.push((out.len(), old_idx));
+        }
+        if extra_sep.is_some() {
+            trace.emitted_inline_break_sep = true;
+        }
     }
     out.push(para_block(p));
     if let Some(sep) = extra_sep {
@@ -2693,6 +2699,31 @@ fn populate_native_twin_counts(
     }
 }
 
+/// Returns the set of `(author, date)` revision keys that have a Compare-shaped inline-section
+/// separator immediately before a table in `out`: `[prev_para(mark.del = rev), empty_sep(mark.ins =
+/// rev), Block::Table]` where either `prev_para` or `empty_sep` carries a section break.
+fn pre_table_inline_sep_revs(doc: &Document, out: &[Arc<Block>]) -> BTreeSet<(String, String)> {
+    let mut revs = BTreeSet::new();
+    for win in out.windows(3) {
+        let [prev, sep, next] = win else { continue };
+        let (Block::Para(prev_p), Block::Para(sep_p), Block::Table(_)) = (&**prev, &**sep, &**next) else {
+            continue;
+        };
+        if !sep_p.is_empty() || (sep_p.section.is_none() && prev_p.section.is_none()) {
+            continue;
+        }
+        let (Some(del_id), Some(ins_id)) = (prev_p.mark.del, sep_p.mark.ins) else {
+            continue;
+        };
+        let del_key = compare_rev_key(doc, del_id);
+        let ins_key = compare_rev_key(doc, ins_id);
+        if del_key == ins_key {
+            revs.insert(ins_key);
+        }
+    }
+    revs
+}
+
 /// Retains prior [`crate::cmd::insert::CompareHfState`] entries whose corresponding section breaks
 /// and header/footer slot targets remain unchanged in `(doc, out)` (for example across a no-op
 /// Compare), and invalidates any entry whose break or slot target changed. Also reconciles prior
@@ -2826,7 +2857,22 @@ fn prune_compare_hf_state(
         }
     }
 
-    crate::cmd::insert::CompareHfState { removed_final, inserted }
+    let sep_revs: Vec<crate::cmd::insert::CompareSepRev> = if prior.sep_revs.is_empty() {
+        Vec::new()
+    } else {
+        let live_sep_revs = pre_table_inline_sep_revs(doc, out);
+        let mut seen = BTreeSet::new();
+        prior
+            .sep_revs
+            .into_iter()
+            .filter(|entry| {
+                let key = (entry.author.clone(), entry.date.clone());
+                live_sep_revs.contains(&key) && seen.insert(key)
+            })
+            .collect()
+    };
+
+    crate::cmd::insert::CompareHfState { removed_final, inserted, sep_revs }
 }
 
 /// Ensures deleted sections do not leave their header/footer parts live and referenced in the
@@ -2853,11 +2899,23 @@ fn reconcile_deleted_sections(
     ctx: &mut DiffCtx<'_>,
 ) {
     let prior_state = crate::cmd::insert::compare_hf_state(doc).unwrap_or_default();
+    let new_sep_rev = if trace.emitted_inline_break_sep {
+        let ins_key = compare_rev_key(doc, ctx.ins);
+        pre_table_inline_sep_revs(doc, out).contains(&ins_key).then_some(crate::cmd::insert::CompareSepRev { author: ins_key.0, date: ins_key.1 })
+    } else {
+        None
+    };
     // Fast path: when no original section break was marked deleted in the body trace, preserve
-    // any still-valid pending Compare HF evidence (e.g. across a no-op Compare) and skip section
-    // metadata collection and header/footer signature building completely.
+    // any still-valid pending Compare HF evidence (e.g. across a no-op Compare) and any newly
+    // emitted pre-table inline-break separator provenance, skipping section metadata collection
+    // and header/footer signature building completely.
     if !has_deleted_section_break(trace, out, ctx.del) {
-        let state = prune_compare_hf_state(doc, old, out, trace, prior_state);
+        let mut state = prune_compare_hf_state(doc, old, out, trace, prior_state);
+        if let Some(rev) = new_sep_rev
+            && !state.sep_revs.contains(&rev)
+        {
+            state.sep_revs.push(rev);
+        }
         crate::cmd::insert::set_compare_hf_state(doc, &state);
         return;
     }
@@ -2934,6 +2992,11 @@ fn reconcile_deleted_sections(
     state.removed_final.extend(new_removed_final);
     state.inserted.retain(|old_entry| !new_inserted.iter().any(|n| n.sec == old_entry.sec && n.slot == old_entry.slot));
     state.inserted.extend(new_inserted);
+    if let Some(rev) = new_sep_rev
+        && !state.sep_revs.contains(&rev)
+    {
+        state.sep_revs.push(rev);
+    }
     crate::cmd::insert::set_compare_hf_state(doc, &state);
 
     // When the original final section itself was deleted, `doc.last_section` will become the

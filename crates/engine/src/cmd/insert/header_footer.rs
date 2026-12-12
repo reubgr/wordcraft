@@ -344,6 +344,15 @@ pub(crate) struct InsertedHfSlot {
     pub native_after: usize,
 }
 
+/// Revision key `(author, date)` of a Compare run that emitted a synthetic empty inline-section
+/// separator paragraph immediately before a table, so Reject All cleans up only Compare-produced
+/// separators without changing native revision resolution.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CompareSepRev {
+    pub author: String,
+    pub date: String,
+}
+
 /// Persisted Compare header/footer slot-evidence state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompareHfState {
@@ -351,11 +360,13 @@ pub(crate) struct CompareHfState {
     pub removed_final: Vec<RemovedFinalHfSlot>,
     #[serde(default)]
     pub inserted: Vec<InsertedHfSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sep_revs: Vec<CompareSepRev>,
 }
 
 impl CompareHfState {
     pub(crate) fn is_empty(&self) -> bool {
-        self.removed_final.is_empty() && self.inserted.is_empty()
+        self.removed_final.is_empty() && self.inserted.is_empty() && self.sep_revs.is_empty()
     }
 }
 

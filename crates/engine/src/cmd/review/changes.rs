@@ -25,12 +25,22 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
     Ok(())
 }
 
-/// Removes a resolved empty paragraph when preceded by a paragraph and either at the end of its
-/// container (`next` is `None`, avoiding a surviving trailing section break whose final section
-/// would become empty) or immediately before a table (`next` is `Block::Table`, e.g. a rejected
-/// section-break separator inserted before a table). Never removes a paragraph separating two
-/// tables or a container's sole paragraph.
-fn remove_trailing_or_pre_table_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, accept: bool) -> Result<bool, CmdError> {
+/// Removes a resolved empty paragraph when preceded by a paragraph and either:
+/// - at the end of its container (`next` is `None`, avoiding a surviving trailing section break
+///   whose final section would become empty), OR
+/// - immediately before a table (`next` is `Block::Table`) ONLY during Reject All (`!accept`) on a
+///   top-level body paragraph with explicit Compare separator provenance (`compare_sep_revs`):
+///   `ins_rev_key` is in `compare_sep_revs`, the preceding paragraph carries a matching deleted
+///   paragraph mark, and either the separator or the preceding paragraph carried a section break.
+/// Never alters native (non-Compare) pre-table revision resolution, and never removes a paragraph
+/// separating two tables or a container's sole paragraph.
+fn remove_trailing_or_compare_pre_table_para(
+    s: &mut Session,
+    story: StoryRef,
+    path: &wordcraft_doc::Path,
+    accept: bool,
+    compare_pre_table: Option<(&std::collections::BTreeSet<(String, String)>, Option<u32>, bool)>,
+) -> Result<bool, CmdError> {
     if !s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none()) {
         return Ok(false);
     }
@@ -45,7 +55,22 @@ fn remove_trailing_or_pre_table_para(s: &mut Session, story: StoryRef, path: &wo
                     || (prev_p.mark.del.is_some() && accept)
                     || (prev_p.mark.ins.is_some() && !accept)
         ),
-        Some(wordcraft_doc::Block::Table(_)) => matches!(prev, Some(wordcraft_doc::Block::Para(_))),
+        Some(wordcraft_doc::Block::Table(_)) => {
+            if !accept
+                && story == StoryRef::Body
+                && path.0.len() == 1
+                && let Some((sep_revs, Some(ins_id), dropped_section)) = compare_pre_table
+                && let Some(wordcraft_doc::Block::Para(prev_p)) = prev
+                && let Some(prev_del_id) = prev_p.mark.del
+                && (dropped_section || prev_p.section.is_some())
+            {
+                let ins_key = del_rev_key(&s.doc, ins_id);
+                let prev_del_key = del_rev_key(&s.doc, prev_del_id);
+                ins_key == prev_del_key && sep_revs.contains(&ins_key)
+            } else {
+                false
+            }
+        }
         Some(wordcraft_doc::Block::Para(_)) => false,
     };
     if !can_remove {
@@ -64,7 +89,8 @@ enum ParaResolution {
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
 /// the section break on it), `props` the paragraph's own formatting change. Returns whether the
 /// next paragraph moved into this path (with how many bytes of this paragraph precede it) or a
-/// trailing empty paragraph was removed whole.
+/// trailing empty paragraph (or Compare-produced pre-table separator on Reject All) was removed
+/// whole.
 fn resolve_para(
     s: &mut Session,
     story: StoryRef,
@@ -72,6 +98,7 @@ fn resolve_para(
     (from, to): (usize, usize),
     (mark, props): (bool, bool),
     accept: bool,
+    compare_sep_revs: Option<&std::collections::BTreeSet<(String, String)>>,
 ) -> Result<ParaResolution, CmdError> {
     let para = s.doc.para_mut(story, path)?;
     resolve_runs(para, from, to, props, accept)?;
@@ -111,7 +138,8 @@ fn resolve_para(
         if crate::cmd::join_next_para(s, story, path)? {
             return Ok(ParaResolution::Joined(prefix_len));
         }
-        if remove_trailing_or_pre_table_para(s, story, path, accept)? {
+        let pre_table_ctx = compare_sep_revs.map(|revs| (revs, ins, drop_section));
+        if remove_trailing_or_compare_pre_table_para(s, story, path, accept, pre_table_ctx)? {
             return Ok(ParaResolution::RemovedEmpty);
         }
     }
@@ -1011,6 +1039,8 @@ fn remap_after_removed_para(s: &mut Session, story: StoryRef, path: &wordcraft_d
 
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let compare_state = crate::cmd::insert::compare_hf_state(&s.doc);
+    let compare_sep_revs: std::collections::BTreeSet<(String, String)> =
+        compare_state.as_ref().map(|st| st.sep_revs.iter().map(|r| (r.author.clone(), r.date.clone())).collect()).unwrap_or_default();
     if accept {
         let (strip_hf, active_removed) = deleted_section_hf_parts(&s.doc, compare_state.as_ref());
         crate::cmd::insert::strip_headers(&mut s.doc, &strip_hf);
@@ -1023,10 +1053,11 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
+    let sep_revs_ref = (!compare_sep_revs.is_empty()).then_some(&compare_sep_revs);
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-            match resolve_para(s, st, &path, (0, len), (true, true), accept)? {
+            match resolve_para(s, st, &path, (0, len), (true, true), accept, sep_revs_ref)? {
                 ParaResolution::Joined(prefix_len) => {
                     remap_after_middle_paragraph(s, st, &path, prefix_len, &mut offsets);
                 }
@@ -1719,7 +1750,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept)?;
+        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept, None)?;
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
         }

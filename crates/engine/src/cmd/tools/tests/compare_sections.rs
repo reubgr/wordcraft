@@ -4437,3 +4437,91 @@ fn terminal_punctuation_or_common_footer_does_not_suppress_replacement_header() 
     run_case("shared-ctrl-word", "Shared intro old", "Shared intro new", "Shared Header", "Shared Header", true, "word");
     run_case("shared-ctrl-char", "Shared intro old", "Shared intro new", "Shared Header", "Shared Header", true, "character");
 }
+
+/// #6276 Astra finding 4: pre-table empty-paragraph cleanup is provenance-gated to Compare-produced
+/// inline-section separators on Reject All and must never change native (non-Compare) revision
+/// resolution for `[A, empty tracked para, Table, Tail]` on Accept All, Reject All, or single-change
+/// Accept/Reject.
+#[test]
+fn native_tracked_empty_paragraph_before_table_is_unchanged_by_compare_separator_cleanup() {
+    use wordcraft_doc::{Pos, Revision, RevisionKind, table::Table};
+
+    let tmp = TempTestDir::new("wc-cmp-6276-native-pre-table");
+    let make_table = |cell_text: &str| -> Arc<Block> {
+        let mut t = Table::new(1, 1, 200.0);
+        t.rows[0].cells[0].blocks = vec![text_para(cell_text)];
+        Arc::new(Block::Table(t))
+    };
+
+    // Case 1: Native inserted empty paragraph before a table — Reject All and single Reject keep 4 blocks.
+    let mut native_ins = Document::new();
+    native_ins.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-12-01T00:00:00Z"));
+    let mut ins_p = Paragraph::new();
+    ins_p.mark.ins = Some(0);
+    native_ins.body = vec![text_para("Alpha"), Arc::new(Block::Para(ins_p)), make_table("Cell"), text_para("Tail")];
+
+    let mut s_rej_all = Session::new(native_ins.clone());
+    s_rej_all.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_rej_all.doc.body.len(), 4, "native Reject All preserves 4 blocks before table");
+    assert!(s_rej_all.doc.body[1].as_para().is_some_and(|p| p.is_empty() && p.mark.ins.is_none()));
+    assert!(s_rej_all.doc.body[2].as_table().is_some());
+
+    let mut s_rej_one = Session::new(native_ins);
+    s_rej_one.sel = crate::Selection::caret(Pos::body(1, 0));
+    s_rej_one.run("review.reject", &json!({})).unwrap();
+    assert_eq!(s_rej_one.doc.body.len(), 4, "native single Reject preserves 4 blocks before table");
+
+    // Case 2: Native deleted empty paragraph before a table — Accept All and single Accept keep 4 blocks.
+    let mut native_del = Document::new();
+    native_del.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-12-01T00:00:00Z"));
+    let mut del_p = Paragraph::new();
+    del_p.mark.del = Some(0);
+    native_del.body = vec![text_para("Alpha"), Arc::new(Block::Para(del_p)), make_table("Cell"), text_para("Tail")];
+
+    let mut s_acc_all = Session::new(native_del.clone());
+    s_acc_all.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s_acc_all.doc.body.len(), 4, "native Accept All preserves 4 blocks before table");
+    assert!(s_acc_all.doc.body[1].as_para().is_some_and(|p| p.is_empty() && p.mark.del.is_none()));
+    assert!(s_acc_all.doc.body[2].as_table().is_some());
+
+    let mut s_acc_one = Session::new(native_del);
+    s_acc_one.sel = crate::Selection::caret(Pos::body(1, 0));
+    s_acc_one.run("review.accept", &json!({})).unwrap();
+    assert_eq!(s_acc_one.doc.body.len(), 4, "native single Accept preserves 4 blocks before table");
+
+    // Case 3: Even with a native section break on the empty inserted paragraph (no Compare provenance),
+    // Reject All keeps 4 blocks (drops the break, does not delete the native paragraph).
+    let mut native_sect = Document::new();
+    native_sect.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-12-01T00:00:00Z"));
+    native_sect.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-12-01T00:00:00Z"));
+    let mut a_del = Paragraph::with_text("Alpha", CharProps::default());
+    a_del.mark.del = Some(0);
+    let mut sect_ins = Paragraph::new();
+    sect_ins.section = Some(Box::new(SectionProps::default()));
+    sect_ins.mark.ins = Some(1);
+    native_sect.body = vec![Arc::new(Block::Para(a_del)), Arc::new(Block::Para(sect_ins)), make_table("Cell"), text_para("Tail")];
+    let mut s_native_sect = Session::new(native_sect);
+    s_native_sect.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_native_sect.doc.body.len(), 4, "without Compare provenance, pre-table para is preserved");
+
+    // Case 4: Reverse Compare direction (`[Alpha (inline break), Table, Tail]` -> `[Alpha, Table, Tail]`)
+    // also cleans up the Compare-produced separator cleanly on Reject All and Accept All.
+    let mut base_rev = Document::new();
+    let mut p_brk = Paragraph::with_text("Alpha", CharProps::default());
+    p_brk.section = Some(Box::new(SectionProps::default()));
+    base_rev.body = vec![Arc::new(Block::Para(p_brk)), make_table("Cell"), text_para("Tail")];
+
+    let mut rev_plain = Document::new();
+    rev_plain.body = vec![text_para("Alpha"), make_table("Cell"), text_para("Tail")];
+
+    let (_, rt_rev) = compare_and_roundtrip(&tmp, "sep-tbl-rev", base_rev, &rev_plain);
+    let acc_rev = resolve_and_roundtrip(&tmp, "sep-tbl-rev-acc", rt_rev.clone(), true);
+    assert_eq!(acc_rev.body.len(), 3);
+    assert!(acc_rev.body[0].as_para().is_some_and(|p| p.plain_text() == "Alpha" && p.section.is_none()));
+    assert!(acc_rev.body[1].as_table().is_some());
+
+    let rej_rev = resolve_and_roundtrip(&tmp, "sep-tbl-rev-rej", rt_rev, false);
+    assert_eq!(rej_rev.body.len(), 3);
+    assert!(rej_rev.body[0].as_para().is_some_and(|p| p.plain_text() == "Alpha" && p.section.is_some()));
+    assert!(rej_rev.body[1].as_table().is_some());
+}
