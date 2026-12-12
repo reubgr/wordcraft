@@ -871,60 +871,63 @@ fn flat_root_tag_start(frag: &[u8]) -> Option<usize> {
     }
 }
 
-/// Collect `xmlns` / `xmlns:*` attribute keys already declared on the root start tag at `rest`.
+/// Collect `xmlns` / `xmlns:*` attribute keys declared on the root start tag at `rest`,
+/// matching `craft_docx::flat::with_scope` (which slices to the first raw `>` byte before
+/// parsing attributes, so a quoted `>` inside an earlier attribute hides later declarations).
 fn root_tag_declared_ns_keys(rest: &[u8]) -> HashSet<&str> {
     let mut declared = HashSet::new();
     if rest.first() != Some(&b'<') {
         return declared;
     }
+    let tag_end = rest.iter().position(|&b| b == b'>').unwrap_or(rest.len());
+    let tag = rest.get(..tag_end).unwrap_or_default();
     let mut i = 1usize;
-    while let Some(&b) = rest.get(i) {
-        if b.is_ascii_whitespace() || b == b'>' || b == b'/' {
+    while let Some(&b) = tag.get(i) {
+        if b.is_ascii_whitespace() || b == b'/' {
             break;
         }
         i += 1;
     }
-    while let Some(&b) = rest.get(i) {
+    while let Some(&b) = tag.get(i) {
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
-        if b == b'>' || b == b'/' {
+        if b == b'/' {
             break;
         }
         let name_start = i;
-        while let Some(&c) = rest.get(i) {
-            if c.is_ascii_whitespace() || matches!(c, b'=' | b'>' | b'/') {
+        while let Some(&c) = tag.get(i) {
+            if c.is_ascii_whitespace() || matches!(c, b'=' | b'/') {
                 break;
             }
             i += 1;
         }
-        let attr_name = rest.get(name_start..i).unwrap_or_default();
-        while rest.get(i).is_some_and(u8::is_ascii_whitespace) {
+        let attr_name = tag.get(name_start..i).unwrap_or_default();
+        while tag.get(i).is_some_and(u8::is_ascii_whitespace) {
             i += 1;
         }
-        if rest.get(i) == Some(&b'=') {
-            i += 1;
-            while rest.get(i).is_some_and(u8::is_ascii_whitespace) {
-                i += 1;
-            }
-            if let Some(&q) = rest.get(i).filter(|&&c| c == b'"' || c == b'\'') {
-                i += 1;
-                while let Some(&c) = rest.get(i) {
-                    i += 1;
-                    if c == q {
-                        break;
-                    }
-                }
-            } else {
-                while let Some(&c) = rest.get(i) {
-                    if c.is_ascii_whitespace() || c == b'>' || c == b'/' {
-                        break;
-                    }
-                    i += 1;
-                }
-            }
+        if tag.get(i) != Some(&b'=') {
+            continue;
         }
+        i += 1;
+        while tag.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        let Some(&q) = tag.get(i).filter(|&&c| c == b'"' || c == b'\'') else {
+            while let Some(&c) = tag.get(i) {
+                if c.is_ascii_whitespace() || c == b'/' {
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        };
+        i += 1;
+        let Some(val_end) = find_byte(tag, i, q) else {
+            break;
+        };
+        i = val_end + 1;
         if (attr_name == b"xmlns" || attr_name.starts_with(b"xmlns:"))
             && let Ok(key) = std::str::from_utf8(attr_name)
         {
@@ -3978,5 +3981,42 @@ mod tests {
         // Total unpacked bytes exceed MAX_TOTAL (2001 * 4 MiB > 256 MiB), so repair must decline
         // without rescanning the 4 MiB URI on every part.
         assert!(res.is_none());
+    }
+
+    #[test]
+    fn flat_opc_root_decl_scan_matches_unpacker_on_quoted_gt_and_unnamed_part() {
+        let ns_q = format!("urn:long-inherited-namespace-padding-{}", "a".repeat(200));
+        let q_hoisted = format!(r#" xmlns:q="{ns_q}""#).len();
+        let w_hoisted = format!(r#" xmlns:w="{W_NS}""#).len();
+        let story = r#"<w:document><w:body><w:p><w:r><w:t>a<w:tab/>b</w:t></w:r></w:p></w:body></w:document>"#;
+        let item_frag = r#"<item label=">" xmlns:q="urn:inner"/>"#;
+        // Direct check: quoted `>` cuts off `xmlns:q` just like `craft_docx::flat::with_scope`.
+        assert!(root_tag_declared_ns_keys(item_frag.as_bytes()).is_empty());
+        assert!(root_tag_declared_ns_keys(br#"<item xmlns:q="urn:a>b"/>"#).is_empty());
+
+        for part_tag in [
+            r#"<pkg:part pkg:name="/customXml/item.xml" pkg:contentType="application/xml">"#,
+            r#"<pkg:part pkg:contentType="application/xml">"#,
+        ] {
+            let flat = format!(
+                r#"<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}" xmlns:q="{ns_q}"><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData>{story}</pkg:xmlData></pkg:part>{part_tag}<pkg:xmlData>{item_frag}</pkg:xmlData></pkg:part></pkg:package>"#
+            );
+            let full = normalize_flat_opc(flat.as_bytes()).expect("default limits repair");
+            let full_str = String::from_utf8(full).expect("utf8");
+            let s = full_str.find("<pkg:xmlData>").expect("s") + "<pkg:xmlData>".len();
+            let e = full_str.find("</pkg:xmlData>").expect("e");
+            let fixed_story_len = e - s;
+            let orig_total = (story.len() + w_hoisted + q_hoisted + item_frag.len() + w_hoisted + q_hoisted) as u64;
+            let repaired_total = (fixed_story_len + w_hoisted + q_hoisted + item_frag.len() + w_hoisted + q_hoisted) as u64;
+            assert!(repaired_total > orig_total);
+            assert!(
+                normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_total: orig_total, ..PackageLimits::DEFAULT }).is_none(),
+                "must account for inherited xmlns:q hoisted after quoted > for {part_tag}"
+            );
+            assert!(
+                normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_total: repaired_total, ..PackageLimits::DEFAULT }).is_some(),
+                "exact unpacked total with hoisted xmlns:q must publish for {part_tag}"
+            );
+        }
     }
 }
