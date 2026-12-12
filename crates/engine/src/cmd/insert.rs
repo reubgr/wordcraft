@@ -14,7 +14,7 @@ mod links;
 mod objects;
 
 pub(crate) use header_footer::{
-    CompareHfState, CompareSepCarrier, InsertedHfSlot, RemovedFinalHfSlot, block_fingerprint, clear_compare_hf_state, compare_hf_state,
+    CompareHfState, CompareSepCarrier, InsertedHfSlot, RemovedHfSlot, block_fingerprint, clear_compare_hf_state, compare_hf_state,
     hf_part_fingerprint, resolve_compare_inserted_pids_for_breaks, saved_copy, strip_headers, try_set_compare_hf_state, verify_compare_sep_carrier,
     wholly_inserted_single_rev,
 };

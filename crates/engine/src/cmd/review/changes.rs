@@ -366,7 +366,10 @@ fn active_removed_final_hf_slots(
     let Some(state) = state else { return out };
     let last_slots = section_hf_ids(&doc.last_section);
     let mut fp_cache: std::collections::HashMap<u32, Option<u64>> = std::collections::HashMap::new();
-    for entry in &state.removed_final {
+    for entry in &state.removed {
+        if entry.sec.is_some() {
+            continue;
+        }
         let slot = entry.slot as usize;
         let rev_key = (entry.author.clone(), entry.date.clone());
         if slot < 6
@@ -647,106 +650,177 @@ fn resolve_inserted_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&c
     remove_unreferenced_hf_parts(doc, &cleared_vec);
 }
 
-/// Resolves `doc.last_section` header/footer slots whose Compare removal evidence (`active_removed`,
-/// validated against `doc.last_section`'s content fingerprint before header stripping) still holds
-/// during Accept All.
-///
-/// If a Compare-staged wholly-inserted gained final part sits on a deleted break in the trailing
-/// merge group, installs it onto `doc.last_section` (so it wins over any intervening deleted
-/// section's protected shared header/footer reference); otherwise clears the obsolete reference on
-/// `doc.last_section` so a shared part retained by another surviving section does not linger on
-/// the final section or shadow an inherited/surviving header. When a final slot's removal evidence
-/// was invalidated (e.g. the user edited the final header after Compare), preserves the edited
-/// header and discards any obsolete Compare-staged part sitting on a trailing deleted break so it
-/// never leaks as an orphaned part.
-fn resolve_removed_final_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&crate::cmd::insert::CompareHfState>, active_removed: [bool; 6]) {
+/// Resolves Compare-recorded header/footer slot removals during Accept All:
+/// - For non-final deleted breaks (`entry.sec == Some(ord)`), clears that specific carrier's slot
+///   BEFORE `resolve_para` runs `remove_section_break` / `absorb` so an obsolete reference to a
+///   part shared with another surviving section does not copy into the following section's vacant
+///   slot, while retaining the part in `doc.parts` if any other section still references it.
+/// - For `doc.last_section` (`entry.sec == None`, validated in `active_removed`), installs any
+///   Compare-staged gained final part or clears the obsolete final reference, discarding obsolete
+///   staged parts when the final slot was edited post-Compare.
+fn resolve_removed_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&crate::cmd::insert::CompareHfState>, active_removed: [bool; 6]) {
     let Some(state) = state else {
         return;
     };
-    let mut break_indices: Vec<(usize, usize)> = Vec::new();
+    let mut break_info: Vec<(usize, Option<(std::sync::Arc<str>, std::sync::Arc<str>)>, [Option<u32>; 6])> = Vec::new();
     for (idx, b) in doc.body.iter().enumerate() {
-        if matches!(&**b, wordcraft_doc::Block::Para(p) if p.section.is_some()) {
-            let ord = break_indices.len();
-            break_indices.push((idx, ord));
+        if let wordcraft_doc::Block::Para(p) = &**b
+            && let Some(sec) = p.section.as_deref()
+        {
+            let del_key = p.mark.del.map(|id| del_rev_key(doc, id));
+            break_info.push((idx, del_key, section_hf_ids(sec)));
         }
     }
+
+    let mut cleared_ids: Vec<u32> = Vec::new();
+
+    // 1. Non-final deleted-break per-carrier/slot removals (prevents `absorb` from copying a
+    //    removed shared reference into a vacant slot when the old break disappears).
+    let non_final: Vec<&crate::cmd::insert::RemovedHfSlot> = state.removed.iter().filter(|e| e.sec.is_some()).collect();
+    if !non_final.is_empty() {
+        let mut fp_cache: std::collections::HashMap<u32, Option<u64>> = std::collections::HashMap::new();
+        let mut cached_fp = |pid: u32| -> Option<u64> { *fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)) };
+        let mut claimed: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+        let mut to_clear: Vec<(usize, usize, u32)> = Vec::new();
+        let mut unmatched: Vec<&crate::cmd::insert::RemovedHfSlot> = Vec::new();
+
+        for entry in non_final {
+            let slot = entry.slot as usize;
+            let Some(ord) = entry.sec else { continue };
+            if slot >= 6 {
+                continue;
+            }
+            let rev_key = (std::sync::Arc::clone(&entry.author), std::sync::Arc::clone(&entry.date));
+            if let Some(&(body_idx, Some(ref del_key), slots)) = break_info.get(ord)
+                && *del_key == rev_key
+                && let Some(pid) = slots.get(slot).copied().flatten()
+                && cached_fp(pid) == Some(entry.fingerprint)
+                && claimed.insert((body_idx, slot))
+            {
+                to_clear.push((body_idx, slot, pid));
+            } else {
+                unmatched.push(entry);
+            }
+        }
+        // Fallback when earlier structural edits (e.g. `layout.break`) shifted break ordinals:
+        // clear only if there is a unique unclaimed deleted break matching `(del_rev, slot, fp)`.
+        for entry in unmatched {
+            let slot = entry.slot as usize;
+            let rev_key = (std::sync::Arc::clone(&entry.author), std::sync::Arc::clone(&entry.date));
+            let mut found: Option<(usize, u32)> = None;
+            let mut ambiguous = false;
+            for &(body_idx, ref del_opt, slots) in &break_info {
+                if claimed.contains(&(body_idx, slot)) {
+                    continue;
+                }
+                if del_opt.as_ref() == Some(&rev_key)
+                    && let Some(pid) = slots.get(slot).copied().flatten()
+                    && cached_fp(pid) == Some(entry.fingerprint)
+                {
+                    if found.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    found = Some((body_idx, pid));
+                }
+            }
+            if !ambiguous
+                && let Some((body_idx, pid)) = found
+                && claimed.insert((body_idx, slot))
+            {
+                to_clear.push((body_idx, slot, pid));
+            }
+        }
+        for (body_idx, slot, pid) in to_clear {
+            if let Some(blk) = doc.body.get_mut(body_idx)
+                && let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(blk)
+                && let Some(sec) = p.section.as_deref_mut()
+                && let Some(dst) = section_hf_slot_mut(sec, slot)
+                && *dst == Some(pid)
+            {
+                *dst = None;
+                p.touch();
+                cleared_ids.push(pid);
+            }
+        }
+    }
+
+    // 2. Trailing merge-group final-section removals (`doc.last_section`).
     let mut trailing_secs: Vec<(usize, usize, [Option<u32>; 6])> = Vec::new();
     let mut group_revs: std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)> = std::collections::BTreeSet::new();
-    for &(body_idx, ord) in break_indices.iter().rev() {
+    for (ord, &(body_idx, ref del_opt, _)) in break_info.iter().enumerate().rev() {
+        let Some(del_key) = del_opt else { break };
         let Some(wordcraft_doc::Block::Para(p)) = doc.body.get(body_idx).map(|b| &**b) else { continue };
         let Some(sec) = p.section.as_deref() else { continue };
-        let Some(del_id) = p.mark.del else { break };
-        group_revs.insert(del_rev_key(doc, del_id));
+        group_revs.insert(del_key.clone());
         trailing_secs.push((body_idx, ord, section_hf_ids(sec)));
     }
-    if trailing_secs.is_empty() {
-        return;
-    }
+    if !trailing_secs.is_empty() {
+        let verified_staged = resolve_compare_inserted_pids(doc, &state.inserted, &group_revs, true);
+        let is_compare_staged = |slot: usize, pid: u32| -> bool { verified_staged.get(slot).is_some_and(|s| s.contains(&pid)) };
 
-    let verified_staged = resolve_compare_inserted_pids(doc, &state.inserted, &group_revs, true);
-    let is_compare_staged = |slot: usize, pid: u32| -> bool { verified_staged.get(slot).is_some_and(|s| s.contains(&pid)) };
+        let mut replacements: [Option<u32>; 6] = [None; 6];
+        let mut drop_staged: Vec<(usize, usize, u32)> = Vec::new();
 
-    let mut replacements: [Option<u32>; 6] = [None; 6];
-    let mut cleared_ids: Vec<u32> = Vec::new();
-    let mut drop_staged: Vec<(usize, usize, u32)> = Vec::new();
-
-    for (slot, flag) in active_removed.into_iter().enumerate() {
-        if flag {
-            for &(_, _, slots) in &trailing_secs {
-                if let Some(pid) = slots.get(slot).copied().flatten()
-                    && is_compare_staged(slot, pid)
-                {
-                    if let Some(dst) = replacements.get_mut(slot) {
-                        *dst = Some(pid);
+        for (slot, flag) in active_removed.into_iter().enumerate() {
+            if flag {
+                for &(_, _, slots) in &trailing_secs {
+                    if let Some(pid) = slots.get(slot).copied().flatten()
+                        && is_compare_staged(slot, pid)
+                    {
+                        if let Some(dst) = replacements.get_mut(slot) {
+                            *dst = Some(pid);
+                        }
+                        break;
                     }
-                    break;
+                }
+            } else {
+                // The final slot was edited/invalidated: discard any obsolete Compare-staged part on a
+                // trailing deleted break so accepting the break doesn't orphan it in `doc.parts`.
+                for &(body_idx, _, slots) in &trailing_secs {
+                    if let Some(pid) = slots.get(slot).copied().flatten()
+                        && is_compare_staged(slot, pid)
+                    {
+                        drop_staged.push((body_idx, slot, pid));
+                    }
                 }
             }
-        } else {
-            // The final slot was edited/invalidated: discard any obsolete Compare-staged part on a
-            // trailing deleted break so accepting the break doesn't orphan it in `doc.parts`.
-            for &(body_idx, _, slots) in &trailing_secs {
-                if let Some(pid) = slots.get(slot).copied().flatten()
-                    && is_compare_staged(slot, pid)
-                {
-                    drop_staged.push((body_idx, slot, pid));
-                }
+        }
+
+        for (body_idx, slot, pid) in drop_staged {
+            if let Some(blk) = doc.body.get_mut(body_idx)
+                && let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(blk)
+                && let Some(sec) = p.section.as_deref_mut()
+                && let Some(dst) = section_hf_slot_mut(sec, slot)
+                && *dst == Some(pid)
+            {
+                *dst = None;
+                p.touch();
+                cleared_ids.push(pid);
             }
+        }
+
+        let targets = [
+            &mut doc.last_section.headers.default,
+            &mut doc.last_section.headers.first,
+            &mut doc.last_section.headers.even,
+            &mut doc.last_section.footers.default,
+            &mut doc.last_section.footers.first,
+            &mut doc.last_section.footers.even,
+        ];
+        for ((dst, flag), new_id) in targets.into_iter().zip(active_removed).zip(replacements) {
+            if !flag {
+                continue;
+            }
+            if let Some(old_id) = *dst
+                && new_id != Some(old_id)
+            {
+                cleared_ids.push(old_id);
+            }
+            *dst = new_id;
         }
     }
 
-    for (body_idx, slot, pid) in drop_staged {
-        if let Some(blk) = doc.body.get_mut(body_idx)
-            && let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(blk)
-            && let Some(sec) = p.section.as_deref_mut()
-            && let Some(dst) = section_hf_slot_mut(sec, slot)
-            && *dst == Some(pid)
-        {
-            *dst = None;
-            p.touch();
-            cleared_ids.push(pid);
-        }
-    }
-
-    let targets = [
-        &mut doc.last_section.headers.default,
-        &mut doc.last_section.headers.first,
-        &mut doc.last_section.headers.even,
-        &mut doc.last_section.footers.default,
-        &mut doc.last_section.footers.first,
-        &mut doc.last_section.footers.even,
-    ];
-    for ((dst, flag), new_id) in targets.into_iter().zip(active_removed).zip(replacements) {
-        if !flag {
-            continue;
-        }
-        if let Some(old_id) = *dst
-            && new_id != Some(old_id)
-        {
-            cleared_ids.push(old_id);
-        }
-        *dst = new_id;
-    }
     remove_unreferenced_hf_parts(doc, &cleared_ids);
 }
 
@@ -840,7 +914,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     if accept {
         let (strip_hf, active_removed) = deleted_section_hf_parts(&s.doc, compare_state.as_ref());
         crate::cmd::insert::strip_headers(&mut s.doc, &strip_hf);
-        resolve_removed_final_hf_slots(&mut s.doc, compare_state.as_ref(), active_removed);
+        resolve_removed_hf_slots(&mut s.doc, compare_state.as_ref(), active_removed);
     } else {
         resolve_inserted_hf_slots(&mut s.doc, compare_state.as_ref());
     }

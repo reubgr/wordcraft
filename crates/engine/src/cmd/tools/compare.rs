@@ -2178,7 +2178,7 @@ fn mark_deleted_section_parts(
     (orig_breaks, live_breaks): (&[Option<BreakPos>], &[usize]),
     del: u32,
     plain_revised: bool,
-) -> (Vec<GainedSlot>, [bool; 6]) {
+) -> (Vec<GainedSlot>, [bool; 6], Vec<(usize, usize)>) {
     #[cfg(test)]
     let mut flag_checks = 0usize;
     mark_deleted_section_parts_inner(
@@ -2215,7 +2215,7 @@ fn mark_deleted_section_parts_inner(
     del: u32,
     plain_revised: bool,
     #[cfg(test)] flag_checks: &mut usize,
-) -> (Vec<GainedSlot>, [bool; 6]) {
+) -> (Vec<GainedSlot>, [bool; 6], Vec<(usize, usize)>) {
     let mut survivor_prefix = Vec::with_capacity(is_surviving.len().saturating_add(1));
     survivor_prefix.push(0usize);
     let mut survivor_count = 0usize;
@@ -2230,7 +2230,9 @@ fn mark_deleted_section_parts_inner(
         survivor_prefix.push(survivor_count);
     }
     let mut surviving_parts: BTreeSet<u32> = BTreeSet::new();
-    let mut replaced_orig_parts: BTreeSet<u32> = BTreeSet::new();
+    let mut kept_orig_slots: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    let mut kept_deleted_owner_slots: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    let mut replaced_orig_slots: Vec<(usize, usize, u32)> = Vec::new();
     let mut gained_slots: Vec<GainedSlot> = Vec::new();
     let mut matched_rev = vec![false; rev_secs.len()];
     for &(u, v) in surviving {
@@ -2243,19 +2245,22 @@ fn mark_deleted_section_parts_inner(
         // When `v` carries its own separate inserted break (`optional_rev[v]`), `u`'s original
         // break is deleted and `v`'s inserted break starts with empty slots, so each slot can be
         // decided independently: matching slots stay live and transfer on Accept All, while changed
-        // or removed slots mark the original part deleted and adopt the revised slot onto `v`.
+        // or removed slots mark `(u, slot)` removed (and mark the part deleted if no other section
+        // keeps using it) and adopt any revised replacement onto `v`.
         let rev_has_own_inserted_break = optional_rev.get(v).copied().unwrap_or(false);
         for slot in 0..6 {
             if let Some(id) = own.get(slot).copied().flatten() {
                 if !rev_has_own_inserted_break || plain_revised {
                     surviving_parts.insert(id);
+                    kept_orig_slots.insert((u, slot));
                     continue;
                 }
                 let rev_slot_id = rev_own.get(slot).copied().flatten();
                 if rev_slot_id.is_some() && o.eff_sig.get(slot) == r.eff_sig.get(slot) {
                     surviving_parts.insert(id);
+                    kept_orig_slots.insert((u, slot));
                 } else {
-                    replaced_orig_parts.insert(id);
+                    replaced_orig_slots.push((u, slot, id));
                     if let Some(rev_part_id) = rev_slot_id {
                         gained_slots.push(GainedSlot { orig_u: Some(u), rev_v: v, slot, rev_part_id });
                     }
@@ -2263,14 +2268,16 @@ fn mark_deleted_section_parts_inner(
                 continue;
             }
             let inherited_from_deleted_owner = if let Some((owner_u, id)) = o.eff_slots.get(slot).copied().flatten() {
-                // Linked to an earlier section: keep if the defining section survived; otherwise
-                // keep the deleted owner's part only when this section is the first surviving
-                // section after `owner_u`, no intervening live break (including an unmatched
-                // inserted break) sits between `owner_u` and `v`, this section explicitly owns
-                // that slot in `revised`, and it matches in content and formatting.
+                // Linked to an earlier section: if the defining section survived AND kept that
+                // `(owner_u, slot)` (didn't replace or remove it on a separate break), this
+                // follower continues inheriting `id` (already in `surviving_parts`). When the
+                // defining section itself replaced or removed `(owner_u, slot)`, an inheriting
+                // follower must NOT keep the obsolete `id` alive in `surviving_parts`.
                 let owner_survived = is_surviving.get(owner_u).copied().unwrap_or(false);
                 if owner_survived {
-                    surviving_parts.insert(id);
+                    if kept_orig_slots.contains(&(owner_u, slot)) {
+                        surviving_parts.insert(id);
+                    }
                     false
                 } else {
                     #[cfg(test)]
@@ -2295,6 +2302,7 @@ fn mark_deleted_section_parts_inner(
                     };
                     if keep_from_deleted_owner {
                         surviving_parts.insert(id);
+                        kept_deleted_owner_slots.insert((owner_u, slot));
                         true
                     } else {
                         false
@@ -2326,24 +2334,32 @@ fn mark_deleted_section_parts_inner(
     }
 
     let mut deleted_parts: BTreeSet<u32> = BTreeSet::new();
+    // Non-final `(orig_u, slot)` carriers whose reference must be cleared on Accept All before
+    // `absorb` runs because the underlying part stays live for another surviving section.
+    let mut removed_shared_break_slots: Vec<(usize, usize)> = Vec::new();
+    let orig_last_u = orig_secs.len().saturating_sub(1);
     for (u, o) in orig_secs.iter().enumerate() {
         if is_surviving.get(u).copied().unwrap_or(false) {
             continue;
         }
-        for id in o.own_slots().into_iter().flatten() {
+        for (slot, id) in o.own_slots().into_iter().enumerate() {
+            let Some(id) = id else { continue };
             if !surviving_parts.contains(&id) {
                 deleted_parts.insert(id);
+            } else if u < orig_last_u && !kept_deleted_owner_slots.contains(&(u, slot)) {
+                removed_shared_break_slots.push((u, slot));
             }
         }
     }
-    for id in replaced_orig_parts {
+    for (u, slot, id) in replaced_orig_slots {
         if !surviving_parts.contains(&id) {
             deleted_parts.insert(id);
+        } else if u < orig_last_u {
+            removed_shared_break_slots.push((u, slot));
         }
     }
 
     let mut removed_final_slots = [false; 6];
-    let orig_last_u = orig_secs.len().saturating_sub(1);
     if !is_surviving.get(orig_last_u).copied().unwrap_or(true)
         && let Some(last_o) = orig_secs.get(orig_last_u)
     {
@@ -2361,7 +2377,7 @@ fn mark_deleted_section_parts_inner(
             part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(del), &|_| {}))).collect();
         }
     }
-    (gained_slots, removed_final_slots)
+    (gained_slots, removed_final_slots, removed_shared_break_slots)
 }
 
 #[cfg(test)]
@@ -2409,7 +2425,7 @@ pub(super) fn test_mark_deleted_section_parts_stats(
     let mut doc = orig.clone();
     let mut flag_checks = 0usize;
     let optional_rev = vec![false; rev_secs.len()];
-    let (gained, _) = mark_deleted_section_parts_inner(
+    let (gained, _, _) = mark_deleted_section_parts_inner(
         &mut doc,
         (&orig_secs, &rev_secs),
         (surviving, &is_surviving, &optional_rev),
@@ -2774,42 +2790,30 @@ fn prune_compare_hf_state(
         out_trailing_revs.insert(compare_rev_key(doc, del_id));
     }
 
-    let removed_final: Vec<crate::cmd::insert::RemovedFinalHfSlot> = prior
-        .removed_final
-        .into_iter()
-        .filter(|entry| {
-            let slot = entry.slot as usize;
-            let rev_key = (entry.author.clone(), entry.date.clone());
-            slot < 6
-                && out_trailing_revs.contains(&rev_key)
-                && section_slot(&doc.last_section, slot)
-                    .and_then(|pid| *fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)))
-                    .is_some_and(|fp| fp == entry.fingerprint)
-        })
-        .collect();
-
-    let mut inserted = Vec::new();
-    if !prior.inserted.is_empty() {
-        let mut out_section_revs: BTreeSet<(Arc<str>, Arc<str>)> = BTreeSet::new();
-        let mut out_break_secs: Vec<&SectionProps> = Vec::new();
-        let mut out_idx_to_ord: BTreeMap<usize, usize> = BTreeMap::new();
+    let need_break_maps = !prior.inserted.is_empty() || prior.removed.iter().any(|e| e.sec.is_some());
+    let mut out_section_revs: BTreeSet<(Arc<str>, Arc<str>)> = BTreeSet::new();
+    let mut out_break_secs: Vec<(&SectionProps, Option<(Arc<str>, Arc<str>)>)> = Vec::new();
+    let mut out_idx_to_ord: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut old_break_info: Vec<(bool, [Option<u32>; 6])> = Vec::new();
+    let mut old_idx_to_ord: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut old_ord_to_out_ord: BTreeMap<usize, usize> = BTreeMap::new();
+    if need_break_maps {
         for (idx, b) in out.iter().enumerate() {
             if let Block::Para(p) = &**b
                 && let Some(sec) = p.section.as_deref()
             {
                 let ord = out_break_secs.len();
                 out_idx_to_ord.insert(idx, ord);
-                out_break_secs.push(sec);
-                if let Some(id) = p.mark.del {
-                    out_section_revs.insert(compare_rev_key(doc, id));
+                let del_key = p.mark.del.map(|id| compare_rev_key(doc, id));
+                if let Some(ref key) = del_key {
+                    out_section_revs.insert(key.clone());
                 }
                 if let Some(id) = p.mark.ins {
                     out_section_revs.insert(compare_rev_key(doc, id));
                 }
+                out_break_secs.push((sec, del_key));
             }
         }
-        let mut old_break_info: Vec<(bool, [Option<u32>; 6])> = Vec::new();
-        let mut old_idx_to_ord: BTreeMap<usize, usize> = BTreeMap::new();
         for (idx, b) in old.iter().enumerate() {
             if let Block::Para(p) = &**b
                 && let Some(sec) = p.section.as_deref()
@@ -2822,13 +2826,46 @@ fn prune_compare_hf_state(
                 ));
             }
         }
-        let mut old_ord_to_out_ord: BTreeMap<usize, usize> = BTreeMap::new();
         for &(out_idx, old_idx) in &trace.out_breaks {
             if let (Some(&o_ord), Some(&n_ord)) = (old_idx_to_ord.get(&old_idx), out_idx_to_ord.get(&out_idx)) {
                 old_ord_to_out_ord.insert(o_ord, n_ord);
             }
         }
+    }
 
+    let mut seen_removed: std::collections::HashSet<(Option<usize>, u8)> = std::collections::HashSet::new();
+    let removed: Vec<crate::cmd::insert::RemovedHfSlot> = prior
+        .removed
+        .into_iter()
+        .filter_map(|entry| {
+            let slot = entry.slot as usize;
+            if slot >= 6 {
+                return None;
+            }
+            let rev_key = (Arc::clone(&entry.author), Arc::clone(&entry.date));
+            match entry.sec {
+                None => {
+                    let ok = out_trailing_revs.contains(&rev_key)
+                        && section_slot(&doc.last_section, slot)
+                            .and_then(|pid| *fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)))
+                            .is_some_and(|fp| fp == entry.fingerprint);
+                    (ok && seen_removed.insert((None, entry.slot))).then_some(entry)
+                }
+                Some(o_ord) => {
+                    let &n_ord = old_ord_to_out_ord.get(&o_ord)?;
+                    let &(sec, ref del_key) = out_break_secs.get(n_ord)?;
+                    let ok = del_key.as_ref() == Some(&rev_key)
+                        && section_slot(sec, slot)
+                            .and_then(|pid| *fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)))
+                            .is_some_and(|fp| fp == entry.fingerprint);
+                    (ok && seen_removed.insert((Some(n_ord), entry.slot))).then(|| crate::cmd::insert::RemovedHfSlot { sec: Some(n_ord), ..entry })
+                }
+            }
+        })
+        .collect();
+
+    let mut inserted = Vec::new();
+    if !prior.inserted.is_empty() {
         // Resolve verified prior Compare-inserted part IDs in `old` using the same carrier-exact
         // + native-twin-safe reconciliation as Reject All, so shifted ordinals never misattribute
         // a native twin to a prior Compare entry.
@@ -2885,7 +2922,7 @@ fn prune_compare_hf_state(
                         .filter(|pid| verified_old_pids.get(slot).is_some_and(|s| s.contains(pid)) && cached_fp(*pid) == Some(entry.fingerprint));
                     if exact_pid.is_some() {
                         if let Some(&n_ord) = old_ord_to_out_ord.get(&o_ord)
-                            && let Some(&sec) = out_break_secs.get(n_ord)
+                            && let Some(&(sec, _)) = out_break_secs.get(n_ord)
                             && section_slot(sec, slot).and_then(&mut cached_fp) == Some(entry.fingerprint)
                             && seen_out_slots.insert((Some(n_ord), entry.slot))
                         {
@@ -2899,7 +2936,7 @@ fn prune_compare_hf_state(
                             if let Some(ords) = old_carriers_by_slot_pid.get(&(entry.slot, pid)) {
                                 for &resolved_old in ords {
                                     let Some(&n_ord) = old_ord_to_out_ord.get(&resolved_old) else { continue };
-                                    let Some(&sec) = out_break_secs.get(n_ord) else { continue };
+                                    let Some(&(sec, _)) = out_break_secs.get(n_ord) else { continue };
                                     if section_slot(sec, slot).and_then(&mut cached_fp) == Some(entry.fingerprint)
                                         && seen_out_slots.insert((Some(n_ord), entry.slot))
                                     {
@@ -2945,7 +2982,7 @@ fn prune_compare_hf_state(
             .collect()
     };
 
-    crate::cmd::insert::CompareHfState { removed_final, inserted, sep_carriers }
+    crate::cmd::insert::CompareHfState { removed, inserted, sep_carriers }
 }
 
 /// Ensures deleted sections do not leave their header/footer parts live and referenced in the
@@ -3027,7 +3064,7 @@ fn reconcile_deleted_sections(
     reconcile_mismatched_empty_breaks(doc, (&orig_secs, &rev_secs), &surv_to_rev, (&trace.out_breaks, &topo), out, ctx);
     let live_breaks = live_break_out_indices(out);
     let optional_rev: Vec<bool> = (0..rev_secs.len()).map(|v| topo.is_optional_rev(v)).collect();
-    let (gained_slots, removed_final_slots) = mark_deleted_section_parts(
+    let (gained_slots, removed_final_slots, removed_shared_break_slots) = mark_deleted_section_parts(
         doc,
         (&orig_secs, &rev_secs),
         (&surviving, &is_surviving, &optional_rev),
@@ -3040,7 +3077,7 @@ fn reconcile_deleted_sections(
         .get(ctx.del as usize)
         .map(|r| (Arc::from(r.author.as_str()), Arc::from(r.date.as_str())))
         .unwrap_or_else(|| (Arc::from(ctx.author), Arc::from(ctx.date)));
-    let new_removed_final: Vec<crate::cmd::insert::RemovedFinalHfSlot> = removed_final_slots
+    let mut new_removed: Vec<crate::cmd::insert::RemovedHfSlot> = removed_final_slots
         .into_iter()
         .enumerate()
         .filter_map(|(slot, on)| {
@@ -3049,7 +3086,8 @@ fn reconcile_deleted_sections(
             }
             let pid = section_slot(&doc.last_section, slot)?;
             let fingerprint = (*shared_fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)))?;
-            Some(crate::cmd::insert::RemovedFinalHfSlot {
+            Some(crate::cmd::insert::RemovedHfSlot {
+                sec: None,
                 slot: slot as u8,
                 author: Arc::clone(&del_author),
                 date: Arc::clone(&del_date),
@@ -3057,21 +3095,46 @@ fn reconcile_deleted_sections(
             })
         })
         .collect();
+    if !removed_shared_break_slots.is_empty() {
+        let mut out_idx_to_break_ord: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut break_ord = 0usize;
+        for (idx, b) in out.iter().enumerate() {
+            if matches!(&**b, Block::Para(p) if p.section.is_some()) {
+                out_idx_to_break_ord.insert(idx, break_ord);
+                break_ord = break_ord.saturating_add(1);
+            }
+        }
+        for (orig_u, slot) in removed_shared_break_slots {
+            let Some(brk) = topo.orig_breaks.get(orig_u).copied().flatten() else { continue };
+            let Some(&ord) = out_idx_to_break_ord.get(&brk.out_idx) else { continue };
+            let Some(Block::Para(p)) = out.get(brk.out_idx).map(|b| &**b) else { continue };
+            if p.mark.del != Some(ctx.del) {
+                continue;
+            }
+            let Some(sec) = p.section.as_deref() else { continue };
+            let Some(pid) = section_slot(sec, slot) else { continue };
+            let Some(fingerprint) = *shared_fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)) else {
+                continue;
+            };
+            new_removed.push(crate::cmd::insert::RemovedHfSlot {
+                sec: Some(ord),
+                slot: slot as u8,
+                author: Arc::clone(&del_author),
+                date: Arc::clone(&del_date),
+                fingerprint,
+            });
+        }
+    }
     let (new_inserted, mut compare_pids) =
         adopt_gained_section_parts(doc, revised, media, (&orig_secs, rev_secs.len(), &live_breaks, &trace.out_breaks), out, &gained_slots, ctx);
 
     // Prune preserved prior evidence once against the updated document state (avoiding double
     // remapping of `old` break ordinals) and merge new records in O(|old| + |new|).
     let mut state = prune_compare_hf_state(doc, old, out, trace, prior_state, &mut shared_fp_cache);
-    if !new_removed_final.is_empty() {
-        let mut new_removed_mask = [false; 6];
-        for n in &new_removed_final {
-            if let Some(flag) = new_removed_mask.get_mut(n.slot as usize) {
-                *flag = true;
-            }
-        }
-        state.removed_final.retain(|old_entry| !new_removed_mask.get(old_entry.slot as usize).copied().unwrap_or(false));
-        state.removed_final.extend(new_removed_final);
+    if !new_removed.is_empty() {
+        let new_removed_keys: std::collections::HashSet<(Option<usize>, u8)> = new_removed.iter().map(|n| (n.sec, n.slot)).collect();
+        state.removed.retain(|old_entry| !new_removed_keys.contains(&(old_entry.sec, old_entry.slot)));
+        state.removed.extend(new_removed);
     }
     if !new_inserted.is_empty() {
         let new_inserted_keys: std::collections::HashSet<(Option<usize>, u8)> = new_inserted.iter().map(|n| (n.sec, n.slot)).collect();

@@ -3808,7 +3808,7 @@ fn noop_compare_preserves_pending_final_slot_evidence_and_invalidates_when_targe
         let cmp2_rt = crate::io::open_path(&cmp2_path).unwrap();
 
         assert!(
-            crate::cmd::insert::compare_hf_state(&cmp2_rt).is_some_and(|st| !st.removed_final.is_empty()),
+            crate::cmd::insert::compare_hf_state(&cmp2_rt).is_some_and(|st| st.removed.iter().any(|r| r.sec.is_none())),
             "{label}: pending final-slot removal evidence preserved across no-op Compare"
         );
 
@@ -4642,10 +4642,10 @@ fn shared_large_header_across_200_sections_is_fingerprinted_once_per_operation()
         compare_after: 0,
     };
     let dup_state = crate::cmd::insert::CompareHfState {
-        removed_final: vec![
-            crate::cmd::insert::RemovedFinalHfSlot { slot: 0, author: Arc::from("Compare"), date: Arc::from(""), fingerprint: 7 },
-            crate::cmd::insert::RemovedFinalHfSlot { slot: 0, author: Arc::from("Compare"), date: Arc::from(""), fingerprint: 8 },
-            crate::cmd::insert::RemovedFinalHfSlot { slot: 9, author: Arc::from("Compare"), date: Arc::from(""), fingerprint: 9 },
+        removed: vec![
+            crate::cmd::insert::RemovedHfSlot { sec: None, slot: 0, author: Arc::from("Compare"), date: Arc::from(""), fingerprint: 7 },
+            crate::cmd::insert::RemovedHfSlot { sec: None, slot: 0, author: Arc::from("Compare"), date: Arc::from(""), fingerprint: 8 },
+            crate::cmd::insert::RemovedHfSlot { sec: None, slot: 9, author: Arc::from("Compare"), date: Arc::from(""), fingerprint: 9 },
         ],
         inserted: vec![dup_entry.clone(); 50],
         sep_carriers: vec![
@@ -4669,7 +4669,7 @@ fn shared_large_header_across_200_sections_is_fingerprinted_once_per_operation()
     };
     crate::cmd::insert::try_set_compare_hf_state(&mut dup_doc, &dup_state).unwrap();
     let parsed = crate::cmd::insert::compare_hf_state(&dup_doc).expect("valid deduplicated state");
-    assert_eq!(parsed.removed_final.len(), 1, "invalid slots dropped and duplicates collapsed");
+    assert_eq!(parsed.removed.len(), 1, "invalid slots dropped and duplicates collapsed");
     assert_eq!(parsed.inserted.len(), 1, "50 duplicate inserted entries collapsed to 1");
     assert_eq!(parsed.sep_carriers.len(), 1, "duplicate sep_carriers collapsed to 1");
 }
@@ -5177,4 +5177,186 @@ fn native_pre_table_separator_with_same_author_and_second_survives_compare_rejec
     assert!(rej2.body[4].as_para().is_some_and(|p| p.is_empty()), "appended native empty paragraph before table preserved");
     assert!(rej2.body[5].as_table().is_some());
     assert_eq!(rej2.body[6].as_para().unwrap().plain_text(), "EndTail");
+}
+
+/// #6276 Astra round-2 finding 5: when a section's inline break changes to a separate empty break
+/// that removes or replaces a header while a later section explicitly shares or inherits that
+/// header, Accept All must not resurrect the removed header via `absorb` and must not leave the
+/// obsolete part orphaned in memory (`doc.parts`).
+#[test]
+fn removed_or_replaced_header_does_not_reappear_via_absorb_or_orphan_in_memory() {
+    let tmp = TempTestDir::new("wc-cmp-6276-absorb-removed");
+
+    let build_orig = |end_shares_o: bool| -> Document {
+        let mut doc = Document::new();
+        let h_o = add_hf(&mut doc, false, "Header O");
+        let f_common = add_hf(&mut doc, true, "Common Footer");
+        let mut p0 = Paragraph::with_text("Shared Old", CharProps::default());
+        p0.section = Some(Box::new(SectionProps {
+            headers: HeaderSet { default: Some(h_o), ..Default::default() },
+            footers: HeaderSet { default: Some(f_common), ..Default::default() },
+            ..Default::default()
+        }));
+        doc.body = vec![Arc::new(Block::Para(p0)), text_para("End")];
+        if end_shares_o {
+            doc.last_section.headers.default = Some(h_o);
+        }
+        doc
+    };
+
+    let build_rev = |end_shares_o: bool, new_first_hdr: Option<&str>| -> Document {
+        let mut doc = Document::new();
+        let h_first = new_first_hdr.map(|txt| add_hf(&mut doc, false, txt));
+        let h_end = end_shares_o.then(|| add_hf(&mut doc, false, "Header O"));
+        let f_common = add_hf(&mut doc, true, "Common Footer");
+        doc.body = vec![
+            text_para("Shared New"),
+            break_para(SectionProps {
+                headers: HeaderSet { default: h_first, ..Default::default() },
+                footers: HeaderSet { default: Some(f_common), ..Default::default() },
+                ..Default::default()
+            }),
+            text_para("End"),
+        ];
+        doc.last_section.headers.default = h_end;
+        doc
+    };
+
+    // Case 1: End explicitly shares O on both sides; first section removes O -> first section has
+    // NO header, keeps Common Footer, and End keeps Header O (tested across word & char modes).
+    for (label, level) in [("shared-end-word", "word"), ("shared-end-char", "character")] {
+        let orig = build_orig(true);
+        let rev = build_rev(true, None);
+        let rev_path = tmp.path(&format!("{label}-rev.docx"));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+
+        let mut s = Session::new(orig);
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "level": level, "showIn": "new"})).unwrap();
+        let cmp_path = tmp.path(&format!("{label}-cmp.docx"));
+        crate::io::save_path(&cmp_path, &s.doc).unwrap();
+        let pending = crate::io::open_path(&cmp_path).unwrap();
+
+        // Accept All (verify both in-memory AND after DOCX round-trip).
+        let mut s_acc = Session::new(pending.clone());
+        s_acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_no_dangling_or_orphaned_hf(&s_acc.doc, &format!("{label}-acc-mem"));
+        let acc_path = tmp.path(&format!("{label}-acc.docx"));
+        crate::io::save_path(&acc_path, &s_acc.doc).unwrap();
+        let acc = crate::io::open_path(&acc_path).unwrap();
+        assert_no_dangling_or_orphaned_hf(&acc, &format!("{label}-acc-rt"));
+        let secs = acc.sections();
+        assert_eq!(secs.len(), 2);
+        assert_eq!(secs[0].1.headers.default, None, "{label}: removed header O must NOT reappear on first section via absorb");
+        assert_part_live(&acc, secs[0].1.footers.default.expect("first keeps common footer"), "Common Footer", label);
+        assert_part_live(&acc, secs[1].1.headers.default.expect("End keeps Header O"), "Header O", label);
+        assert_eq!(secs[1].1.footers.default, None, "{label}: End still inherits common footer");
+
+        // Reject All restores Header O on both first section and End.
+        let mut s_rej = Session::new(pending);
+        s_rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_no_dangling_or_orphaned_hf(&s_rej.doc, &format!("{label}-rej-mem"));
+        let r_secs = s_rej.doc.sections();
+        assert_eq!(r_secs.len(), 2);
+        assert_part_live(&s_rej.doc, r_secs[0].1.headers.default.expect("Reject restores O on first"), "Header O", label);
+        assert_part_live(&s_rej.doc, r_secs[1].1.headers.default.expect("Reject keeps O on End"), "Header O", label);
+    }
+
+    // Case 2: End inherits on both sides; first section removes O -> NEITHER section shows O,
+    // and O is removed from doc.parts in memory and after save/reopen.
+    for (label, level) in [("inherit-end-remove-word", "word"), ("inherit-end-remove-char", "character")] {
+        let orig = build_orig(false);
+        let rev = build_rev(false, None);
+        let rev_path = tmp.path(&format!("{label}-rev.docx"));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+
+        let mut s = Session::new(orig);
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "level": level, "showIn": "new"})).unwrap();
+        let cmp_path = tmp.path(&format!("{label}-cmp.docx"));
+        crate::io::save_path(&cmp_path, &s.doc).unwrap();
+        let pending = crate::io::open_path(&cmp_path).unwrap();
+
+        let mut s_acc = Session::new(pending.clone());
+        s_acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_no_dangling_or_orphaned_hf(&s_acc.doc, &format!("{label}-acc-mem"));
+        assert_eq!(s_acc.doc.sections()[0].1.headers.default, None, "{label}: in-memory first section has no header");
+        assert_eq!(s_acc.doc.sections()[1].1.headers.default, None, "{label}: in-memory End has no header");
+        let acc_path = tmp.path(&format!("{label}-acc.docx"));
+        crate::io::save_path(&acc_path, &s_acc.doc).unwrap();
+        let acc = crate::io::open_path(&acc_path).unwrap();
+        assert_no_dangling_or_orphaned_hf(&acc, &format!("{label}-acc-rt"));
+        assert_eq!(acc.sections()[0].1.headers.default, None, "{label}: reopened first section has no header");
+        assert_eq!(acc.sections()[1].1.headers.default, None, "{label}: reopened End has no header");
+        assert_part_live(&acc, acc.sections()[0].1.footers.default.expect("common footer preserved"), "Common Footer", label);
+
+        // Reject All restores Header O on first section (and End inherits it).
+        let mut s_rej = Session::new(pending);
+        s_rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_no_dangling_or_orphaned_hf(&s_rej.doc, &format!("{label}-rej-mem"));
+        assert_part_live(&s_rej.doc, s_rej.doc.sections()[0].1.headers.default.expect("Reject restores O"), "Header O", label);
+        assert_eq!(s_rej.doc.sections()[1].1.headers.default, None);
+    }
+
+    // Case 3: End inherits on both sides; first section changes header O -> N -> Accept All
+    // installs N on first section AND removes obsolete O from in-memory doc.parts immediately
+    // (stored HF IDs == referenced HF IDs before saving).
+    {
+        let orig = build_orig(false);
+        let rev = build_rev(false, Some("Header N"));
+        let rev_path = tmp.path("inherit-end-replace-rev.docx");
+        crate::io::save_path(&rev_path, &rev).unwrap();
+
+        let mut s = Session::new(orig);
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+        let cmp_path = tmp.path("inherit-end-replace-cmp.docx");
+        crate::io::save_path(&cmp_path, &s.doc).unwrap();
+        let pending = crate::io::open_path(&cmp_path).unwrap();
+
+        let mut s_acc = Session::new(pending.clone());
+        s_acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_no_dangling_or_orphaned_hf(&s_acc.doc, "inherit-end-replace-acc-mem");
+        assert_eq!(stored_hf_ids(&s_acc.doc).len(), 2, "only Header N and Common Footer remain in memory (no orphaned Header O)");
+        assert_part_live(&s_acc.doc, s_acc.doc.sections()[0].1.headers.default.expect("Header N installed"), "Header N", "replace-mem");
+        assert_eq!(s_acc.doc.sections()[1].1.headers.default, None, "End inherits Header N");
+
+        let mut s_rej = Session::new(pending);
+        s_rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_no_dangling_or_orphaned_hf(&s_rej.doc, "inherit-end-replace-rej-mem");
+        assert_part_live(&s_rej.doc, s_rej.doc.sections()[0].1.headers.default.expect("Header O restored"), "Header O", "replace-rej");
+    }
+
+    // Case 4: Deleted Cover owns O, surviving Body inherits -> removes O, surviving End explicitly
+    // shares O -> Accept All must not copy Cover's O onto Body via absorb while End keeps O.
+    {
+        let mut orig = Document::new();
+        let h_o = add_hf(&mut orig, false, "Header O");
+        orig.body = vec![
+            text_para("Deleted Cover"),
+            break_para(SectionProps { headers: HeaderSet { default: Some(h_o), ..Default::default() }, ..Default::default() }),
+            text_para("Surviving Body"),
+            break_para(SectionProps::default()),
+            text_para("Surviving End"),
+        ];
+        orig.last_section.headers.default = Some(h_o);
+
+        let mut rev = Document::new();
+        let r_o = add_hf(&mut rev, false, "Header O");
+        rev.body = vec![text_para("Surviving Body"), break_para(SectionProps::default()), text_para("Surviving End")];
+        rev.last_section.headers.default = Some(r_o);
+        let rev_path = tmp.path("deleted-cover-shared-end-rev.docx");
+        crate::io::save_path(&rev_path, &rev).unwrap();
+
+        let mut s = Session::new(orig);
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+        let cmp_path = tmp.path("deleted-cover-shared-end-cmp.docx");
+        crate::io::save_path(&cmp_path, &s.doc).unwrap();
+        let pending = crate::io::open_path(&cmp_path).unwrap();
+
+        let mut s_acc = Session::new(pending);
+        s_acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_no_dangling_or_orphaned_hf(&s_acc.doc, "deleted-cover-shared-end-acc");
+        let secs = s_acc.doc.sections();
+        assert_eq!(secs.len(), 2);
+        assert_eq!(secs[0].1.headers.default, None, "deleted Cover's shared header O must not resurrect onto Body");
+        assert_part_live(&s_acc.doc, secs[1].1.headers.default.expect("End keeps Header O"), "Header O", "deleted-cover-end");
+    }
 }
