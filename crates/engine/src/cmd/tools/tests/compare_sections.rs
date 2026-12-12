@@ -4934,3 +4934,96 @@ fn surrounding_compare_gains_preserve_middle_native_inserted_header_on_reject() 
         }
     }
 }
+
+/// #6276 Astra round-2 finding 3 (residual of thread 4872740696): the HF content fingerprint
+/// must cover persisted `CharProps.link` targets so replacing an obsolete shared final header
+/// with a fresh untracked story having identical display text ("Details") but a new link URL
+/// survives Accept All, while the unchanged control still clears back to inheriting A.
+#[test]
+fn post_compare_link_target_replacement_in_final_header_survives_accept_all() {
+    let tmp = TempTestDir::new("wc-cmp-6276-link-replace");
+
+    let add_linked_header = |doc: &mut Document, display: &str, url: &str| -> u32 {
+        let p = Paragraph::with_text(display, CharProps { link: Some(url.to_string()), ..Default::default() });
+        doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(p))])
+    };
+
+    // Original: X, A, B, C where X and C share a header with linked "Details" -> old URL,
+    // A owns a different header, and B inherits A.
+    let mut base = Document::new();
+    let h_shared = add_linked_header(&mut base, "Details", "https://example.org/old");
+    let h_a = add_hf(&mut base, false, "Section A Header");
+    base.body = vec![
+        text_para("Section X body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_shared), ..Default::default() }, ..Default::default() }),
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+        break_para(SectionProps::default()),
+        text_para("Section C body."),
+    ];
+    base.last_section.headers.default = Some(h_shared);
+
+    // Revised: delete C (keeping X, A, B with B inheriting A).
+    let mut rev = Document::new();
+    let r_shared = add_linked_header(&mut rev, "Details", "https://example.org/old");
+    let r_a = add_hf(&mut rev, false, "Section A Header");
+    rev.body = vec![
+        text_para("Section X body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(r_shared), ..Default::default() }, ..Default::default() }),
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(r_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+    ];
+    let rev_path = tmp.path("link-rev.docx");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+
+    let mut s = Session::new(base);
+    s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    let cmp_path = tmp.path("link-cmp.docx");
+    crate::io::save_path(&cmp_path, &s.doc).unwrap();
+    let pending = crate::io::open_path(&cmp_path).unwrap();
+
+    // Control: unchanged comparison clears obsolete final reference on Accept All (B inherits A).
+    let mut s_ctrl = Session::new(pending.clone());
+    s_ctrl.run("review.acceptAll", &json!({})).unwrap();
+    let ctrl_path = tmp.path("link-ctrl-acc.docx");
+    crate::io::save_path(&ctrl_path, &s_ctrl.doc).unwrap();
+    let ctrl = crate::io::open_path(&ctrl_path).unwrap();
+    assert_no_dangling_or_orphaned_hf(&ctrl, "link-ctrl");
+    assert_eq!(ctrl.sections().len(), 3);
+    assert_eq!(ctrl.last_section.headers.default, None, "unchanged control clears obsolete shared final slot");
+
+    // Replacement: give the final slot a fresh untracked "Details" story pointing to the new URL,
+    // save and reopen, then Accept All -> new link target survives while X keeps the old target.
+    let mut edited = pending;
+    let h_new = add_linked_header(&mut edited, "Details", "https://example.org/new");
+    edited.last_section.headers.default = Some(h_new);
+    let edited_path = tmp.path("link-edited.docx");
+    crate::io::save_path(&edited_path, &edited).unwrap();
+    let edited_rt = crate::io::open_path(&edited_path).unwrap();
+    let rt_final_pid = edited_rt.last_section.headers.default.expect("reopened edited final slot present");
+    let rt_final_link = edited_rt.parts[&rt_final_pid].blocks[0].as_para().unwrap().props_of_char(0).link.clone();
+    assert_eq!(rt_final_link.as_deref(), Some("https://example.org/new"), "new link target persisted across DOCX round-trip");
+
+    let mut s_acc = Session::new(edited_rt);
+    s_acc.run("review.acceptAll", &json!({})).unwrap();
+    let acc_path = tmp.path("link-edited-acc.docx");
+    crate::io::save_path(&acc_path, &s_acc.doc).unwrap();
+    let acc = crate::io::open_path(&acc_path).unwrap();
+    assert_no_dangling_or_orphaned_hf(&acc, "link-edited-acc");
+    assert_eq!(acc.sections().len(), 3);
+    let final_pid = acc.last_section.headers.default.expect("link-target replacement in final header must survive Accept All");
+    assert_part_live(&acc, final_pid, "Details", "link-edited-final");
+    assert_eq!(
+        acc.parts[&final_pid].blocks[0].as_para().unwrap().props_of_char(0).link.as_deref(),
+        Some("https://example.org/new"),
+        "surviving final header keeps new link target"
+    );
+    let x_pid = acc.sections()[0].1.headers.default.expect("X keeps its original shared header");
+    assert_eq!(
+        acc.parts[&x_pid].blocks[0].as_para().unwrap().props_of_char(0).link.as_deref(),
+        Some("https://example.org/old"),
+        "X retains original link target"
+    );
+}

@@ -686,17 +686,25 @@ fn fnv1a_blocks(h: &mut u64, doc: &wordcraft_doc::Document, blocks: &[std::sync:
                 for obj in &p.objects {
                     fnv1a_inline_object(h, doc, obj, active_stories);
                 }
-                let mut prev_flags: Option<u8> = None;
+                let mut prev_state: Option<(u8, Option<&str>)> = None;
                 for (range, cp) in p.run_ranges() {
                     let slice = p.text.get(range).unwrap_or_default();
                     if slice.is_empty() {
                         continue;
                     }
                     let flags = u8::from(cp.ins.is_some()) | (u8::from(cp.del.is_some()) << 1);
-                    if prev_flags != Some(flags) {
+                    let link = cp.link.as_deref().filter(|l| !l.is_empty());
+                    if prev_state != Some((flags, link)) {
                         fnv1a_byte(h, 0xFF);
                         fnv1a_byte(h, flags);
-                        prev_flags = Some(flags);
+                        match link {
+                            Some(url) => {
+                                fnv1a_byte(h, 1);
+                                fnv1a_str(h, url);
+                            }
+                            None => fnv1a_byte(h, 0),
+                        }
+                        prev_state = Some((flags, link));
                     }
                     fnv1a_bytes(h, slice.as_bytes());
                 }
