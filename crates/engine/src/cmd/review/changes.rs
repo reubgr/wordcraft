@@ -351,7 +351,7 @@ fn active_removed_final_hf_slots(
         if slot < 6
             && group_revs.contains(&rev_key)
             && let Some(pid) = last_slots.get(slot).copied().flatten()
-            && doc.parts.get(&pid).is_some_and(|p| crate::cmd::insert::hf_part_fingerprint(p) == entry.fingerprint)
+            && crate::cmd::insert::hf_part_fingerprint(doc, pid) == Some(entry.fingerprint)
             && let Some(flag) = out.get_mut(slot)
         {
             *flag = true;
@@ -637,9 +637,7 @@ fn resolve_compare_inserted_pids(
             }
             let Some(fp) = (match fp_cache.entry(pid) {
                 std::collections::hash_map::Entry::Occupied(o) => Some(*o.get()),
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    doc.parts.get(&pid).map(|part| *v.insert(crate::cmd::insert::hf_part_fingerprint(part)))
-                }
+                std::collections::hash_map::Entry::Vacant(v) => crate::cmd::insert::hf_part_fingerprint(doc, pid).map(|f| *v.insert(f)),
             }) else {
                 continue;
             };

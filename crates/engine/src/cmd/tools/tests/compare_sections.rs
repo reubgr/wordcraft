@@ -4153,3 +4153,183 @@ fn reject_all_after_section_split_restores_inherited_variants_without_fabricatin
     assert!(twin_secs[1].1.headers.default.is_some(), "pre-existing native twin keeps explicit header slot (resolved in place)");
     assert_eq!(twin_secs[2].1.headers.default, None, "Compare-inserted slot is still stripped after split");
 }
+
+/// #6276 Astra finding 2 (thread 4872740696): the final-slot fingerprint must cover inline
+/// objects (fields, pictures, text boxes) and their referenced content so replacing an obsolete
+/// final header with a fresh untracked header containing a distinct field (`PAGE` "1" -> `NUMPAGES`
+/// "9"), picture, or text box invalidates removal and survives Accept All, while the unchanged
+/// control still clears the obsolete reference.
+#[test]
+fn post_compare_field_or_object_replacement_in_final_header_survives_accept_all() {
+    use wordcraft_doc::para::{Float, InlineObject, ShapeKind};
+
+    let tmp = TempTestDir::new("wc-cmp-6276-field-replace");
+
+    let field_para = |instr: &str, result: &str| -> Arc<Block> {
+        let mut p = Paragraph::new();
+        p.insert_object(
+            0,
+            InlineObject::Field { instr: instr.into(), result: result.into(), locked: false, dirty: false, code: false, form: String::new() },
+            &CharProps::default(),
+        )
+        .unwrap();
+        Arc::new(Block::Para(p))
+    };
+
+    // Case 1 (exact Astra reproducer): X, A, B, C where X and C share a header with PAGE ("1"),
+    // A has its own header, B inherits A. Compare against X, A, B, reopen, replace final ref with
+    // fresh untracked header containing NUMPAGES ("9"), save/reopen, Accept All.
+    let mut base = Document::new();
+    let h_page = base.add_part(PartKind::Header, vec![field_para("PAGE", "1")]);
+    let h_a = add_hf(&mut base, false, "A Header");
+    base.body = vec![
+        text_para("Section X body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_page), ..Default::default() }, ..Default::default() }),
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+        break_para(SectionProps::default()),
+        text_para("Section C body."),
+    ];
+    base.last_section.headers.default = Some(h_page);
+
+    let mut rev = Document::new();
+    let rh_page = rev.add_part(PartKind::Header, vec![field_para("PAGE", "1")]);
+    let rh_a = add_hf(&mut rev, false, "A Header");
+    rev.body = vec![
+        text_para("Section X body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_page), ..Default::default() }, ..Default::default() }),
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+    ];
+
+    let (_, pending) = compare_and_roundtrip(&tmp, "field-cmp", base, &rev);
+
+    // Replace only the final reference with a fresh untracked NUMPAGES ("9") header.
+    let mut edited = pending.clone();
+    let h_numpages = edited.add_part(PartKind::Header, vec![field_para("NUMPAGES", "9")]);
+    edited.last_section.headers.default = Some(h_numpages);
+    let edited_path = tmp.path("field-edited.docx");
+    crate::io::save_path(&edited_path, &edited).unwrap();
+    let edited_rt = crate::io::open_path(&edited_path).unwrap();
+    assert_eq!(live_part_text(&edited_rt, edited_rt.last_section.headers.default.unwrap()), "9");
+
+    let acc = resolve_and_roundtrip(&tmp, "field-acc", edited_rt, true);
+    assert_no_dangling_or_orphaned_hf(&acc, "field-acc");
+    assert_eq!(acc.sections().len(), 3);
+    assert_part_live(&acc, acc.sections()[0].1.headers.default.expect("X keeps PAGE 1"), "1", "field-acc-x");
+    assert_part_live(&acc, acc.sections()[1].1.headers.default.expect("A keeps A Header"), "A Header", "field-acc-a");
+    let final_id = acc.last_section.headers.default.expect("fresh NUMPAGES replacement header MUST survive Accept All");
+    assert_part_live(&acc, final_id, "9", "field-acc-final");
+
+    // Unchanged control: Accept All clears the obsolete PAGE final reference so B inherits A, while X keeps 1.
+    let acc_ctrl = resolve_and_roundtrip(&tmp, "field-ctrl-acc", pending, true);
+    assert_no_dangling_or_orphaned_hf(&acc_ctrl, "field-ctrl-acc");
+    assert_eq!(acc_ctrl.sections().len(), 3);
+    assert_part_live(&acc_ctrl, acc_ctrl.sections()[0].1.headers.default.expect("X keeps PAGE 1"), "1", "field-ctrl-x");
+    assert_eq!(acc_ctrl.last_section.headers.default, None, "unchanged obsolete PAGE ref clears so B inherits A");
+
+    // Case 2: Text-box header replacement (same single placeholder object, different referenced text-box content).
+    let mut tb_base = Document::new();
+    let tb1 = tb_base.add_part(PartKind::TextBox, vec![text_para("Old Box")]);
+    let mut tb_p1 = Paragraph::new();
+    tb_p1
+        .insert_object(
+            0,
+            InlineObject::Shape {
+                kind: ShapeKind::TextBox,
+                w: 72.0,
+                h: 24.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 0.0,
+                float: Float::default(),
+                story: Some(tb1),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+    let h_tb1 = tb_base.add_part(PartKind::Header, vec![Arc::new(Block::Para(tb_p1))]);
+    let h_tb_a = add_hf(&mut tb_base, false, "A Header");
+    tb_base.body = vec![
+        text_para("Section X body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_tb1), ..Default::default() }, ..Default::default() }),
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_tb_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+        break_para(SectionProps::default()),
+        text_para("Section C body."),
+    ];
+    tb_base.last_section.headers.default = Some(h_tb1);
+
+    let mut tb_rev = Document::new();
+    let rtb1 = tb_rev.add_part(PartKind::TextBox, vec![text_para("Old Box")]);
+    let mut rtb_p1 = Paragraph::new();
+    rtb_p1
+        .insert_object(
+            0,
+            InlineObject::Shape {
+                kind: ShapeKind::TextBox,
+                w: 72.0,
+                h: 24.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 0.0,
+                float: Float::default(),
+                story: Some(rtb1),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+    let rh_tb1 = tb_rev.add_part(PartKind::Header, vec![Arc::new(Block::Para(rtb_p1))]);
+    let rh_tb_a = add_hf(&mut tb_rev, false, "A Header");
+    tb_rev.body = vec![
+        text_para("Section X body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_tb1), ..Default::default() }, ..Default::default() }),
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_tb_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+    ];
+
+    let (_, tb_pending) = compare_and_roundtrip(&tmp, "tb-replace", tb_base, &tb_rev);
+    let mut tb_edited = tb_pending;
+    let tb_new = tb_edited.add_part(PartKind::TextBox, vec![text_para("New Live Box")]);
+    let mut tb_p_new = Paragraph::new();
+    tb_p_new
+        .insert_object(
+            0,
+            InlineObject::Shape {
+                kind: ShapeKind::TextBox,
+                w: 72.0,
+                h: 24.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 0.0,
+                float: Float::default(),
+                story: Some(tb_new),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+    let h_tb_new = tb_edited.add_part(PartKind::Header, vec![Arc::new(Block::Para(tb_p_new))]);
+    tb_edited.last_section.headers.default = Some(h_tb_new);
+    let tb_edited_path = tmp.path("tb-edited.docx");
+    crate::io::save_path(&tb_edited_path, &tb_edited).unwrap();
+    let tb_edited_rt = crate::io::open_path(&tb_edited_path).unwrap();
+
+    let tb_acc = resolve_and_roundtrip(&tmp, "tb-acc", tb_edited_rt, true);
+    assert_no_dangling_or_orphaned_hf(&tb_acc, "tb-acc");
+    let kept_tb_hdr = tb_acc.last_section.headers.default.expect("replacement text-box header survives Accept All");
+    let kept_tb_story = tb_acc.parts[&kept_tb_hdr].blocks[0].as_para().unwrap().objects[0].text_box().unwrap();
+    assert_eq!(live_part_text(&tb_acc, kept_tb_story), "New Live Box");
+}

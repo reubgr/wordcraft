@@ -374,7 +374,253 @@ fn fnv1a_u64(h: &mut u64, v: u64) {
     fnv1a_bytes(h, &v.to_le_bytes());
 }
 
-fn fnv1a_blocks(h: &mut u64, blocks: &[std::sync::Arc<Block>]) {
+fn fnv1a_str(h: &mut u64, s: &str) {
+    fnv1a_u64(h, s.len() as u64);
+    fnv1a_bytes(h, s.as_bytes());
+}
+
+fn fnv1a_pt_as_emu(h: &mut u64, pt: f32) {
+    let emu = if pt.is_finite() { (f64::from(pt) * 12_700.0).round() as i64 } else { 0 };
+    fnv1a_u64(h, emu as u64);
+}
+
+fn fnv1a_media(h: &mut u64, doc: &wordcraft_doc::Document, key: &str) {
+    if let Some(bytes) = doc.media.get(key) {
+        fnv1a_byte(h, 1);
+        fnv1a_u64(h, bytes.len() as u64);
+        fnv1a_bytes(h, bytes);
+    } else {
+        fnv1a_byte(h, 0);
+        fnv1a_str(h, key);
+    }
+}
+
+fn fnv1a_embedded(h: &mut u64, doc: &wordcraft_doc::Document, emb: &wordcraft_doc::graphic::Embedded) {
+    fnv1a_str(h, &emb.xml);
+    fnv1a_u64(h, emb.refs.len() as u64);
+    for r in &emb.refs {
+        fnv1a_str(h, &r.kind);
+        fnv1a_byte(h, u8::from(r.external));
+        if r.external {
+            fnv1a_str(h, &r.target);
+        } else if let Some(bytes) = doc.passthrough.get(&r.target) {
+            fnv1a_byte(h, 1);
+            fnv1a_u64(h, bytes.len() as u64);
+            fnv1a_bytes(h, bytes);
+        } else {
+            fnv1a_byte(h, 0);
+            fnv1a_str(h, &r.target);
+        }
+    }
+}
+
+const MAX_FINGERPRINT_STORY_DEPTH: usize = 8;
+
+fn fnv1a_referenced_story(h: &mut u64, doc: &wordcraft_doc::Document, story_id: u32, active_stories: &mut Vec<u32>) {
+    if let Some(rel_depth) = active_stories.iter().rev().position(|&id| id == story_id) {
+        fnv1a_byte(h, 1);
+        fnv1a_u64(h, rel_depth as u64);
+        return;
+    }
+    if active_stories.len() >= MAX_FINGERPRINT_STORY_DEPTH {
+        fnv1a_byte(h, 2);
+        return;
+    }
+    let Some(part) = doc.parts.get(&story_id) else {
+        fnv1a_byte(h, 0);
+        return;
+    };
+    fnv1a_byte(h, 3);
+    active_stories.push(story_id);
+    fnv1a_blocks(h, doc, &part.blocks, 0, active_stories);
+    active_stories.pop();
+}
+
+fn fnv1a_inline_object(h: &mut u64, doc: &wordcraft_doc::Document, obj: &InlineObject, active_stories: &mut Vec<u32>) {
+    match obj {
+        InlineObject::Field { instr, result, locked, dirty, form, .. } => {
+            // `code` is a view-only toggle never written to DOCX; omit it so the fingerprint is
+            // invariant across save/reopen while distinguishing distinct instructions/results.
+            fnv1a_byte(h, 1);
+            fnv1a_str(h, instr.trim());
+            fnv1a_str(h, result);
+            fnv1a_byte(h, u8::from(*locked) | (u8::from(*dirty) << 1));
+            fnv1a_str(h, form);
+        }
+        InlineObject::FieldStart { instr, locked, dirty } => {
+            fnv1a_byte(h, 2);
+            fnv1a_str(h, instr.trim());
+            fnv1a_byte(h, u8::from(*locked) | (u8::from(*dirty) << 1));
+        }
+        InlineObject::FieldEnd => {
+            fnv1a_byte(h, 3);
+        }
+        InlineObject::Image { media, w, h: height, alt, crop, ole, .. } => {
+            fnv1a_byte(h, 4);
+            fnv1a_media(h, doc, media);
+            fnv1a_pt_as_emu(h, *w);
+            fnv1a_pt_as_emu(h, *height);
+            fnv1a_str(h, alt);
+            for &c in crop {
+                let q = if c.is_finite() { (f64::from(c) * 100_000.0).round() as i64 } else { 0 };
+                fnv1a_u64(h, q as u64);
+            }
+            match ole {
+                Some(emb) => {
+                    fnv1a_byte(h, 1);
+                    fnv1a_embedded(h, doc, emb);
+                }
+                None => fnv1a_byte(h, 0),
+            }
+        }
+        InlineObject::Graphic { w, h: height, alt, graphic, .. } => {
+            fnv1a_byte(h, 5);
+            fnv1a_pt_as_emu(h, *w);
+            fnv1a_pt_as_emu(h, *height);
+            fnv1a_str(h, alt);
+            if let Ok(kind_json) = serde_json::to_string(&graphic.kind) {
+                fnv1a_str(h, &kind_json);
+            }
+            fnv1a_u64(h, graphic.items.len() as u64);
+            match &graphic.source {
+                Some(emb) => {
+                    fnv1a_byte(h, 1);
+                    fnv1a_embedded(h, doc, emb);
+                }
+                None => fnv1a_byte(h, 0),
+            }
+            if let Some(chart) = &graphic.chart
+                && let Ok(json) = serde_json::to_string(chart)
+            {
+                fnv1a_byte(h, 1);
+                fnv1a_str(h, &json);
+            } else {
+                fnv1a_byte(h, 0);
+            }
+            if let Some(sa) = &graphic.smart_art
+                && let Ok(json) = serde_json::to_string(sa)
+            {
+                fnv1a_byte(h, 1);
+                fnv1a_str(h, &json);
+            } else {
+                fnv1a_byte(h, 0);
+            }
+        }
+        InlineObject::Shape { kind, w, h: height, story, freeform, .. } => {
+            fnv1a_byte(h, 6);
+            if let Ok(kind_json) = serde_json::to_string(kind) {
+                fnv1a_str(h, &kind_json);
+            }
+            fnv1a_pt_as_emu(h, *w);
+            fnv1a_pt_as_emu(h, *height);
+            fnv1a_byte(h, u8::from(freeform.is_some()));
+            match *story {
+                Some(sid) => {
+                    fnv1a_byte(h, 1);
+                    fnv1a_referenced_story(h, doc, sid, active_stories);
+                }
+                None => fnv1a_byte(h, 0),
+            }
+        }
+        InlineObject::Group { w, h: height, children, .. } => {
+            fnv1a_byte(h, 7);
+            fnv1a_pt_as_emu(h, *w);
+            fnv1a_pt_as_emu(h, *height);
+            fnv1a_u64(h, children.len() as u64);
+            for child in children {
+                fnv1a_inline_object(h, doc, &child.obj, active_stories);
+            }
+        }
+        InlineObject::ControlStart { control } => {
+            fnv1a_byte(h, 8);
+            fnv1a_str(h, control.kind.name());
+            fnv1a_str(h, &control.tag);
+            fnv1a_str(h, &control.title);
+            fnv1a_str(h, control.lock.ooxml().unwrap_or_default());
+        }
+        InlineObject::ControlEnd => {
+            fnv1a_byte(h, 9);
+        }
+        InlineObject::NoteRef { kind, id, custom } => {
+            fnv1a_byte(h, 10);
+            fnv1a_byte(
+                h,
+                match kind {
+                    wordcraft_doc::para::NoteKind::Footnote => 1,
+                    wordcraft_doc::para::NoteKind::Endnote => 2,
+                },
+            );
+            fnv1a_str(h, custom);
+            fnv1a_referenced_story(h, doc, *id, active_stories);
+        }
+        InlineObject::BookmarkStart { name } => {
+            fnv1a_byte(h, 11);
+            fnv1a_str(h, name);
+        }
+        InlineObject::BookmarkEnd { name } => {
+            fnv1a_byte(h, 12);
+            fnv1a_str(h, name);
+        }
+        InlineObject::CommentStart { .. } => {
+            fnv1a_byte(h, 13);
+        }
+        InlineObject::CommentEnd { .. } => {
+            fnv1a_byte(h, 14);
+        }
+        InlineObject::PermStart { group, editor, .. } => {
+            fnv1a_byte(h, 15);
+            fnv1a_str(h, group);
+            fnv1a_str(h, editor);
+        }
+        InlineObject::PermEnd { .. } => {
+            fnv1a_byte(h, 16);
+        }
+        InlineObject::Equation { linear, display, math } => {
+            fnv1a_byte(h, 17);
+            fnv1a_str(h, linear);
+            fnv1a_byte(h, u8::from(*display));
+            if !math.is_empty()
+                && let Ok(json) = serde_json::to_string(math)
+            {
+                fnv1a_byte(h, 1);
+                fnv1a_str(h, &json);
+            } else {
+                fnv1a_byte(h, 0);
+            }
+        }
+        InlineObject::Ruby { base, ruby, align, lang, .. } => {
+            fnv1a_byte(h, 18);
+            fnv1a_str(h, base);
+            fnv1a_str(h, ruby);
+            if let Ok(align_json) = serde_json::to_string(align) {
+                fnv1a_str(h, &align_json);
+            }
+            fnv1a_str(h, lang);
+        }
+        InlineObject::PositionalTab { align, relative_to, leader } => {
+            fnv1a_byte(h, 19);
+            fnv1a_str(h, align.ooxml());
+            fnv1a_byte(
+                h,
+                match relative_to {
+                    wordcraft_doc::para::PTabBase::Margin => 1,
+                    wordcraft_doc::para::PTabBase::Indent => 2,
+                },
+            );
+            if let Ok(leader_json) = serde_json::to_string(leader) {
+                fnv1a_str(h, &leader_json);
+            }
+        }
+        InlineObject::Opaque { format, xml, text } => {
+            fnv1a_byte(h, 20);
+            fnv1a_str(h, format);
+            fnv1a_str(h, xml);
+            fnv1a_str(h, text);
+        }
+    }
+}
+
+fn fnv1a_blocks(h: &mut u64, doc: &wordcraft_doc::Document, blocks: &[std::sync::Arc<Block>], depth: usize, active_stories: &mut Vec<u32>) {
     fnv1a_u64(h, blocks.len() as u64);
     for blk in blocks {
         match &**blk {
@@ -383,6 +629,9 @@ fn fnv1a_blocks(h: &mut u64, blocks: &[std::sync::Arc<Block>]) {
                 let mark_flags = u8::from(p.mark.ins.is_some()) | (u8::from(p.mark.del.is_some()) << 1);
                 fnv1a_byte(h, mark_flags);
                 fnv1a_u64(h, p.objects.len() as u64);
+                for obj in &p.objects {
+                    fnv1a_inline_object(h, doc, obj, active_stories);
+                }
                 let mut prev_flags: Option<u8> = None;
                 for (range, cp) in p.run_ranges() {
                     let slice = p.text.get(range).unwrap_or_default();
@@ -399,23 +648,35 @@ fn fnv1a_blocks(h: &mut u64, blocks: &[std::sync::Arc<Block>]) {
                 }
                 fnv1a_byte(h, 0xFE);
             }
-            Block::Table(t) => {
+            Block::Table(t) if depth < wordcraft_doc::table::MAX_TABLE_DEPTH => {
                 fnv1a_byte(h, 2);
                 fnv1a_u64(h, t.rows.len() as u64);
                 for row in &t.rows {
                     fnv1a_u64(h, row.cells.len() as u64);
                     for cell in &row.cells {
-                        fnv1a_blocks(h, &cell.blocks);
+                        if let Some(pic) = &cell.props.picture {
+                            fnv1a_byte(h, 1);
+                            fnv1a_media(h, doc, &pic.media);
+                        } else {
+                            fnv1a_byte(h, 0);
+                        }
+                        fnv1a_blocks(h, doc, &cell.blocks, depth.saturating_add(1), active_stories);
                     }
                 }
+            }
+            Block::Table(_) => {
+                fnv1a_byte(h, 3);
             }
         }
     }
 }
 
-/// Deterministic FNV-1a 64-bit fingerprint of a header/footer part's content and tracked-change
-/// state, invariant across DOCX save/reopen (where part IDs and revision indices are renumbered).
-pub(crate) fn hf_part_fingerprint(part: &wordcraft_doc::Part) -> u64 {
+/// Deterministic FNV-1a 64-bit fingerprint of a header/footer part's full story content — text,
+/// tracked-change flags, inline objects (fields, pictures, shapes, groups, equations, controls,
+/// opaque objects…), and referenced media bytes / text-box stories — invariant across DOCX
+/// save/reopen (where part IDs, media keys, and revision indices can be renumbered).
+pub(crate) fn hf_part_fingerprint(doc: &wordcraft_doc::Document, part_id: u32) -> Option<u64> {
+    let part = doc.parts.get(&part_id)?;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let kind_tag = match part.kind {
         PartKind::Header => 1u8,
@@ -423,8 +684,9 @@ pub(crate) fn hf_part_fingerprint(part: &wordcraft_doc::Part) -> u64 {
         _ => 0u8,
     };
     fnv1a_byte(&mut h, kind_tag);
-    fnv1a_blocks(&mut h, &part.blocks);
-    h
+    let mut active_stories = vec![part_id];
+    fnv1a_blocks(&mut h, doc, &part.blocks, 0, &mut active_stories);
+    Some(h)
 }
 
 fn xml_escape_text(s: &str) -> String {

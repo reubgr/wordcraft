@@ -2492,7 +2492,7 @@ fn adopt_gained_section_parts(
             created_part_ids.insert(id);
             id
         };
-        let Some(fingerprint) = doc.parts.get(&new_id).map(crate::cmd::insert::hf_part_fingerprint) else {
+        let Some(fingerprint) = crate::cmd::insert::hf_part_fingerprint(doc, new_id) else {
             continue;
         };
         match target_out_idx {
@@ -2634,9 +2634,7 @@ fn populate_native_twin_counts(
             let Some((author, date)) = rev_opt else { continue };
             let Some(fp) = (match fp_cache.entry(pid) {
                 std::collections::hash_map::Entry::Occupied(o) => Some(*o.get()),
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    doc.parts.get(&pid).map(|part| *v.insert(crate::cmd::insert::hf_part_fingerprint(part)))
-                }
+                std::collections::hash_map::Entry::Vacant(v) => crate::cmd::insert::hf_part_fingerprint(doc, pid).map(|f| *v.insert(f)),
             }) else {
                 continue;
             };
@@ -2705,8 +2703,8 @@ fn prune_compare_hf_state(
             slot < 6
                 && out_trailing_revs.contains(&rev_key)
                 && section_slot(&doc.last_section, slot)
-                    .and_then(|pid| doc.parts.get(&pid))
-                    .is_some_and(|part| crate::cmd::insert::hf_part_fingerprint(part) == entry.fingerprint)
+                    .and_then(|pid| crate::cmd::insert::hf_part_fingerprint(doc, pid))
+                    .is_some_and(|fp| fp == entry.fingerprint)
         })
         .collect();
 
@@ -2755,9 +2753,7 @@ fn prune_compare_hf_state(
                 continue;
             }
             let matches_sec = |sec: &SectionProps| -> bool {
-                section_slot(sec, slot)
-                    .and_then(|pid| doc.parts.get(&pid))
-                    .is_some_and(|part| crate::cmd::insert::hf_part_fingerprint(part) == entry.fingerprint)
+                section_slot(sec, slot).and_then(|pid| crate::cmd::insert::hf_part_fingerprint(doc, pid)).is_some_and(|fp| fp == entry.fingerprint)
             };
             match entry.sec {
                 None => {
@@ -2777,7 +2773,7 @@ fn prune_compare_hf_state(
                             if let Some(pid) = section_slot(sec, slot)
                                 && doc.parts.get(&pid).is_some_and(|part| {
                                     wholly_inserted_single_rev_key(doc, part).as_ref() == Some(&rev_key)
-                                        && crate::cmd::insert::hf_part_fingerprint(part) == entry.fingerprint
+                                        && crate::cmd::insert::hf_part_fingerprint(doc, pid) == Some(entry.fingerprint)
                                 })
                             {
                                 if !pid_ords.contains_key(&pid) {
@@ -2886,7 +2882,7 @@ fn reconcile_deleted_sections(
                 return None;
             }
             let pid = section_slot(&doc.last_section, slot)?;
-            let fingerprint = crate::cmd::insert::hf_part_fingerprint(doc.parts.get(&pid)?);
+            let fingerprint = crate::cmd::insert::hf_part_fingerprint(doc, pid)?;
             Some(crate::cmd::insert::RemovedFinalHfSlot { slot: slot as u8, author: del_author.clone(), date: del_date.clone(), fingerprint })
         })
         .collect();
