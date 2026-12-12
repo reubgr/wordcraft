@@ -5640,6 +5640,84 @@ fn compare_diff_table_clears_foreign_cell_merge_change() {
     assert!(cmp_rej.doc.body[0].as_table().unwrap().rows[0].cells[1].props.merge_change.is_none());
 }
 
+/// Endpoint equivalence (#5570 item 4): adding a background picture to the innermost cell of 18
+/// nested tables (`MAX_TABLE_DEPTH`, table at depth 17) is recorded by `diff_table` and MUST be
+/// fully resolvable by `resolve_containers` on both Accept All and Reject All, matching direct
+/// resolution of the inputs with zero surviving records or revisions.
+#[test]
+fn compare_cell_picture_at_max_table_depth_is_resolvable() {
+    use wordcraft_doc::props::{CellPicture, CellProps};
+    use wordcraft_doc::table::{Cell, Row, Table};
+
+    let make_nested = |levels: usize, pic: Option<&[u8]>| -> Document {
+        let mut d = Document::from_text("x");
+        let media = pic.map(|bytes| d.add_media(bytes.to_vec(), "png"));
+        let mut cell = Cell::with_text("deep");
+        if let Some(m) = media {
+            cell.props.picture = Some(Box::new(CellPicture { media: m, size: [10.0, 10.0], ..Default::default() }));
+        }
+        let mut cur = Table { grid: vec![40.0], rows: vec![Row { cells: vec![cell], ..Default::default() }], ..Default::default() };
+        for _ in 1..levels {
+            cur = Table {
+                grid: vec![60.0],
+                rows: vec![Row {
+                    cells: vec![Cell {
+                        props: CellProps { span: 1, ..Default::default() },
+                        blocks: vec![Arc::new(Block::Table(cur)), para_block(Paragraph::new())],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+        }
+        d.body = vec![Arc::new(Block::Table(cur)), para_block(Paragraph::new())];
+        d
+    };
+
+    fn innermost_cell(d: &Document, levels: usize) -> &Cell {
+        let mut cur = d.body[0].as_table().unwrap();
+        for _ in 1..levels {
+            cur = cur.rows[0].cells[0].blocks[0].as_table().unwrap();
+        }
+        &cur.rows[0].cells[0]
+    }
+
+    // 18 nested tables (innermost table at depth 17 = MAX_TABLE_DEPTH - 1 = fmt_revisions::MAX_DEPTH).
+    let levels = wordcraft_doc::table::MAX_TABLE_DEPTH;
+    let orig = make_nested(levels, None);
+    let rev = make_nested(levels, Some(b"deep-pic"));
+    let mut direct_rej = Session::new(orig.clone());
+    direct_rej.run("review.rejectAll", &json!({})).unwrap();
+    let mut direct_acc = Session::new(rev.clone());
+    direct_acc.run("review.acceptAll", &json!({})).unwrap();
+
+    let (s, r) = compare_saved_json("depth17_cell_pic", orig, &rev, json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 1, "cell picture at depth 17 recorded cleanly: {r}");
+    assert!(!r["notHonoured"].as_array().unwrap().iter().any(|v| v == "tables"));
+    assert!(innermost_cell(&s.doc, levels).props.fmt_change.is_some());
+
+    let mut cmp_acc = Session::new(s.doc.clone());
+    cmp_acc.run("review.acceptAll", &json!({})).unwrap();
+    let acc_cell = innermost_cell(&cmp_acc.doc, levels);
+    let d_acc_cell = innermost_cell(&direct_acc.doc, levels);
+    assert!(acc_cell.props.fmt_change.is_none(), "Accept All clears depth-17 fmt_change");
+    assert!(cmp_acc.doc.revisions.is_empty(), "Accept All leaves no live revision");
+    assert_eq!(
+        acc_cell.props.picture.as_ref().and_then(|p| cmp_acc.doc.media.get(&p.media).map(|b| (**b).clone())),
+        d_acc_cell.props.picture.as_ref().and_then(|p| direct_acc.doc.media.get(&p.media).map(|b| (**b).clone())),
+    );
+
+    let mut cmp_rej = Session::new(s.doc.clone());
+    cmp_rej.run("review.rejectAll", &json!({})).unwrap();
+    let rej_cell = innermost_cell(&cmp_rej.doc, levels);
+    let d_rej_cell = innermost_cell(&direct_rej.doc, levels);
+    assert!(rej_cell.props.fmt_change.is_none(), "Reject All clears depth-17 fmt_change");
+    assert!(cmp_rej.doc.revisions.is_empty(), "Reject All leaves no live revision");
+    assert_eq!(rej_cell.props.picture.is_some(), d_rej_cell.props.picture.is_some());
+    assert!(rej_cell.props.picture.is_none(), "Reject All removes the revised depth-17 picture");
+}
+
 /// A pre-existing revised-side `run.ins = Some(0)` must not collide with Compare's own `Insert`
 /// revision at index 0 (`own_insert` check in `Recorder::para`) and suppress recording a real
 /// formatting difference on the same run.

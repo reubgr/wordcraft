@@ -440,6 +440,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         let mut p = pb.clone();
                         let del_changed = clean_matched_para_revisions(pa, &mut p, ctx.ins as usize, ctx.del);
                         let fmt_changed = ctx.opts.formatting
+                            && depth <= wordcraft_doc::PARA_WALK_DEPTH
                             && pa.text == pb.text
                             && crate::cmd::fmt_revisions::compare_formatting_in(
                                 pa,

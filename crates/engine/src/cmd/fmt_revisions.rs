@@ -31,10 +31,11 @@ fn records(id: &str) -> bool {
         || id.starts_with("file."))
 }
 
-/// Tables nested deeper than this aren't compared (hostile documents). Shared with Compare's
-/// change-counting traversals (`cmd::tools::compare`) so the recording and counting walks can
-/// never disagree on how deep they look.
-pub(crate) const MAX_DEPTH: usize = 16;
+/// Deepest table nesting depth (`0`-indexed) whose table, row, and cell formatting changes are
+/// recorded and resolved. Aligned with `depth < wordcraft_doc::table::MAX_TABLE_DEPTH` (`0..=17`,
+/// 18 nested tables) in Compare's cell-by-cell media recorder (`cmd::tools::compare`) so every
+/// container formatting record that Compare can emit is reachable by [`resolve_containers`].
+pub(crate) const MAX_DEPTH: usize = wordcraft_doc::table::MAX_TABLE_DEPTH - 1;
 
 /// A paragraph's, table's or cell's tracked formatting change, if it carries one.
 type Slot<T> = Option<Box<PropChange<T>>>;
@@ -240,7 +241,7 @@ impl Recorder<'_> {
             return;
         }
         match (&**before, &**after) {
-            (Block::Para(pb), Block::Para(pa)) if pb.text == pa.text => {
+            (Block::Para(pb), Block::Para(pa)) if depth <= wordcraft_doc::PARA_WALK_DEPTH && pb.text == pa.text => {
                 if let Block::Para(pa) = Arc::make_mut(after) {
                     self.para(pb, pa);
                 }
