@@ -3322,6 +3322,158 @@ fn deferred_move_marks_evaluate_hf_candidates_at_individual_release_points() {
     }
 }
 
+/// #8093 (#8152): when a paragraph's move mark removal is deferred into `moves::resolve`, any
+/// consumed section `fmt_change.old` snapshot header/footer ids still referenced by that deferred
+/// section must be evaluated at the deferred mark's release point rather than prematurely while
+/// the deferred section still exists.
+#[test]
+fn deferred_move_mark_coordinates_section_fmt_change_snapshot_pruning() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Pos, Revision, RevisionKind, Run, SectionProps, para_block, props::PropChange};
+
+    // 1. Minimal reproducer (both Accept and Reject, both offset 0 and offset 1):
+    //    Two paragraphs containing linked moveFrom/moveTo text "AB"; the removed-end paragraph
+    //    has a moved mark, current header H, and fmt_change.old referencing H; final section
+    //    explicitly references K. Resolving from [0]@1..[1]@0 must prune H just like [0]@0..[1]@0.
+    let build_pair = |accept: bool, explicit_last_k: bool| {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Delete,
+            author: "Alice".into(),
+            date: "2026-11-29T00:00:00Z".into(),
+            move_name: Some("move1".into()),
+            date_utc: None,
+        });
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Insert,
+            author: "Alice".into(),
+            date: "2026-11-29T00:00:00Z".into(),
+            move_name: Some("move1".into()),
+            date_utc: None,
+        });
+        doc.revisions.push(Revision::new(RevisionKind::Format, "Alice", "2026-11-29T00:00:00Z"));
+        let h = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header H", CharProps::default()))]);
+        let k = explicit_last_k.then(|| doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header K", CharProps::default()))]));
+
+        let mut old_sec = SectionProps::default();
+        old_sec.headers.default = Some(h);
+        let mut cur_sec = SectionProps::default();
+        cur_sec.headers.default = Some(h);
+        cur_sec.fmt_change = PropChange::boxed(2, old_sec);
+
+        let (rem_props, keep_props) = if accept {
+            (CharProps { del: Some(0), ..Default::default() }, CharProps { ins: Some(1), ..Default::default() })
+        } else {
+            (CharProps { ins: Some(1), ..Default::default() }, CharProps { del: Some(0), ..Default::default() })
+        };
+
+        let mut p0 = Paragraph::with_text("AB", rem_props.clone());
+        p0.mark = rem_props;
+        p0.section = Some(Box::new(cur_sec));
+        let p1 = Paragraph::with_text("AB", keep_props);
+
+        doc.last_section.headers.default = k;
+        doc.body = vec![Arc::new(Block::Para(p0)), Arc::new(Block::Para(p1))];
+        (doc, h, k)
+    };
+
+    for (accept, cmd) in [(true, "review.accept"), (false, "review.reject")] {
+        let mut results = Vec::new();
+        for start_off in [0usize, 1usize] {
+            let (doc, h, k) = build_pair(accept, true);
+            let k = k.unwrap();
+            let mut s = Session::new(doc);
+            s.sel = crate::Selection { anchor: Pos::body(0, start_off), focus: Pos::body(1, 0) };
+            s.run(cmd, &json!({})).unwrap();
+            assert_eq!(s.doc.body.len(), 1, "{cmd} off={start_off}: body should collapse to [AB]");
+            assert_eq!(s.doc.body[0].as_para().map(|p| p.text.as_str()), Some("AB"));
+            assert_eq!(s.doc.sections().len(), 1);
+            assert_eq!(s.doc.last_section.headers.default, Some(k));
+            assert!(s.doc.parts.contains_key(&k), "{cmd} off={start_off}: explicit final header K must survive");
+            assert!(
+                !s.doc.parts.contains_key(&h),
+                "{cmd} off={start_off}: header H from consumed fmt_change.old must be pruned once deferred source absorbs into K"
+            );
+            results.push((s.sel.clone(), s.doc.parts.keys().copied().collect::<Vec<_>>()));
+        }
+        assert_eq!(results[0], results[1], "{cmd}: starting at offset 0 and offset 1 must agree");
+    }
+
+    // 2. Control: when the final section leaves its header unspecified, absorbing the deferred
+    //    source transfers H to last_section, so evaluating H at the deferred mark's release point
+    //    must retain H.
+    let (doc_adopt, h_adopt, _) = build_pair(true, false);
+    let mut s_adopt = Session::new(doc_adopt);
+    s_adopt.sel = crate::Selection { anchor: Pos::body(0, 1), focus: Pos::body(1, 0) };
+    s_adopt.run("review.accept", &json!({})).unwrap();
+    assert_eq!(s_adopt.doc.last_section.headers.default, Some(h_adopt));
+    assert!(s_adopt.doc.parts.contains_key(&h_adopt), "header H adopted by last_section must survive");
+
+    // 3. Control: when an earlier move source [0] still references H at deferred [2]'s release
+    //    point and later absorbs into K, evaluating [2]'s deferred snapshot candidate at [2]'s
+    //    release point retains H (matching offset 0).
+    let build_shared = || {
+        let mut doc = Document::new();
+        for name in ["move1", "move2"] {
+            doc.revisions.push(Revision {
+                kind: RevisionKind::Delete,
+                author: "Alice".into(),
+                date: "2026-11-29T00:00:00Z".into(),
+                move_name: Some(name.into()),
+                date_utc: None,
+            });
+            doc.revisions.push(Revision {
+                kind: RevisionKind::Insert,
+                author: "Alice".into(),
+                date: "2026-11-29T00:00:00Z".into(),
+                move_name: Some(name.into()),
+                date_utc: None,
+            });
+        }
+        doc.revisions.push(Revision::new(RevisionKind::Format, "Alice", "2026-11-29T00:00:00Z"));
+        let h = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header H", CharProps::default()))]);
+        let k = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header K", CharProps::default()))]);
+
+        let mut sec_h = SectionProps::default();
+        sec_h.headers.default = Some(h);
+        let mut sec_h_with_fmt = sec_h.clone();
+        sec_h_with_fmt.fmt_change = PropChange::boxed(4, sec_h.clone());
+
+        let mut p0 = Paragraph::with_text("A", CharProps { del: Some(0), ..Default::default() });
+        p0.mark.del = Some(0);
+        p0.section = Some(Box::new(sec_h));
+
+        let mut p2 = Paragraph::with_text("BC", CharProps { del: Some(2), ..Default::default() });
+        p2.mark.del = Some(2);
+        p2.section = Some(Box::new(sec_h_with_fmt));
+
+        let mut p4 = Paragraph::new();
+        p4.text = "ABC".into();
+        p4.runs = vec![
+            Run { len: 1, props: CharProps { ins: Some(1), ..Default::default() } },
+            Run { len: 2, props: CharProps { ins: Some(3), ..Default::default() } },
+        ];
+
+        doc.last_section.headers.default = Some(k);
+        doc.body = vec![
+            Arc::new(Block::Para(p0)),
+            Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+            Arc::new(Block::Para(p2)),
+            Arc::new(Block::Para(Paragraph::with_text("Keep2", CharProps::default()))),
+            Arc::new(Block::Para(p4)),
+        ];
+        (doc, h, k)
+    };
+    for start_off in [0usize, 1usize] {
+        let (doc, h, k) = build_shared();
+        let mut s = Session::new(doc);
+        s.sel = crate::Selection { anchor: Pos::body(2, start_off), focus: Pos::body(4, 1) };
+        s.run("review.accept", &json!({})).unwrap();
+        assert!(s.doc.parts.contains_key(&k), "off={start_off}: explicit final header K must survive");
+        assert!(s.doc.parts.contains_key(&h), "off={start_off}: header H must survive because [0] still referenced it at [2]'s release point");
+    }
+}
+
 /// #8093 (#8152, thread 4871746118): a range selection starting mid-paragraph inside a moved
 /// paragraph and spanning its mark into a following table must not clear the move's paragraph mark
 /// before `moves::resolve` deletes the remaining move text; the emptied paragraph is removed

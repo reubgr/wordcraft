@@ -90,15 +90,24 @@ struct ParaScope {
     props: bool,
 }
 
+/// Linked-move deferral state shared across a range resolution pass.
+struct DeferredMoves<'a> {
+    names: &'a std::collections::BTreeSet<String>,
+    snapshot_hf: &'a mut crate::cmd::moves::DeferredSnapshotHf,
+}
+
 /// Accept or reject a revision range in one paragraph; `scope.mark` includes its paragraph mark
 /// (and the section break on it), `scope.props` the paragraph's own formatting change. Returns how
 /// removing the paragraph mark affected its block list, if at all. Any header/footer part ids
 /// released by a dropped section or consumed section `fmt_change` snapshot are collected in
 /// `hf_candidates` so the caller can prune once after all section mutations complete. When
-/// `deferred_moves` names linked moves that [`crate::cmd::moves::resolve`] will process next, a
-/// paragraph mark whose removal belongs to one of those moves is preserved whenever the paragraph
-/// still carries unresolved runs to be removed by those moves, so the linked resolver can delete
-/// the remaining text first and then apply the normal mark-removal rules.
+/// `deferred_moves` names linked moves that [`crate::cmd::moves::resolve_with_deferred_hf`] will
+/// process next, a paragraph mark whose removal belongs to one of those moves is preserved
+/// whenever the paragraph still carries unresolved runs to be removed by those moves, so the
+/// linked resolver can delete the remaining text first and then apply the normal mark-removal
+/// rules; any consumed `fmt_change.old` snapshot ids still referenced by that deferred paragraph's
+/// own section are recorded in `deferred_moves.snapshot_hf` so they are evaluated at the deferred
+/// mark's release point rather than prematurely while the deferred section still exists.
 fn resolve_para(
     s: &mut Session,
     story: StoryRef,
@@ -106,38 +115,55 @@ fn resolve_para(
     scope: ParaScope,
     accept: bool,
     hf_candidates: &mut std::collections::HashSet<u32>,
-    deferred_moves: Option<&std::collections::BTreeSet<String>>,
+    deferred_moves: Option<DeferredMoves<'_>>,
 ) -> Result<Option<MarkRemoval>, CmdError> {
     let para = s.doc.para_mut(story, path)?;
     resolve_runs(para, scope.from, scope.to, scope.props, accept)?;
     if !scope.mark {
         return Ok(None);
     }
-    if para.mark.fmt_change.is_some() || para.section.as_ref().is_some_and(|x| x.fmt_change.is_some()) {
-        fmt_revisions::resolve_char(&mut para.mark, accept);
-        if let Some(sec) = para.section.as_deref_mut() {
-            if let Some(ch) = sec.fmt_change.as_deref() {
-                collect_section_hf_ids(&ch.old, hf_candidates);
-            }
-            fmt_revisions::resolve_section(sec, accept);
-        }
-        para.touch();
-    }
     let (ins, del) = (para.mark.ins, para.mark.del);
-    let mut removal = None;
-    if ins.is_some() || del.is_some() {
-        let prefix_len = para.len();
-        let removed_mark_rev = if accept { del } else { ins };
-        let defer_mark = deferred_moves.is_some_and(|names| {
-            !names.is_empty()
-                && s.doc.move_name(removed_mark_rev).is_some_and(|n| names.contains(n))
+    let prefix_len = para.len();
+    let removed_mark_rev = if accept { del } else { ins };
+    let defer_mark = (ins.is_some() || del.is_some())
+        && deferred_moves.as_ref().is_some_and(|deferred| {
+            !deferred.names.is_empty()
+                && s.doc.move_name(removed_mark_rev).is_some_and(|n| deferred.names.contains(n))
                 && s.doc.para(story, path).is_some_and(|p| {
                     p.runs.iter().any(|r| {
                         let rev = if accept { r.props.del } else { r.props.ins };
-                        s.doc.move_name(rev).is_some_and(|n| names.contains(n))
+                        s.doc.move_name(rev).is_some_and(|n| deferred.names.contains(n))
                     })
                 })
         });
+    let para = s.doc.para_mut(story, path)?;
+    if para.mark.fmt_change.is_some() || para.section.as_ref().is_some_and(|x| x.fmt_change.is_some()) {
+        fmt_revisions::resolve_char(&mut para.mark, accept);
+        if let Some(sec) = para.section.as_deref_mut()
+            && let Some(ch) = sec.fmt_change.as_deref()
+        {
+            if defer_mark && let Some(deferred) = deferred_moves {
+                let mut old_ids = std::collections::HashSet::new();
+                collect_section_hf_ids(&ch.old, &mut old_ids);
+                fmt_revisions::resolve_section(sec, accept);
+                let mut cur_ids = std::collections::HashSet::new();
+                collect_section_hf_ids(sec, &mut cur_ids);
+                for id in old_ids {
+                    if cur_ids.contains(&id) {
+                        deferred.snapshot_hf.entry((story, path.clone())).or_default().insert(id);
+                    } else {
+                        hf_candidates.insert(id);
+                    }
+                }
+            } else {
+                collect_section_hf_ids(&ch.old, hf_candidates);
+                fmt_revisions::resolve_section(sec, accept);
+            }
+        }
+        para.touch();
+    }
+    let mut removal = None;
+    if ins.is_some() || del.is_some() {
         if defer_mark {
             // Keep the move mark intact for `moves::resolve`, clearing only the opposite-side
             // non-removing revision if present.
@@ -1315,6 +1341,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     let mut after = a.clone();
     let active_hf_before = s.in_header_footer();
     let mut hf_candidates = std::collections::HashSet::new();
+    let mut deferred_snapshot_hf = crate::cmd::moves::DeferredSnapshotHf::new();
     for path in s.doc.paths_between(&a, &b).into_iter().rev() {
         let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
         let from = if path == a.path { a.off } else { 0 };
@@ -1336,7 +1363,15 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             hf_candidates.clear();
         }
         let scope = ParaScope { from, to, mark, props };
-        let removal = resolve_para(s, a.story, &path, scope, accept, &mut hf_candidates, Some(&moves))?;
+        let removal = resolve_para(
+            s,
+            a.story,
+            &path,
+            scope,
+            accept,
+            &mut hf_candidates,
+            Some(DeferredMoves { names: &moves, snapshot_hf: &mut deferred_snapshot_hf }),
+        )?;
         if matches!(removal, Some(MarkRemoval::TrailingPara)) && after.story == a.story && after.path == path {
             after = s.doc.clamp(&Pos { off: usize::MAX, ..after });
         }
@@ -1354,7 +1389,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     if let Some(first) = first_para_in_table(&s.doc, after.story, &after.path) {
         after = Pos { story: after.story, path: first, off: 0 };
     }
-    crate::cmd::moves::resolve(s, &moves, accept, Some(&mut after))?;
+    crate::cmd::moves::resolve_with_deferred_hf(s, &moves, accept, Some(&mut after), &mut deferred_snapshot_hf)?;
     resolve_styles_sel(s, whole_body, accept)?;
     if !restore_pruned_active_hf(s, active_hf_before) {
         s.sel = Selection::caret(after);

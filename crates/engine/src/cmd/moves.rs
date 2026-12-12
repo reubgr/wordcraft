@@ -187,11 +187,28 @@ fn for_each_tracked_pos(anchor: &mut Option<&mut Pos>, hf_return: &mut Option<Se
     }
 }
 
+/// Header/footer part ids from section `fmt_change.old` snapshots whose owning paragraph's mark
+/// removal was deferred to [`resolve_with_deferred_hf`], keyed by `(story, path)` so they are
+/// evaluated at that mark's release point.
+pub(crate) type DeferredSnapshotHf = std::collections::HashMap<(StoryRef, wordcraft_doc::Path), std::collections::HashSet<u32>>;
+
 /// Accept or reject every end of the moves named `names`: accepting removes the source and
 /// keeps the destination, rejecting removes the destination and restores the source. Remaps
 /// `anchor` (if given) and `s.hf_return` (if set) through any deletions, empty-paragraph
 /// removals, paragraph joins, and terminal-paragraph removals performed while resolving moves.
-pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anchor: Option<&mut Pos>) -> Result<(), CmdError> {
+pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, anchor: Option<&mut Pos>) -> Result<(), CmdError> {
+    resolve_with_deferred_hf(s, names, accept, anchor, &mut DeferredSnapshotHf::new())
+}
+
+/// Like [`resolve`], also evaluating any section `fmt_change.old` snapshot header/footer ids
+/// whose owning paragraph's mark removal was deferred from range resolution into this move pass.
+pub(crate) fn resolve_with_deferred_hf(
+    s: &mut Session,
+    names: &BTreeSet<String>,
+    accept: bool,
+    mut anchor: Option<&mut Pos>,
+    deferred_snapshot_hf: &mut DeferredSnapshotHf,
+) -> Result<(), CmdError> {
     if names.is_empty() {
         return Ok(());
     }
@@ -225,11 +242,17 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anch
             if !mark_ins && !mark_del {
                 continue;
             }
+            if !deferred_snapshot_hf.is_empty()
+                && let Some(snapshot_ids) = deferred_snapshot_hf.remove(&(st, path.clone()))
+            {
+                hf_candidates.extend(snapshot_ids);
+            }
             // A moved paragraph mark that goes away follows the same empty-paragraph removal and
             // join rules as `review::resolve_para` (including removing an empty paragraph before a
             // table while preserving a sole separator between two tables). Evaluate any released
-            // header/footer candidates at this mark's release point so a later section absorption
-            // in the same move pass cannot retroactively drop a part that was still live here.
+            // header/footer candidates (including section `fmt_change.old` snapshot ids deferred
+            // with this mark) at this mark's release point so a later section absorption in the
+            // same move pass cannot retroactively drop a part that was still live here.
             if (mark_del && accept) || (mark_ins && !accept) {
                 let pre_len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
                 let removal = crate::cmd::review::remove_resolved_mark(s, st, &path, pre_len, &mut hf_candidates)?;
@@ -254,6 +277,9 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anch
                     }
                     None => {}
                 }
+            } else if !hf_candidates.is_empty() {
+                crate::cmd::review::prune_unreferenced_hf_ids(&mut s.doc, &hf_candidates);
+                hf_candidates.clear();
             }
             let para = s.doc.para_mut(st, &path)?;
             if mark_ins {
@@ -264,6 +290,13 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anch
             }
             para.touch();
         }
+    }
+    if !deferred_snapshot_hf.is_empty() {
+        for ids in deferred_snapshot_hf.values() {
+            hf_candidates.extend(ids.iter().copied());
+        }
+        crate::cmd::review::prune_unreferenced_hf_ids(&mut s.doc, &hf_candidates);
+        deferred_snapshot_hf.clear();
     }
     Ok(())
 }
