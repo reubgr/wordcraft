@@ -5601,11 +5601,7 @@ fn compare_diff_table_clears_foreign_cell_merge_change() {
                 move_name: None,
             });
         }
-        let t = Table {
-            grid: vec![100.0, 100.0],
-            rows: vec![Row { cells: vec![c0, c1], ..Default::default() }],
-            ..Default::default()
-        };
+        let t = Table { grid: vec![100.0, 100.0], rows: vec![Row { cells: vec![c0, c1], ..Default::default() }], ..Default::default() };
         d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
         d
     };
@@ -5732,11 +5728,7 @@ fn compare_diff_table_excludes_row_grid_offsets_from_row_revisions() {
         c0.props.picture = Some(Box::new(CellPicture { media, size: [10.0, 10.0], ..Default::default() }));
         let t = Table {
             grid: vec![100.0, 100.0],
-            rows: vec![Row {
-                props: RowProps { grid_before: 1, w_before, cant_split, ..Default::default() },
-                cells: vec![c0],
-                ..Default::default()
-            }],
+            rows: vec![Row { props: RowProps { grid_before: 1, w_before, cant_split, ..Default::default() }, cells: vec![c0], ..Default::default() }],
             ..Default::default()
         };
         d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
@@ -5744,7 +5736,12 @@ fn compare_diff_table_excludes_row_grid_offsets_from_row_revisions() {
     };
 
     // 1. Only w_before (100 -> 80) + cell picture change: only 1 change (cell picture), no row fmt_change.
-    let (s1, r1) = compare_saved_json("diff_table_w_before_only", make_doc(b"orig", Some(100.0), false), &make_doc(b"rev", Some(80.0), false), json!({"author": "Comparer"}));
+    let (s1, r1) = compare_saved_json(
+        "diff_table_w_before_only",
+        make_doc(b"orig", Some(100.0), false),
+        &make_doc(b"rev", Some(80.0), false),
+        json!({"author": "Comparer"}),
+    );
     assert_eq!(r1["changes"], 1, "w_before change must not emit a spurious row revision: {r1}");
     let row1 = &s1.doc.body[0].as_table().unwrap().rows[0];
     assert!(row1.props.fmt_change.is_none(), "no w:trPrChange recorded for w_before on diff_table path");
@@ -5753,7 +5750,12 @@ fn compare_diff_table_excludes_row_grid_offsets_from_row_revisions() {
 
     // 2. Real row formatting change (`cant_split`) alongside w_before (100 -> 80) + cell picture:
     //    row snapshot excludes structural widths and Reject keeps live offsets.
-    let (mut s2, r2) = compare_saved_json("diff_table_w_before_fmt", make_doc(b"orig", Some(100.0), false), &make_doc(b"rev", Some(80.0), true), json!({"author": "Comparer"}));
+    let (mut s2, r2) = compare_saved_json(
+        "diff_table_w_before_fmt",
+        make_doc(b"orig", Some(100.0), false),
+        &make_doc(b"rev", Some(80.0), true),
+        json!({"author": "Comparer"}),
+    );
     assert_eq!(r2["changes"], 2, "cell picture + cant_split = 2 changes: {r2}");
     let row2 = &s2.doc.body[0].as_table().unwrap().rows[0];
     let ch = row2.props.fmt_change.as_ref().expect("cant_split recorded w:trPrChange");
@@ -5838,17 +5840,19 @@ fn compare_clears_foreign_revisions_in_controls_ruby_and_list_levels() {
         date_utc: None,
         move_name: None,
     };
-    let foreign_chr = CharProps {
-        bold: Some(true),
-        fmt_change: PropChange::boxed(0, CharProps { bold: Some(false), ..Default::default() }),
-        ..Default::default()
-    };
+    let foreign_chr =
+        CharProps { bold: Some(true), fmt_change: PropChange::boxed(0, CharProps { bold: Some(false), ..Default::default() }), ..Default::default() };
 
     // 1. Inline ControlStart + inserted Ruby annotation (both on matched & inserted paragraphs).
     let make_sdt = |rp: CharProps| ContentControl { run_props: Some(rp), ..Default::default() };
     let mut orig1 = Document::from_text("Keep");
     if let Block::Para(p) = Arc::make_mut(&mut orig1.body[0]) {
-        p.insert_object(0, InlineObject::ControlStart { control: Box::new(make_sdt(CharProps { bold: Some(true), ..Default::default() })) }, &CharProps::default()).unwrap();
+        p.insert_object(
+            0,
+            InlineObject::ControlStart { control: Box::new(make_sdt(CharProps { bold: Some(true), ..Default::default() })) },
+            &CharProps::default(),
+        )
+        .unwrap();
         let end = p.len();
         p.insert_object(end, InlineObject::ControlEnd, &CharProps::default()).unwrap();
     }
@@ -5926,10 +5930,8 @@ fn compare_clears_foreign_revisions_in_controls_ruby_and_list_levels() {
     rev_list.revisions.push(prior_rev);
     {
         let num = Arc::make_mut(&mut rev_list.numbering);
-        let mut lvl = Level::default();
-        lvl.chr = foreign_chr.clone();
-        let mut ov_lvl = Level::default();
-        ov_lvl.chr = foreign_chr;
+        let lvl = Level { chr: foreign_chr.clone(), ..Default::default() };
+        let ov_lvl = Level { chr: foreign_chr, ..Default::default() };
         num.abstracts.push(AbstractNum { id: 0, levels: vec![lvl], ..Default::default() });
         num.nums.push(Num { id: 1, abstract_id: 0, level_overrides: vec![(0, ov_lvl)], ..Default::default() });
     }

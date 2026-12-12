@@ -5,8 +5,8 @@ use super::{
     para_block,
 };
 use crate::cmd::fmt_revisions::{
-    clean_matched_block_revisions, clean_matched_para_revisions, clean_revised_block_revisions, clear_controls_revisions,
-    clear_numbering_revisions, clear_object_revisions, clear_para_prop_revisions,
+    clean_matched_block_revisions, clean_matched_para_revisions, clean_revised_block_revisions, clear_controls_revisions, clear_numbering_revisions,
+    clear_object_revisions, clear_para_prop_revisions,
 };
 use wordcraft_doc::para::OBJ;
 
@@ -1459,13 +1459,7 @@ fn strip_row_props(r: &wordcraft_doc::props::RowProps) -> wordcraft_doc::props::
 
 /// Strip revision bookkeeping and structural merge fields from cell properties.
 fn strip_cell_props(c: &wordcraft_doc::props::CellProps) -> wordcraft_doc::props::CellProps {
-    wordcraft_doc::props::CellProps {
-        fmt_change: None,
-        merge_change: None,
-        span: 0,
-        vmerge: wordcraft_doc::props::VMerge::None,
-        ..c.clone()
-    }
+    wordcraft_doc::props::CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: wordcraft_doc::props::VMerge::None, ..c.clone() }
 }
 
 /// Build a formatting [`wordcraft_doc::props::PropChange`] when formatting tracking is active and

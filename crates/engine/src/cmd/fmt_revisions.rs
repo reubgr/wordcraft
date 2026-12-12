@@ -633,6 +633,7 @@ pub(crate) fn clean_revised_para_revisions(p: &mut Paragraph, rebind_del: Option
 ///   to `compare_del` and counted as a new Compare change.
 /// - Valid pending `ins` on `orig` (runs when `orig.text == p.text`, and mark) is preserved so
 ///   Reject All still removes it.
+///
 /// Returns whether Compare had to attribute at least one newly rebound deletion to `compare_del`.
 pub(crate) fn clean_matched_para_revisions(orig: &Paragraph, p: &mut Paragraph, orig_rev_len: usize, compare_del: u32) -> bool {
     let valid_orig = |rev: Option<u32>| rev.filter(|&r| (r as usize) < orig_rev_len);
@@ -946,10 +947,10 @@ pub(crate) fn clean_matched_block_revisions(orig: &Block, new: &mut Arc<Block>, 
             (Some(Block::Para(op)), Block::Para(_)) => {
                 let valid_orig_ins = op.mark.ins.is_some_and(|r| (r as usize) < orig_rev_len)
                     || op.runs.iter().any(|r| r.props.ins.is_some_and(|i| (i as usize) < orig_rev_len));
-                if block_has_revisions(n_arc) || valid_orig_ins {
-                    if let Block::Para(np) = Arc::make_mut(n_arc) {
-                        new_del_change |= clean_matched_para_revisions(op, np, orig_rev_len, compare_del);
-                    }
+                if (block_has_revisions(n_arc) || valid_orig_ins)
+                    && let Block::Para(np) = Arc::make_mut(n_arc)
+                {
+                    new_del_change |= clean_matched_para_revisions(op, np, orig_rev_len, compare_del);
                 }
             }
             (Some(Block::Table(ot)), Block::Table(nt)) => {
