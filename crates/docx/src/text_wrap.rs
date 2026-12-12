@@ -719,6 +719,7 @@ struct FlatPartState {
     binary_b64_len: u64,
     binary_trailing_eq: u64,
     got_data: bool,
+    first_payload_active: bool,
     pending_span: Option<PendingFlatSpan>,
 }
 
@@ -742,7 +743,9 @@ impl FlatPartState {
         // only the first `<pkg:binaryData>` span while still accounting for the full payload.
         if saw_non_ws && self.binary_data_start.is_none() {
             self.binary_repair_range = None;
-            self.pending_span = None;
+            if matches!(self.pending_span, Some(PendingFlatSpan::Binary { .. })) {
+                self.pending_span = None;
+            }
         }
     }
 
@@ -998,7 +1001,7 @@ fn record_flat_xml_accounting(
         && let Some(frag) = src.get(start..end_pos)
     {
         part_accounting.push(FlatPartAccounting::Xml {
-            range: Some(start..end_pos),
+            range: p.first_payload_active.then_some(start..end_pos),
             raw_len: frag.len() as u64,
             unpacked_len: flat_xml_unpacked_len(frag, outer_hoist_frames),
         });
@@ -1015,20 +1018,30 @@ fn finish_flat_data_end(
     rels_map: &mut HashMap<String, Vec<RelEntry>>,
 ) {
     let (popped_ns, popped_hoist) = popped;
-    if let Some(start) = p.xml_data_start.take()
-        && p.keep
-        && start <= end_pos
-        && let Some(frag) = src.get(start..end_pos)
-    {
-        if p.key.ends_with(".rels") {
-            if let Ok(root) = metadata_parse_options(pkg_limits.max_part).parse(frag) {
-                rels_map.insert(p.key.clone(), parse_rels_from_el(&root));
+    let first_payload = p.first_payload_active;
+    p.first_payload_active = false;
+    if let Some(start) = p.xml_data_start.take() {
+        if end_pos < start {
+            // Self-closing `<pkg:xmlData/>`: `craft_docx::flat` transitions the part to an empty
+            // `Data::Binary` that stays active until `</pkg:part>`.
+            p.binary_active = true;
+            return;
+        }
+        if first_payload
+            && p.keep
+            && let Some(frag) = src.get(start..end_pos)
+        {
+            if p.key.ends_with(".rels") {
+                if let Ok(root) = metadata_parse_options(pkg_limits.max_part).parse(frag) {
+                    rels_map.insert(p.key.clone(), parse_rels_from_el(&root));
+                }
+            } else if frag.len() as u64 <= pkg_limits.max_part && might_have_element_inside_text_tag_utf8(frag) {
+                p.pending_span =
+                    Some(PendingFlatSpan::Xml { range: start..end_pos, xml_data_ns: popped_ns, xml_data_hoist: popped_hoist, preserve_space });
             }
-        } else if frag.len() as u64 <= pkg_limits.max_part && might_have_element_inside_text_tag_utf8(frag) {
-            p.pending_span =
-                Some(PendingFlatSpan::Xml { range: start..end_pos, xml_data_ns: popped_ns, xml_data_hoist: popped_hoist, preserve_space });
         }
     } else if let Some(start) = p.binary_data_start.take()
+        && first_payload
         && start <= end_pos
         && let Some(frag) = src.get(start..end_pos)
     {
@@ -1106,18 +1119,26 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                                 binary_b64_len: 0,
                                 binary_trailing_eq: 0,
                                 got_data: false,
+                                first_payload_active: false,
                                 pending_span: None,
                             });
                         }
                     }
                     3 => {
+                        // Mirror `craft_docx::flat::unpack_within`: once a non-empty `pkg:xmlData`
+                        // ends, `p.data` is cleared so subsequent `pkg:xmlData`/`pkg:binaryData`
+                        // siblings in the same `pkg:part` are still charged before `store` drops
+                        // the duplicate name. Repair selection stays restricted to the first payload.
                         if let Some(p) = cur_part.as_mut()
-                            && !p.got_data
+                            && !p.binary_active
+                            && p.xml_data_start.is_none()
                         {
                             if is_pkg_name(&ns, &name, "xmlData") {
+                                p.first_payload_active = !p.got_data;
                                 p.got_data = true;
                                 p.xml_data_start = Some(span.end);
                             } else if is_pkg_name(&ns, &name, "binaryData") {
+                                p.first_payload_active = !p.got_data;
                                 p.got_data = true;
                                 p.binary_data_start = Some(span.end);
                                 p.binary_active = true;
@@ -1155,11 +1176,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                     if let Some(p) = cur_part.take() {
                         if p.binary_active {
                             let decoded_len = p.binary_decoded_len();
-                            part_accounting.push(FlatPartAccounting::Binary {
-                                range: p.binary_repair_range,
-                                b64_len: p.binary_b64_len,
-                                decoded_len,
-                            });
+                            part_accounting.push(FlatPartAccounting::Binary { range: p.binary_repair_range, b64_len: p.binary_b64_len, decoded_len });
                         }
                         if let Some(pending) = p.pending_span {
                             match pending {
@@ -1277,11 +1294,7 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
                 let decoded_len = fixed.len() as u64;
                 let encoded = base64::engine::general_purpose::STANDARD.encode(&fixed).into_bytes();
                 let b64_len = encoded.len() as u64;
-                replacements.push(FlatOpcReplacement {
-                    range,
-                    bytes: encoded,
-                    kind: FlatOpcReplacementKind::Binary { b64_len, decoded_len },
-                });
+                replacements.push(FlatOpcReplacement { range, bytes: encoded, kind: FlatOpcReplacementKind::Binary { b64_len, decoded_len } });
             }
         }
     }
@@ -4000,9 +4013,7 @@ mod tests {
             r#"<pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData><w:document><w:body><w:p><w:r><w:t>a<w:tab/>b</w:t></w:r></w:p></w:body></w:document></pkg:xmlData></pkg:part>"#,
         );
         for i in 0..n_parts {
-            flat.push_str(&format!(
-                r#"<pkg:part pkg:name="/p{i}.xml" pkg:contentType="application/xml"><pkg:xmlData><a/></pkg:xmlData></pkg:part>"#
-            ));
+            flat.push_str(&format!(r#"<pkg:part pkg:name="/p{i}.xml" pkg:contentType="application/xml"><pkg:xmlData><a/></pkg:xmlData></pkg:part>"#));
         }
         flat.push_str("</pkg:package>");
         let res = normalize_flat_opc(flat.as_bytes());
@@ -4022,10 +4033,9 @@ mod tests {
         assert!(root_tag_declared_ns_keys(item_frag.as_bytes()).is_empty());
         assert!(root_tag_declared_ns_keys(br#"<item xmlns:q="urn:a>b"/>"#).is_empty());
 
-        for part_tag in [
-            r#"<pkg:part pkg:name="/customXml/item.xml" pkg:contentType="application/xml">"#,
-            r#"<pkg:part pkg:contentType="application/xml">"#,
-        ] {
+        for part_tag in
+            [r#"<pkg:part pkg:name="/customXml/item.xml" pkg:contentType="application/xml">"#, r#"<pkg:part pkg:contentType="application/xml">"#]
+        {
             let flat = format!(
                 r#"<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}" xmlns:q="{ns_q}"><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData>{story}</pkg:xmlData></pkg:part>{part_tag}<pkg:xmlData>{item_frag}</pkg:xmlData></pkg:part></pkg:package>"#
             );
@@ -4105,6 +4115,58 @@ mod tests {
         assert!(
             normalize_flat_opc_with_limits(canonical.as_bytes(), PackageLimits { max_total: room1_cap, ..PackageLimits::DEFAULT }).is_some(),
             "canonical QQ== (4 chars) must still publish when room == 1"
+        );
+    }
+
+    #[test]
+    fn flat_opc_accounts_for_subsequent_xml_and_binary_siblings_in_same_part() {
+        let story = r#"<w:document><w:body><w:p><w:r><w:t>a<w:tab/>b</w:t></w:r></w:p></w:body></w:document>"#;
+        let w_hoisted = format!(r#" xmlns:w="{W_NS}""#).len();
+        let story_orig_u = story.len() + w_hoisted;
+
+        // 1. Unchanged part with two nonempty `pkg:xmlData` siblings: reader charges both.
+        let second_xml = format!("<pad>{}</pad>", "X".repeat(200));
+        let flat_two_xml = format!(
+            r#"<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}"><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData>{story}</pkg:xmlData></pkg:part><pkg:part pkg:name="/customXml/dup.xml" pkg:contentType="application/xml"><pkg:xmlData><a/></pkg:xmlData><pkg:xmlData>{second_xml}</pkg:xmlData></pkg:part></pkg:package>"#
+        );
+        let full = normalize_flat_opc(flat_two_xml.as_bytes()).expect("default limits repair");
+        let full_str = String::from_utf8(full).expect("utf8");
+        let s = full_str.find("<pkg:xmlData>").expect("s") + "<pkg:xmlData>".len();
+        let e = full_str.find("</pkg:xmlData>").expect("e");
+        let fixed_story_len = e - s;
+        let dup_both_u = (4 + w_hoisted) + (second_xml.len() + w_hoisted);
+        let orig_total = (story_orig_u + dup_both_u) as u64;
+        let repaired_total = (fixed_story_len + w_hoisted + dup_both_u) as u64;
+        assert!(repaired_total > orig_total);
+        assert!(
+            normalize_flat_opc_with_limits(flat_two_xml.as_bytes(), PackageLimits { max_total: orig_total, ..PackageLimits::DEFAULT }).is_none(),
+            "second nonempty pkg:xmlData sibling must be charged against max_total"
+        );
+        assert!(
+            normalize_flat_opc_with_limits(flat_two_xml.as_bytes(), PackageLimits { max_total: repaired_total, ..PackageLimits::DEFAULT }).is_some(),
+            "exact total including both pkg:xmlData siblings must publish"
+        );
+
+        // 2. Story part with a repairable first `pkg:xmlData` followed by a `pkg:binaryData`
+        // sibling: only the first payload is repaired, and the trailing binary sibling is still
+        // accounted for (and remains byte-for-byte untouched).
+        let trailing_bin_b64 = base64::engine::general_purpose::STANDARD.encode(vec![b'B'; 150]);
+        let flat_xml_then_bin = format!(
+            r#"<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}"><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData>{story}</pkg:xmlData><pkg:binaryData>{trailing_bin_b64}</pkg:binaryData></pkg:part></pkg:package>"#
+        );
+        let orig_xb = (story_orig_u + 150) as u64;
+        let repaired_xb = (fixed_story_len + w_hoisted + 150) as u64;
+        assert!(
+            normalize_flat_opc_with_limits(flat_xml_then_bin.as_bytes(), PackageLimits { max_total: orig_xb, ..PackageLimits::DEFAULT }).is_none(),
+            "trailing pkg:binaryData sibling after pkg:xmlData must be charged"
+        );
+        let repaired_out =
+            normalize_flat_opc_with_limits(flat_xml_then_bin.as_bytes(), PackageLimits { max_total: repaired_xb, ..PackageLimits::DEFAULT })
+                .expect("exact total including trailing pkg:binaryData sibling must publish");
+        let repaired_out_str = String::from_utf8(repaired_out).expect("utf8");
+        assert!(
+            repaired_out_str.contains(&format!("<pkg:binaryData>{trailing_bin_b64}</pkg:binaryData>")),
+            "trailing pkg:binaryData sibling must stay untouched"
         );
     }
 }
