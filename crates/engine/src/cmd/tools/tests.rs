@@ -5820,6 +5820,139 @@ fn compare_clears_foreign_para_history_before_list_adoption() {
     assert!(p.props.fmt_change.is_none());
 }
 
+/// Regression (#5570 item 7): foreign revisions inside content-control `run_props` (inline
+/// `ControlStart` and table/row/cell `ControlWrap`), inserted/matched `Ruby` annotations, and
+/// adopted list-level character formatting (`AbstractNum::levels` and `Num::level_overrides`)
+/// are cleared so they never bind to Compare's Insert revision or survive Accept/Reject All.
+#[test]
+fn compare_clears_foreign_revisions_in_controls_ruby_and_list_levels() {
+    use wordcraft_doc::numbering::{AbstractNum, Level, Num};
+    use wordcraft_doc::para::RubyAlign;
+    use wordcraft_doc::props::{NumRef, PropChange};
+    use wordcraft_doc::{ContentControl, ControlWrap};
+
+    let prior_rev = wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "RevisedPrior".into(),
+        date: "2020-01-01T00:00:00Z".into(),
+        date_utc: None,
+        move_name: None,
+    };
+    let foreign_chr = CharProps {
+        bold: Some(true),
+        fmt_change: PropChange::boxed(0, CharProps { bold: Some(false), ..Default::default() }),
+        ..Default::default()
+    };
+
+    // 1. Inline ControlStart + inserted Ruby annotation (both on matched & inserted paragraphs).
+    let make_sdt = |rp: CharProps| ContentControl { run_props: Some(rp), ..Default::default() };
+    let mut orig1 = Document::from_text("Keep");
+    if let Block::Para(p) = Arc::make_mut(&mut orig1.body[0]) {
+        p.insert_object(0, InlineObject::ControlStart { control: Box::new(make_sdt(CharProps { bold: Some(true), ..Default::default() })) }, &CharProps::default()).unwrap();
+        let end = p.len();
+        p.insert_object(end, InlineObject::ControlEnd, &CharProps::default()).unwrap();
+    }
+    let mut rev1 = Document::from_text("Keep\nInserted");
+    rev1.revisions.push(prior_rev.clone());
+    if let Block::Para(p) = Arc::make_mut(&mut rev1.body[0]) {
+        p.insert_object(0, InlineObject::ControlStart { control: Box::new(make_sdt(foreign_chr.clone())) }, &CharProps::default()).unwrap();
+        let end = p.len();
+        p.insert_object(end, InlineObject::ControlEnd, &CharProps::default()).unwrap();
+    }
+    if let Block::Para(p) = Arc::make_mut(&mut rev1.body[1]) {
+        let end = p.len();
+        p.insert_object(
+            end,
+            InlineObject::Ruby {
+                base: "漢字".into(),
+                ruby: "かんじ".into(),
+                align: RubyAlign::Center,
+                size: 6.0,
+                raise: 10.0,
+                base_size: 12.0,
+                lang: "ja-JP".into(),
+                props: Box::new(foreign_chr.clone()),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+    }
+
+    let (s1, r1) = compare_saved_json("sdt_and_ruby", orig1, &rev1, json!({"author": "Comparer"}));
+    assert_eq!(r1["changes"], 1, "only the inserted paragraph counts, not foreign SDT fmt_change: {r1}");
+    let matched_p = s1.doc.body[0].as_para().unwrap();
+    assert!(matched_p.objects.iter().any(|o| matches!(
+        o,
+        InlineObject::ControlStart { control } if control.run_props.as_ref().is_some_and(|rp| rp.fmt_change.is_none() && rp.bold == Some(true))
+    )));
+    let ins_p = s1.doc.body[1].as_para().unwrap();
+    assert!(ins_p.objects.iter().any(|o| matches!(
+        o,
+        InlineObject::Ruby { props, .. } if props.fmt_change.is_none() && props.bold == Some(true)
+    )));
+    let mut acc1 = Session::new(s1.doc.clone());
+    acc1.run("review.acceptAll", &json!({})).unwrap();
+    assert!(acc1.doc.revisions.is_empty(), "Accept All leaves zero surviving revisions (no foreign SDT/Ruby rev 0)");
+    let mut rej1 = Session::new(s1.doc.clone());
+    rej1.run("review.rejectAll", &json!({})).unwrap();
+    assert!(rej1.doc.revisions.is_empty(), "Reject All leaves zero surviving revisions");
+
+    // 2. Table/row/cell ControlWrap foreign run_props revisions.
+    let orig_t = table_doc(|t| {
+        let clean_wrap = ControlWrap { open: vec![make_sdt(CharProps { bold: Some(true), ..Default::default() })], close: 1 };
+        t.controls = clean_wrap.clone();
+        t.rows[0].controls = clean_wrap.clone();
+        t.rows[0].cells[0].controls = clean_wrap;
+    });
+    let mut rev_t = table_doc(|t| {
+        let dirty_wrap = ControlWrap { open: vec![make_sdt(foreign_chr.clone())], close: 1 };
+        t.controls = dirty_wrap.clone();
+        t.rows[0].controls = dirty_wrap.clone();
+        t.rows[0].cells[0].controls = dirty_wrap;
+    });
+    rev_t.revisions.push(prior_rev.clone());
+    let (mut s_t, r_t) = compare_saved_json("table_controls", orig_t, &rev_t, json!({"author": "Comparer"}));
+    assert_eq!(r_t["changes"], 0);
+    let tbl = s_t.doc.body[0].as_table().unwrap();
+    for wrap in [&tbl.controls, &tbl.rows[0].controls, &tbl.rows[0].cells[0].controls] {
+        assert!(wrap.open[0].run_props.as_ref().unwrap().fmt_change.is_none());
+    }
+    s_t.run("review.acceptAll", &json!({})).unwrap();
+    assert!(s_t.doc.revisions.is_empty());
+
+    // 3. Adopted list-level character formatting (AbstractNum::levels and Num::level_overrides).
+    let orig_list = Document::from_text("Keep");
+    let mut rev_list = Document::from_text("Keep\nListed");
+    rev_list.revisions.push(prior_rev);
+    {
+        let num = Arc::make_mut(&mut rev_list.numbering);
+        let mut lvl = Level::default();
+        lvl.chr = foreign_chr.clone();
+        let mut ov_lvl = Level::default();
+        ov_lvl.chr = foreign_chr;
+        num.abstracts.push(AbstractNum { id: 0, levels: vec![lvl], ..Default::default() });
+        num.nums.push(Num { id: 1, abstract_id: 0, level_overrides: vec![(0, ov_lvl)], ..Default::default() });
+    }
+    if let Block::Para(p) = Arc::make_mut(&mut rev_list.body[1]) {
+        p.props.numbering = Some(NumRef { num: 1, level: 0 });
+    }
+    let (mut s_list, _) = compare_saved_json("adopted_list_level_chr", orig_list, &rev_list, json!({"author": "Comparer"}));
+    for abs in &s_list.doc.numbering.abstracts {
+        for lvl in &abs.levels {
+            assert!(lvl.chr.fmt_change.is_none(), "adopted AbstractNum level chr fmt_change cleared");
+            assert_eq!(lvl.chr.bold, Some(true), "adopted AbstractNum level live chr bold preserved");
+        }
+    }
+    for num in &s_list.doc.numbering.nums {
+        for (_, lvl) in &num.level_overrides {
+            assert!(lvl.chr.fmt_change.is_none(), "adopted Num level_override chr fmt_change cleared");
+            assert_eq!(lvl.chr.bold, Some(true), "adopted Num level_override live chr bold preserved");
+        }
+    }
+    s_list.run("review.acceptAll", &json!({})).unwrap();
+    assert!(s_list.doc.revisions.is_empty(), "Accept All leaves zero surviving revisions from adopted numbering");
+}
+
 /// A pre-existing revised-side `run.ins = Some(0)` must not collide with Compare's own `Insert`
 /// revision at index 0 (`own_insert` check in `Recorder::para`) and suppress recording a real
 /// formatting difference on the same run.

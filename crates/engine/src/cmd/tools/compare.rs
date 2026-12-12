@@ -5,7 +5,8 @@ use super::{
     para_block,
 };
 use crate::cmd::fmt_revisions::{
-    clean_matched_block_revisions, clean_matched_para_revisions, clean_revised_block_revisions, clear_para_prop_revisions,
+    clean_matched_block_revisions, clean_matched_para_revisions, clean_revised_block_revisions, clear_controls_revisions,
+    clear_numbering_revisions, clear_object_revisions, clear_para_prop_revisions,
 };
 use wordcraft_doc::para::OBJ;
 
@@ -124,8 +125,10 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         }
         std::mem::take(&mut revised.body)
     };
-    // Clear foreign paragraph-property revision snapshots before list adoption so `adopt_lists`
-    // sees only live numbering references, not discarded foreign `w:pPrChange` history.
+    // Clear foreign paragraph-property revision snapshots, inline object/control revisions, and
+    // list-level character revisions before list adoption so `adopt_lists` sees only clean live
+    // definitions and numbering references.
+    clear_numbering_revisions(&mut revised.numbering);
     for b in &mut new {
         clear_para_prop_revisions(b);
     }
@@ -328,6 +331,9 @@ fn strip_block_revisions(b: &mut Block) {
                 if let Some(sect) = p.section.as_deref_mut() {
                     changed |= sect.fmt_change.take().is_some();
                 }
+                for obj in &mut p.objects {
+                    changed |= clear_object_revisions(obj);
+                }
                 if changed {
                     p.normalize();
                     p.touch();
@@ -335,14 +341,17 @@ fn strip_block_revisions(b: &mut Block) {
             }
             Block::Table(t) => {
                 t.props.fmt_change = None;
+                clear_controls_revisions(&mut t.controls);
                 for row in &mut t.rows {
                     row.props.fmt_change = None;
                     if let Some(ex) = row.props.exceptions.as_deref_mut() {
                         ex.fmt_change = None;
                     }
+                    clear_controls_revisions(&mut row.controls);
                     for cell in &mut row.cells {
                         cell.props.fmt_change = None;
                         cell.props.merge_change = None;
+                        clear_controls_revisions(&mut cell.controls);
                         stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                     }
                 }
@@ -1507,16 +1516,19 @@ fn diff_table(
 ) -> wordcraft_doc::table::Table {
     let mut t = b.clone();
     t.props = strip_table_props(&t.props);
+    clear_controls_revisions(&mut t.controls);
     t.props.fmt_change = record_prop_change(doc, ctx, strip_table_props(&a.props), &t.props);
     for (ra, rb) in a.rows.iter().zip(&mut t.rows) {
         rb.props.fmt_change = None;
         if let Some(ex) = rb.props.exceptions.as_deref_mut() {
             ex.fmt_change = None;
         }
+        clear_controls_revisions(&mut rb.controls);
         rb.props.fmt_change = record_prop_change(doc, ctx, strip_row_props(&ra.props), &strip_row_props(&rb.props));
         for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
             cb.props.fmt_change = None;
             cb.props.merge_change = None;
+            clear_controls_revisions(&mut cb.controls);
             cb.props.fmt_change = record_cell_change(doc, ctx, &ca.props, &cb.props);
             if ca.blocks != cb.blocks {
                 cb.blocks = diff_blocks(doc, &ca.blocks, &cb.blocks, ctx, depth + 1);
@@ -2092,15 +2104,20 @@ fn output_props(side: &mut SideProps<'_>, t: Option<&Tok<'_>>, fallback: &CharPr
     t.map(|t| side.props_of(t)).unwrap_or_else(|| fallback.clone())
 }
 
-/// Add a token at the end of `p` with `props`.
-fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
+/// Add a token at the end of `p` with `props`. When `clean_obj` is true (tokens cloned from the
+/// revised side), any foreign revision metadata inside `Ruby` or `ControlStart` objects is cleared.
+fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps, clean_obj: bool) {
     let at = p.len();
     match t {
         Some(Tok::Text(t, _)) => {
             let _ = p.insert_text(at, t, props);
         }
         Some(Tok::Obj(o, _)) => {
-            let _ = p.insert_object(at, (*o).clone(), props);
+            let mut obj = (*o).clone();
+            if clean_obj {
+                clear_object_revisions(&mut obj);
+            }
+            let _ = p.insert_object(at, obj, props);
         }
         None => {}
     }
@@ -2195,18 +2212,18 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                     p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
                     p_b
                 };
-                put(&mut p, tb.get(j), &props);
+                put(&mut p, tb.get(j), &props, true);
                 i += 1;
                 j += 1;
             }
             Op::Del => {
                 let props = output_props(&mut a_props, ta.get(i), &fallback);
-                put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
+                put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props }, false);
                 i += 1;
             }
             Op::Ins => {
                 let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
-                put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
+                put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props }, true);
                 j += 1;
             }
         }

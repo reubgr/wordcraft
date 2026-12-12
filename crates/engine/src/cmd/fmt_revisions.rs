@@ -13,12 +13,13 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use wordcraft_doc::numbering::Numbering;
 use wordcraft_doc::props::VMerge;
 use wordcraft_doc::props::{CellProps, CharProps, NumRef, ParaProps, PropChange, RowProps, TableProps};
 use wordcraft_doc::section::SectionProps;
 use wordcraft_doc::styles::{Style, StyleSheet};
 use wordcraft_doc::table::{Cell, Row, Table};
-use wordcraft_doc::{Block, Blocks, Document, Paragraph, Path, Revision, RevisionKind, StoryRef};
+use wordcraft_doc::{Block, Blocks, ControlWrap, Document, InlineObject, Paragraph, Path, Revision, RevisionKind, StoryRef};
 
 use crate::Session;
 
@@ -422,17 +423,136 @@ pub(crate) fn record_para_props(s: &mut Session, story: StoryRef, path: &Path, b
     Ok(())
 }
 
+/// Whether a `CharProps` carries any tracked revision metadata (`ins`, `del`, or `fmt_change`).
+fn char_has_revisions(c: &CharProps) -> bool {
+    c.ins.is_some() || c.del.is_some() || c.fmt_change.is_some()
+}
+
+/// Clears tracked revision metadata (`ins`, `del`, `fmt_change`) from `c`, returning whether any
+/// was present.
+fn clear_char_revisions(c: &mut CharProps) -> bool {
+    let changed = char_has_revisions(c);
+    if changed {
+        c.ins = None;
+        c.del = None;
+        c.fmt_change = None;
+    }
+    changed
+}
+
+fn leaf_object_has_revisions(obj: &InlineObject) -> bool {
+    match obj {
+        InlineObject::Ruby { props, .. } => char_has_revisions(props),
+        InlineObject::ControlStart { control } => control.run_props.as_ref().is_some_and(char_has_revisions),
+        _ => false,
+    }
+}
+
+fn object_has_revisions(obj: &InlineObject) -> bool {
+    let InlineObject::Group { children, .. } = obj else {
+        return leaf_object_has_revisions(obj);
+    };
+    let mut stack = vec![children.as_slice()];
+    while let Some(cur) = stack.pop() {
+        for ch in cur {
+            match &ch.obj {
+                InlineObject::Group { children: inner, .. } => {
+                    if !inner.is_empty() {
+                        stack.push(inner.as_slice());
+                    }
+                }
+                other => {
+                    if leaf_object_has_revisions(other) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn clear_leaf_object_revisions(obj: &mut InlineObject) -> bool {
+    match obj {
+        InlineObject::Ruby { props, .. } => clear_char_revisions(props),
+        InlineObject::ControlStart { control } => control.run_props.as_mut().is_some_and(clear_char_revisions),
+        _ => false,
+    }
+}
+
+/// Clears foreign revision metadata from inline objects (`Ruby::props` and
+/// `ControlStart::control.run_props`), walking nested `Group` children iteratively.
+pub(crate) fn clear_object_revisions(obj: &mut InlineObject) -> bool {
+    let InlineObject::Group { children, .. } = obj else {
+        return clear_leaf_object_revisions(obj);
+    };
+    let mut changed = false;
+    let mut stack = vec![children.as_mut_slice()];
+    while let Some(cur) = stack.pop() {
+        for ch in cur {
+            match &mut ch.obj {
+                InlineObject::Group { children: inner, .. } => {
+                    if !inner.is_empty() {
+                        stack.push(inner.as_mut_slice());
+                    }
+                }
+                other => changed |= clear_leaf_object_revisions(other),
+            }
+        }
+    }
+    changed
+}
+
+fn controls_have_revisions(wrap: &ControlWrap) -> bool {
+    wrap.open.iter().any(|c| c.run_props.as_ref().is_some_and(char_has_revisions))
+}
+
+/// Clears foreign revision metadata from content-control `run_props` wrapped around a table, row,
+/// or cell.
+pub(crate) fn clear_controls_revisions(wrap: &mut ControlWrap) -> bool {
+    let mut changed = false;
+    for c in &mut wrap.open {
+        if let Some(rp) = &mut c.run_props {
+            changed |= clear_char_revisions(rp);
+        }
+    }
+    changed
+}
+
+/// Clears foreign revision metadata from list-level character formatting (`AbstractNum::levels` and
+/// `Num::level_overrides`) in a revised document's numbering table before list adoption.
+pub(crate) fn clear_numbering_revisions(numbering: &mut Arc<Numbering>) {
+    let needs = numbering.abstracts.iter().any(|a| a.levels.iter().any(|l| char_has_revisions(&l.chr)))
+        || numbering.nums.iter().any(|n| n.level_overrides.iter().any(|(_, l)| char_has_revisions(&l.chr)));
+    if !needs {
+        return;
+    }
+    let numbering = Arc::make_mut(numbering);
+    for abs in &mut numbering.abstracts {
+        for lvl in &mut abs.levels {
+            clear_char_revisions(&mut lvl.chr);
+        }
+    }
+    for num in &mut numbering.nums {
+        for (_, lvl) in &mut num.level_overrides {
+            clear_char_revisions(&mut lvl.chr);
+        }
+    }
+}
+
 /// Whether `p` carries any tracked formatting/numbering revision metadata (`fmt_change` or
-/// `num_change`, excluding text `ins`/`del`).
+/// `num_change`, plus foreign inline object revisions, excluding text `ins`/`del`).
 fn para_has_fmt_revisions(p: &Paragraph) -> bool {
     p.runs.iter().any(|r| r.props.fmt_change.is_some())
         || p.mark.fmt_change.is_some()
         || p.props.fmt_change.is_some()
         || p.props.num_change.is_some()
         || p.section.as_deref().is_some_and(|s| s.fmt_change.is_some())
+        || p.objects.iter().any(object_has_revisions)
 }
 
-/// Clears tracked formatting/numbering revision metadata from `p` without touching text `ins`/`del`.
+/// Clears tracked formatting/numbering revision metadata (and foreign inline object revisions)
+/// from `p` without touching text `ins`/`del`.
 fn clear_para_fmt_revisions(p: &mut Paragraph) {
     if !para_has_fmt_revisions(p) {
         return;
@@ -446,12 +566,15 @@ fn clear_para_fmt_revisions(p: &mut Paragraph) {
     if let Some(sect) = p.section.as_deref_mut() {
         sect.fmt_change = None;
     }
+    for obj in &mut p.objects {
+        clear_object_revisions(obj);
+    }
     p.normalize();
     p.touch();
 }
 
 /// Whether `p` carries any tracked revision metadata (run or paragraph-mark `ins`/`del`/`fmt_change`,
-/// paragraph `fmt_change`/`num_change`, or embedded section `fmt_change`).
+/// paragraph `fmt_change`/`num_change`, embedded section `fmt_change`, or inline object revisions).
 fn para_has_revisions(p: &Paragraph) -> bool {
     p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some() || r.props.fmt_change.is_some())
         || p.mark.ins.is_some()
@@ -460,13 +583,15 @@ fn para_has_revisions(p: &Paragraph) -> bool {
         || p.props.fmt_change.is_some()
         || p.props.num_change.is_some()
         || p.section.as_deref().is_some_and(|s| s.fmt_change.is_some())
+        || p.objects.iter().any(object_has_revisions)
 }
 
 /// Cleans foreign tracked revision metadata from a revised paragraph `p`. Foreign `ins`,
-/// `fmt_change`, `num_change`, and embedded-section `fmt_change` are cleared. When `rebind_del` is
-/// `Some(del_rev)`, any pending run or paragraph-mark deletion is rebound to `del_rev` so Accept All
-/// still deletes it (never silently promoting deleted text to live content); when `None`, deletions
-/// are stripped too. Returns whether any deletion was rebound.
+/// `fmt_change`, `num_change`, embedded-section `fmt_change`, and inline object (`Ruby` /
+/// `ControlStart`) revisions are cleared. When `rebind_del` is `Some(del_rev)`, any pending run or
+/// paragraph-mark deletion is rebound to `del_rev` so Accept All still deletes it (never silently
+/// promoting deleted text to live content); when `None`, deletions are stripped too. Returns
+/// whether any deletion was rebound.
 pub(crate) fn clean_revised_para_revisions(p: &mut Paragraph, rebind_del: Option<u32>) -> bool {
     if !para_has_revisions(p) {
         return false;
@@ -490,6 +615,9 @@ pub(crate) fn clean_revised_para_revisions(p: &mut Paragraph, rebind_del: Option
     p.props.num_change = None;
     if let Some(sect) = p.section.as_deref_mut() {
         sect.fmt_change = None;
+    }
+    for obj in &mut p.objects {
+        clear_object_revisions(obj);
     }
     p.normalize();
     p.touch();
@@ -587,23 +715,33 @@ pub(crate) fn clean_matched_para_revisions(orig: &Paragraph, p: &mut Paragraph, 
 }
 
 /// Clears foreign paragraph-property revision snapshots (`p.props.fmt_change` and
-/// `p.props.num_change`) across `b` (including inside nested tables at any depth) without altering
-/// live properties, text `ins`/`del`, or table-family revisions. Called before list adoption so
-/// discarded foreign `w:pPrChange` numbering snapshots cannot reserve an equivalent original list
-/// ahead of a paragraph's live list.
+/// `p.props.num_change`), inline object (`Ruby` / `ControlStart`) revisions, and table/row/cell
+/// content-control `run_props` revisions across `b` (including inside nested tables at any depth)
+/// without altering live properties, text `ins`/`del`, or table-family `fmt_change` records.
+/// Called before list adoption and diffing so discarded foreign metadata cannot skew list
+/// adoption, object equality, or table-cell matching.
 pub(crate) fn clear_para_prop_revisions(b: &mut Arc<Block>) {
     fn has_any(b: &Block) -> bool {
         let mut stack = vec![b];
         while let Some(cur) = stack.pop() {
             match cur {
                 Block::Para(p) => {
-                    if p.props.fmt_change.is_some() || p.props.num_change.is_some() {
+                    if p.props.fmt_change.is_some() || p.props.num_change.is_some() || p.objects.iter().any(object_has_revisions) {
                         return true;
                     }
                 }
                 Block::Table(t) => {
+                    if controls_have_revisions(&t.controls) {
+                        return true;
+                    }
                     for row in &t.rows {
+                        if controls_have_revisions(&row.controls) {
+                            return true;
+                        }
                         for cell in &row.cells {
+                            if controls_have_revisions(&cell.controls) {
+                                return true;
+                            }
                             for cb in &cell.blocks {
                                 stack.push(cb);
                             }
@@ -621,13 +759,20 @@ pub(crate) fn clear_para_prop_revisions(b: &mut Arc<Block>) {
     while let Some(cur) = stack.pop() {
         match cur {
             Block::Para(p) => {
-                if p.props.fmt_change.take().is_some() || p.props.num_change.take().is_some() {
+                let mut changed = p.props.fmt_change.take().is_some() | p.props.num_change.take().is_some();
+                for obj in &mut p.objects {
+                    changed |= clear_object_revisions(obj);
+                }
+                if changed {
                     p.touch();
                 }
             }
             Block::Table(t) => {
+                clear_controls_revisions(&mut t.controls);
                 for row in &mut t.rows {
+                    clear_controls_revisions(&mut row.controls);
                     for cell in &mut row.cells {
+                        clear_controls_revisions(&mut cell.controls);
                         for cb in &mut cell.blocks {
                             if has_any(cb) {
                                 stack.push(Arc::make_mut(cb));
@@ -652,15 +797,18 @@ fn block_has_revisions(b: &Block) -> bool {
                 }
             }
             Block::Table(t) => {
-                if t.props.fmt_change.is_some() {
+                if t.props.fmt_change.is_some() || controls_have_revisions(&t.controls) {
                     return true;
                 }
                 for row in &t.rows {
-                    if row.props.fmt_change.is_some() || row.props.exceptions.as_deref().is_some_and(|e| e.fmt_change.is_some()) {
+                    if row.props.fmt_change.is_some()
+                        || row.props.exceptions.as_deref().is_some_and(|e| e.fmt_change.is_some())
+                        || controls_have_revisions(&row.controls)
+                    {
                         return true;
                     }
                     for cell in &row.cells {
-                        if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() {
+                        if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() || controls_have_revisions(&cell.controls) {
                             return true;
                         }
                         for cb in &cell.blocks {
@@ -686,15 +834,18 @@ fn block_has_fmt_revisions(b: &Block) -> bool {
                 }
             }
             Block::Table(t) => {
-                if t.props.fmt_change.is_some() {
+                if t.props.fmt_change.is_some() || controls_have_revisions(&t.controls) {
                     return true;
                 }
                 for row in &t.rows {
-                    if row.props.fmt_change.is_some() || row.props.exceptions.as_deref().is_some_and(|e| e.fmt_change.is_some()) {
+                    if row.props.fmt_change.is_some()
+                        || row.props.exceptions.as_deref().is_some_and(|e| e.fmt_change.is_some())
+                        || controls_have_revisions(&row.controls)
+                    {
                         return true;
                     }
                     for cell in &row.cells {
-                        if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() {
+                        if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() || controls_have_revisions(&cell.controls) {
                             return true;
                         }
                         for cb in &cell.blocks {
@@ -720,14 +871,17 @@ fn clear_block_fmt_revisions(b: &mut Arc<Block>) {
             Block::Para(p) => clear_para_fmt_revisions(p),
             Block::Table(t) => {
                 t.props.fmt_change = None;
+                clear_controls_revisions(&mut t.controls);
                 for row in &mut t.rows {
                     row.props.fmt_change = None;
                     if let Some(ex) = row.props.exceptions.as_deref_mut() {
                         ex.fmt_change = None;
                     }
+                    clear_controls_revisions(&mut row.controls);
                     for cell in &mut row.cells {
                         cell.props.fmt_change = None;
                         cell.props.merge_change = None;
+                        clear_controls_revisions(&mut cell.controls);
                         for cb in &mut cell.blocks {
                             if block_has_fmt_revisions(cb) {
                                 stack.push(Arc::make_mut(cb));
@@ -741,9 +895,10 @@ fn clear_block_fmt_revisions(b: &mut Arc<Block>) {
 }
 
 /// Cleans every foreign tracked revision record in `b` (paragraphs, runs, marks, embedded sections,
-/// tables, rows including per-row `exceptions`, cells, and nested blocks at any depth). When
-/// `rebind_del` is `Some(del_rev)`, pending paragraph run/mark deletions are rebound to `del_rev`
-/// instead of being silently promoted to live content. Returns whether any deletion was rebound.
+/// inline objects, tables, rows including per-row `exceptions`, cells, content controls, and
+/// nested blocks at any depth). When `rebind_del` is `Some(del_rev)`, pending paragraph run/mark
+/// deletions are rebound to `del_rev` instead of being silently promoted to live content. Returns
+/// whether any deletion was rebound.
 pub(crate) fn clean_revised_block_revisions(b: &mut Arc<Block>, rebind_del: Option<u32>) -> bool {
     if !block_has_revisions(b) {
         return false;
@@ -755,14 +910,17 @@ pub(crate) fn clean_revised_block_revisions(b: &mut Arc<Block>, rebind_del: Opti
             Block::Para(p) => rebound_del |= clean_revised_para_revisions(p, rebind_del),
             Block::Table(t) => {
                 t.props.fmt_change = None;
+                clear_controls_revisions(&mut t.controls);
                 for row in &mut t.rows {
                     row.props.fmt_change = None;
                     if let Some(ex) = row.props.exceptions.as_deref_mut() {
                         ex.fmt_change = None;
                     }
+                    clear_controls_revisions(&mut row.controls);
                     for cell in &mut row.cells {
                         cell.props.fmt_change = None;
                         cell.props.merge_change = None;
+                        clear_controls_revisions(&mut cell.controls);
                         for cb in &mut cell.blocks {
                             if block_has_revisions(cb) {
                                 stack.push(Arc::make_mut(cb));
@@ -796,10 +954,14 @@ pub(crate) fn clean_matched_block_revisions(orig: &Block, new: &mut Arc<Block>, 
             }
             (Some(Block::Table(ot)), Block::Table(nt)) => {
                 let needs_self = nt.props.fmt_change.is_some()
+                    || controls_have_revisions(&nt.controls)
                     || nt.rows.iter().any(|r| {
                         r.props.fmt_change.is_some()
                             || r.props.exceptions.as_deref().is_some_and(|e| e.fmt_change.is_some())
-                            || r.cells.iter().any(|c| c.props.fmt_change.is_some() || c.props.merge_change.is_some())
+                            || controls_have_revisions(&r.controls)
+                            || r.cells
+                                .iter()
+                                .any(|c| c.props.fmt_change.is_some() || c.props.merge_change.is_some() || controls_have_revisions(&c.controls))
                     });
                 let needs_descend = block_has_revisions(n_arc) || o_opt.is_some_and(block_has_revisions);
                 if !needs_self && !needs_descend {
@@ -807,17 +969,20 @@ pub(crate) fn clean_matched_block_revisions(orig: &Block, new: &mut Arc<Block>, 
                 }
                 let Block::Table(nt) = Arc::make_mut(n_arc) else { continue };
                 nt.props.fmt_change = None;
+                clear_controls_revisions(&mut nt.controls);
                 let same_rows = ot.rows.len() == nt.rows.len();
                 for (r_idx, row) in nt.rows.iter_mut().enumerate() {
                     row.props.fmt_change = None;
                     if let Some(ex) = row.props.exceptions.as_deref_mut() {
                         ex.fmt_change = None;
                     }
+                    clear_controls_revisions(&mut row.controls);
                     let o_row = same_rows.then(|| ot.rows.get(r_idx)).flatten();
                     let same_cells = o_row.is_some_and(|or| or.cells.len() == row.cells.len());
                     for (c_idx, cell) in row.cells.iter_mut().enumerate() {
                         cell.props.fmt_change = None;
                         cell.props.merge_change = None;
+                        clear_controls_revisions(&mut cell.controls);
                         let o_cell = same_cells.then(|| o_row.and_then(|or| or.cells.get(c_idx))).flatten();
                         let same_blocks = o_cell.is_some_and(|oc| oc.blocks.len() == cell.blocks.len());
                         for (b_idx, cb) in cell.blocks.iter_mut().enumerate() {
