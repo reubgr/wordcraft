@@ -4,7 +4,7 @@ use super::{
     Arc, Block, CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, RevisionKind, Selection, Session, StoryRef, Value, json, p,
     para_block,
 };
-use crate::cmd::fmt_revisions::{MAX_DEPTH, clean_matched_block_revisions, clean_matched_para_revisions, clean_revised_block_revisions};
+use crate::cmd::fmt_revisions::{clean_matched_block_revisions, clean_matched_para_revisions, clean_revised_block_revisions};
 use wordcraft_doc::para::OBJ;
 
 /// Compare and Combine take the same settings.
@@ -439,13 +439,16 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     } else {
                         let mut p = pb.clone();
                         let del_changed = clean_matched_para_revisions(pa, &mut p, ctx.ins as usize, ctx.del);
-                        let mut fmt_changed = false;
-                        if ctx.opts.formatting && pa.text == pb.text {
-                            let baseline = p.clone();
-                            let before = doc.revisions.len();
-                            crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
-                            fmt_changed = doc.revisions.len() > before || para_changed_ignoring_refs(&p, &baseline);
-                        }
+                        let fmt_changed = ctx.opts.formatting
+                            && pa.text == pb.text
+                            && crate::cmd::fmt_revisions::compare_formatting_in(
+                                pa,
+                                &mut p,
+                                &mut doc.revisions,
+                                ctx.ins as usize,
+                                ctx.author,
+                                ctx.date,
+                            );
                         if del_changed || fmt_changed {
                             ctx.changes = ctx.changes.saturating_add(1);
                         }
@@ -1370,13 +1373,8 @@ fn diff_matched_table(
             // own changes are tracked on the kept revised table.
             let mut t = (*bb).clone();
             let del_changed = clean_matched_block_revisions(ab, &mut t, ctx.ins as usize, ctx.del);
-            let mut fmt_changed = false;
-            if ctx.opts.formatting {
-                let baseline = t.clone();
-                let before = doc.revisions.len();
-                crate::cmd::fmt_revisions::compare_block(ab, &mut t, depth, &mut doc.revisions, ctx.author, ctx.date);
-                fmt_changed = doc.revisions.len() > before || block_changed_ignoring_refs(&t, &baseline, depth);
-            }
+            let fmt_changed = ctx.opts.formatting
+                && crate::cmd::fmt_revisions::compare_block_in(ab, &mut t, depth, &mut doc.revisions, ctx.ins as usize, ctx.author, ctx.date);
             if del_changed || fmt_changed {
                 ctx.changes = ctx.changes.saturating_add(1);
             }
@@ -1947,64 +1945,6 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
         return note_ref_positions(a, opts) == note_ref_positions(b, opts);
     }
     true
-}
-
-/// A paragraph with its embedded section's header/footer references cleared. Compare restores
-/// those to the original's (`Recorder::para`, the compare entry points), so they are content, not
-/// a formatting change: judging whether an adoption did anything must ignore them.
-fn para_without_section_refs(p: &Paragraph) -> Paragraph {
-    let mut p = p.clone();
-    if let Some(s) = p.section.as_deref_mut() {
-        s.headers = Default::default();
-        s.footers = Default::default();
-    }
-    p
-}
-
-/// Whether `after` differs from `before` in anything but a restored embedded-section reference;
-/// without a section on either side (the common case) it compares directly, no clone.
-fn para_changed_ignoring_refs(after: &Paragraph, before: &Paragraph) -> bool {
-    if after.section.is_none() && before.section.is_none() {
-        after != before
-    } else {
-        para_without_section_refs(after) != para_without_section_refs(before)
-    }
-}
-
-/// Whether a block holds an embedded section anywhere (in a table's cells' paragraphs).
-fn block_has_section(b: &Block, depth: usize) -> bool {
-    match b {
-        Block::Para(p) => p.section.is_some(),
-        Block::Table(t) if depth < MAX_DEPTH => {
-            t.rows.iter().flat_map(|r| r.cells.iter()).flat_map(|c| c.blocks.iter()).any(|x| block_has_section(x, depth + 1))
-        }
-        _ => false,
-    }
-}
-
-/// As [`para_without_section_refs`], for a block (recursing into a table's cells).
-fn block_without_section_refs(b: &Block, depth: usize) -> Block {
-    match b {
-        Block::Para(p) => Block::Para(para_without_section_refs(p)),
-        Block::Table(t) if depth < MAX_DEPTH => {
-            let mut t = t.clone();
-            for c in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
-                c.blocks = c.blocks.iter().map(|x| Arc::new(block_without_section_refs(x, depth + 1))).collect();
-            }
-            Block::Table(t)
-        }
-        _ => b.clone(),
-    }
-}
-
-/// Whether `after` differs from `before` in anything but restored embedded-section references;
-/// without a section anywhere (the common case) it compares directly, no clone.
-fn block_changed_ignoring_refs(after: &Block, before: &Block, depth: usize) -> bool {
-    if !block_has_section(after, depth) && !block_has_section(before, depth) {
-        after != before
-    } else {
-        block_without_section_refs(after, depth) != block_without_section_refs(before, depth)
-    }
 }
 
 /// Words with the spaces after them ("The ", "cat "), or single characters, and the objects

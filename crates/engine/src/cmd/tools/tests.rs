@@ -5454,6 +5454,128 @@ fn compare_matched_revised_deletions_preserve_endpoint_equivalence() {
     assert_eq!(cmp_rej_tbl.doc.plain_text(StoryRef::Body), direct_rej_tbl.doc.plain_text(StoryRef::Body));
 }
 
+/// Endpoint equivalence (#5570 item 2): when live formatting matches on a matched paragraph and
+/// only the original carries valid pending formatting revisions (run props, paragraph mark,
+/// paragraph props, embedded section, top-level or inside a table cell with or without an
+/// unrelated neighbouring cell picture change), Compare preserves those valid original records so
+/// Compare -> Reject All equals direct Reject All on `original` and Compare -> Accept All equals
+/// direct Accept All on `revised`, while reporting zero new changes.
+#[test]
+fn compare_matched_paragraph_preserves_valid_original_pending_formatting() {
+    use wordcraft_doc::props::{Align, CellPicture, CellProps, ParaProps, PropChange};
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::table::{Cell, Row, Table};
+
+    let orig_rev = wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "OrigPrior".into(),
+        date: "2020-01-01T00:00:00Z".into(),
+        date_utc: None,
+        move_name: None,
+    };
+
+    // 1. Top-level matched paragraph: run props, mark, paragraph props, and embedded section all
+    //    match live between original and revised; only original carries valid pending fmt_change.
+    let make_para = |with_orig_fmt: bool| -> Paragraph {
+        let mut p = Paragraph::with_text("x", CharProps { bold: Some(true), ..Default::default() });
+        p.mark.italic = Some(true);
+        p.props.align = Some(Align::Center);
+        p.section = Some(Box::new(SectionProps { landscape: true, ..Default::default() }));
+        if with_orig_fmt {
+            p.runs[0].props.fmt_change = PropChange::boxed(0, CharProps::default());
+            p.mark.fmt_change = PropChange::boxed(0, CharProps::default());
+            p.props.fmt_change = PropChange::boxed(0, ParaProps::default());
+            if let Some(sec) = p.section.as_deref_mut() {
+                sec.fmt_change = PropChange::boxed(0, SectionProps { landscape: false, ..Default::default() });
+            }
+        }
+        p
+    };
+    let mut orig = Document::from_text("x");
+    orig.body = vec![para_block(make_para(true)), para_block(Paragraph::with_text("tail", CharProps::default()))];
+    orig.revisions.push(orig_rev.clone());
+    let mut rev = Document::from_text("x");
+    rev.body = vec![para_block(make_para(false)), para_block(Paragraph::with_text("tail", CharProps::default()))];
+
+    let mut direct_rej = Session::new(orig.clone());
+    direct_rej.run("review.rejectAll", &json!({})).unwrap();
+    let mut direct_acc = Session::new(rev.clone());
+    direct_acc.run("review.acceptAll", &json!({})).unwrap();
+
+    let (s, r) = compare_saved_json("orig_pending_para", orig, &rev, json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "matching live props with valid original pending fmt_change is zero changes: {r}");
+    let p = s.doc.body[0].as_para().unwrap();
+    for (label, ch_rev) in [
+        ("run", p.runs[0].props.fmt_change.as_ref().map(|c| c.rev)),
+        ("mark", p.mark.fmt_change.as_ref().map(|c| c.rev)),
+        ("props", p.props.fmt_change.as_ref().map(|c| c.rev)),
+        ("section", p.section.as_deref().and_then(|sec| sec.fmt_change.as_ref()).map(|c| c.rev)),
+    ] {
+        let rev_idx = ch_rev.unwrap_or_else(|| panic!("{label}: original valid pending fmt_change must survive"));
+        assert_eq!(s.doc.revisions.get(rev_idx as usize).map(|r| r.author.as_str()), Some("OrigPrior"), "{label}: author preserved");
+    }
+
+    let mut cmp_rej = Session::new(s.doc.clone());
+    cmp_rej.run("review.rejectAll", &json!({})).unwrap();
+    let d_rej_p = direct_rej.doc.body[0].as_para().unwrap();
+    let c_rej_p = cmp_rej.doc.body[0].as_para().unwrap();
+    assert_eq!(c_rej_p.runs[0].props.bold, d_rej_p.runs[0].props.bold);
+    assert_eq!(c_rej_p.mark.italic, d_rej_p.mark.italic);
+    assert_eq!(c_rej_p.props.align, d_rej_p.props.align);
+    assert_eq!(c_rej_p.section.as_deref().map(|x| x.landscape), d_rej_p.section.as_deref().map(|x| x.landscape));
+
+    let mut cmp_acc = Session::new(s.doc.clone());
+    cmp_acc.run("review.acceptAll", &json!({})).unwrap();
+    let d_acc_p = direct_acc.doc.body[0].as_para().unwrap();
+    let c_acc_p = cmp_acc.doc.body[0].as_para().unwrap();
+    assert_eq!(c_acc_p.runs[0].props.bold, d_acc_p.runs[0].props.bold);
+    assert_eq!(c_acc_p.mark.italic, d_acc_p.mark.italic);
+    assert_eq!(c_acc_p.props.align, d_acc_p.props.align);
+    assert_eq!(c_acc_p.section.as_deref().map(|x| x.landscape), d_acc_p.section.as_deref().map(|x| x.landscape));
+
+    // 2. Table variant: cell[0][1] carries a paragraph with valid original pending bold revision;
+    //    result for cell[0][1] must be identical whether cell[0][0]'s picture is unchanged
+    //    (`compare_block`) or changed (`diff_table`).
+    let make_tbl_doc = |pic: &[u8], with_pending: bool| -> Document {
+        let mut d = Document::from_text("x");
+        let media = d.add_media(pic.to_vec(), "png");
+        let mut c0 = Cell::with_text("Pic");
+        c0.props.picture = Some(Box::new(CellPicture { media, size: [10.0, 10.0], ..Default::default() }));
+        let mut p = Paragraph::with_text("x", CharProps { bold: Some(true), ..Default::default() });
+        if with_pending {
+            p.runs[0].props.fmt_change = PropChange::boxed(0, CharProps::default());
+            d.revisions.push(orig_rev.clone());
+        }
+        let c1 = Cell { props: CellProps { span: 1, ..Default::default() }, blocks: vec![para_block(p)], ..Default::default() };
+        let t = Table { grid: vec![100.0, 100.0], rows: vec![Row { cells: vec![c0, c1], ..Default::default() }], ..Default::default() };
+        d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+        d
+    };
+    for (tag, rev_pic, rev_has_copy) in [
+        ("same_media_clean_rev", b"same".as_slice(), false),
+        ("same_media_copied_rev", b"same".as_slice(), true),
+        ("diff_media_clean_rev", b"other".as_slice(), false),
+        ("diff_media_copied_rev", b"other".as_slice(), true),
+    ] {
+        let orig_t = make_tbl_doc(b"same", true);
+        let rev_t = make_tbl_doc(rev_pic, rev_has_copy);
+        let mut d_rej = Session::new(orig_t.clone());
+        d_rej.run("review.rejectAll", &json!({})).unwrap();
+        let mut d_acc = Session::new(rev_t.clone());
+        d_acc.run("review.acceptAll", &json!({})).unwrap();
+
+        let (s_t, _) = compare_saved_json(tag, orig_t, &rev_t, json!({"author": "Comparer"}));
+        let mut c_rej = Session::new(s_t.doc.clone());
+        c_rej.run("review.rejectAll", &json!({})).unwrap();
+        let mut c_acc = Session::new(s_t.doc.clone());
+        c_acc.run("review.acceptAll", &json!({})).unwrap();
+
+        let cell_bold = |d: &Document| d.body[0].as_table().unwrap().rows[0].cells[1].blocks[0].as_para().unwrap().runs[0].props.bold;
+        assert_eq!(cell_bold(&c_rej.doc), cell_bold(&d_rej.doc), "{tag}: Reject All must match direct Reject All on original");
+        assert_eq!(cell_bold(&c_acc.doc), cell_bold(&d_acc.doc), "{tag}: Accept All must match direct Accept All on revised");
+    }
+}
+
 /// A pre-existing revised-side `run.ins = Some(0)` must not collide with Compare's own `Insert`
 /// revision at index 0 (`own_insert` check in `Recorder::para`) and suppress recording a real
 /// formatting difference on the same run.

@@ -54,15 +54,21 @@ struct Recorder<'a> {
     /// never restore the original's. The compare entry points set this so [`Recorder::para`] keeps
     /// the ORIGINAL references; the editing path leaves it false, unchanged.
     keep_section_refs: bool,
-    /// Compare Documents adopts content from another document whose revision list does not match
-    /// the result's. When set (in [`compare_formatting`], [`compare_block`], and
-    /// [`compare_section`]), comparisons never preserve or copy pre-existing `fmt_change` records
-    /// from either input: a record exists in the result only when Compare itself creates one for a
-    /// stripped-property difference.
-    clear_prior: bool,
-    /// Set by [`compare_formatting`], [`compare_block`], and [`compare_section`] so run formatting
-    /// is never suppressed as the author's own live insertion (`own_insert`).
+    /// Compare Documents adopts tables from another document whose revision list does not match
+    /// the result's. When set (in [`compare_block`] / [`compare_block_in`]), table, row, and cell
+    /// comparisons never preserve or copy pre-existing `fmt_change` records from either input: a
+    /// record exists in the result only when Compare itself creates one for a stripped-property
+    /// difference.
+    clear_table_prior: bool,
+    /// Set by Compare entry points: run formatting is never suppressed as the author's own live
+    /// insertion (`own_insert`), and matched paragraphs preserve valid original-side `fmt_change`
+    /// records (`rev < orig_rev_len`) when live formatting matches while clearing foreign remainders.
     compare_mode: bool,
+    /// Length of the original document's revision table before Compare appended its own revisions.
+    /// Original-side `fmt_change` records with `rev < orig_rev_len` remain valid in the result.
+    orig_rev_len: usize,
+    /// Whether this recorder created a new Compare formatting change (`fb != fa`).
+    recorded: bool,
 }
 
 impl Recorder<'_> {
@@ -90,17 +96,42 @@ impl Recorder<'_> {
     /// The tracked change `after` should carry, given the props `before` the command (`f` strips
     /// everything that isn't formatting); `None` when it already carries the right one.
     ///
-    /// In Compare mode (`clear_prior`), pre-existing records from either input are never kept or
-    /// resurrected: a `fmt_change` is written if and only if the stripped properties differ, using
-    /// Compare's own revision id and the stripped original properties as `old`.
+    /// In Compare mode (`compare_mode`), `after`'s foreign records have already been cleared: when
+    /// live formatting matches (`fb == fa`), any valid original-side pending formatting record
+    /// (`rev < orig_rev_len`) is preserved so Reject All matches rejecting the original directly;
+    /// when live formatting differs (`fb != fa`), Compare records its own change with `fb` as `old`.
     fn change<T: Clone + PartialEq>(&mut self, before: &T, after: &T, f: fn(&T) -> T, get: fn(&T) -> &Slot<T>) -> Option<Replacement<T>> {
         let (fb, fa) = (f(before), f(after));
         let (had, has) = (get(before), get(after));
-        if self.clear_prior {
-            let want = if fb == fa { None } else { PropChange::boxed(self.rid(), fb) };
+        if self.compare_mode {
+            let want = if fb == fa {
+                had.as_ref().filter(|c| (c.rev as usize) < self.orig_rev_len).cloned()
+            } else {
+                self.recorded = true;
+                PropChange::boxed(self.rid(), fb)
+            };
             return (want != *has).then_some(Replacement(want));
         }
         self.change_values(fb, fa, had, has)
+    }
+
+    /// As [`Self::change`], for table/row/cell properties. When `clear_table_prior` is set,
+    /// pre-existing table-family records from either input are never kept or resurrected: a
+    /// `fmt_change` is written if and only if the stripped properties differ, using Compare's own
+    /// revision id and the stripped original properties as `old`.
+    fn table_change<T: Clone + PartialEq>(&mut self, before: &T, after: &T, f: fn(&T) -> T, get: fn(&T) -> &Slot<T>) -> Option<Replacement<T>> {
+        if !self.clear_table_prior {
+            return self.change(before, after, f, get);
+        }
+        let (fb, fa) = (f(before), f(after));
+        let has = get(after);
+        let want = if fb == fa {
+            None
+        } else {
+            self.recorded = true;
+            PropChange::boxed(self.rid(), fb)
+        };
+        (want != *has).then_some(Replacement(want))
     }
 
     fn change_values<T: Clone + PartialEq>(&mut self, fb: T, fa: T, had: &Slot<T>, has: &Slot<T>) -> Option<Replacement<T>> {
@@ -216,12 +247,12 @@ impl Recorder<'_> {
             }
             (Block::Table(tb), Block::Table(ta)) if tb.rows.len() == ta.rows.len() && tb.grid == ta.grid => {
                 let Block::Table(ta) = Arc::make_mut(after) else { return };
-                if let Some(Replacement(w)) = self.change(&tb.props, &ta.props, strip_table, |t| &t.fmt_change) {
+                if let Some(Replacement(w)) = self.table_change(&tb.props, &ta.props, strip_table, |t| &t.fmt_change) {
                     ta.props.fmt_change = w;
                 }
-                let row_strip = if self.clear_prior { strip_row_compare } else { strip_row };
+                let row_strip = if self.clear_table_prior { strip_row_compare } else { strip_row };
                 for (rb, ra) in tb.rows.iter().zip(ta.rows.iter_mut()) {
-                    if let Some(Replacement(w)) = self.change(&rb.props, &ra.props, row_strip, |r| &r.fmt_change) {
+                    if let Some(Replacement(w)) = self.table_change(&rb.props, &ra.props, row_strip, |r| &r.fmt_change) {
                         ra.props.fmt_change = w;
                     }
                     if rb.cells.len() != ra.cells.len() {
@@ -229,7 +260,7 @@ impl Recorder<'_> {
                     }
                     for (cb, ca) in rb.cells.iter().zip(ra.cells.iter_mut()) {
                         // Merges are structure, not formatting: span and vertical merge stay out.
-                        if let Some(Replacement(w)) = self.change(&cb.props, &ca.props, strip_cell, |c| &c.fmt_change) {
+                        if let Some(Replacement(w)) = self.table_change(&cb.props, &ca.props, strip_cell, |c| &c.fmt_change) {
                             ca.props.fmt_change = w;
                         }
                         self.blocks(&cb.blocks, &mut ca.blocks, depth + 1);
@@ -309,8 +340,10 @@ pub(crate) fn record(s: &mut Session, id: &str, before: &Document) {
         revisions: &mut doc.revisions,
         rid: None,
         keep_section_refs: false,
-        clear_prior: false,
+        clear_table_prior: false,
         compare_mode: false,
+        orig_rev_len: 0,
+        recorded: false,
     };
     r.blocks(&before.body, &mut doc.body, 0);
     for (k, pb) in &before.parts {
@@ -347,8 +380,10 @@ impl ParaPropTracker {
             revisions: &mut s.doc.revisions,
             rid: None,
             keep_section_refs: false,
-            clear_prior: false,
+            clear_table_prior: false,
             compare_mode: false,
+            orig_rev_len: 0,
+            recorded: false,
         };
         r.change(before, after, ParaProps::formatting, |p| &p.fmt_change)
             .map(|Replacement(change)| change)
@@ -373,8 +408,10 @@ pub(crate) fn record_para_props(s: &mut Session, story: StoryRef, path: &Path, b
         revisions: &mut s.doc.revisions,
         rid: None,
         keep_section_refs: false,
-        clear_prior: false,
+        clear_table_prior: false,
         compare_mode: false,
+        orig_rev_len: 0,
+        recorded: false,
     };
     if let Some(Replacement(want)) = r.change(before, &after, ParaProps::formatting, |p| &p.fmt_change) {
         let p = s.doc.para_mut(story, path)?;
@@ -744,10 +781,18 @@ pub(crate) fn clean_matched_block_revisions(orig: &Block, new: &mut Arc<Block>, 
 }
 
 /// Compare Documents: record how paragraph `new` (the revised version, same text) is formatted
-/// differently from `old` as tracked formatting changes by `author`. Pre-existing formatting
-/// revision records on `new` are cleared before comparison, and pre-existing records on `old` are
-/// never copied over.
-pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions: &mut Vec<Revision>, author: &str, date: &str) {
+/// differently from `old` as tracked formatting changes by `author`. Pre-existing foreign
+/// formatting revision records on `new` are cleared before comparison, while valid original-side
+/// formatting records (`rev < orig_rev_len`) are preserved when live formatting matches. Returns
+/// whether Compare recorded at least one new formatting difference.
+pub(crate) fn compare_formatting_in(
+    old: &Paragraph,
+    new: &mut Paragraph,
+    revisions: &mut Vec<Revision>,
+    orig_rev_len: usize,
+    author: &str,
+    date: &str,
+) -> bool {
     clear_para_fmt_revisions(new);
     let mut r = Recorder {
         author: author.to_string(),
@@ -756,21 +801,40 @@ pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions
         revisions,
         rid: None,
         keep_section_refs: true,
-        clear_prior: true,
+        clear_table_prior: false,
         compare_mode: true,
+        orig_rev_len,
+        recorded: false,
     };
     r.para(old, new);
+    r.recorded
+}
+
+/// Convenience wrapper for [`compare_formatting_in`] when all existing entries in `revisions`
+/// belong to the original document.
+#[cfg(test)]
+pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions: &mut Vec<Revision>, author: &str, date: &str) {
+    let orig_rev_len = revisions.len();
+    compare_formatting_in(old, new, revisions, orig_rev_len, author, date);
 }
 
 /// Compare Documents: record how block `new` (the revised version) is formatted differently from
 /// `old` as tracked formatting changes by `author`: a paragraph's runs, mark, properties, and
 /// embedded section, or a matched table's, rows' and cells' properties (`w:sectPrChange`,
-/// `w:tblPrChange`, `w:trPrChange`, `w:tcPrChange`). Pre-existing formatting revision records on
-/// `new` (at any nesting depth) are cleared before comparison, and pre-existing records on `old`
-/// are never copied over, so any surviving `fmt_change` is always one Compare created. A table is
-/// compared when its row count and grid match; each row's properties are compared even when another
-/// row's cell count differs (only that row's cells are then skipped).
-pub(crate) fn compare_block(old: &Arc<Block>, new: &mut Arc<Block>, depth: usize, revisions: &mut Vec<Revision>, author: &str, date: &str) {
+/// `w:tblPrChange`, `w:trPrChange`, `w:tcPrChange`). Pre-existing foreign formatting revision
+/// records on `new` (at any nesting depth) are cleared before comparison; valid original-side
+/// paragraph formatting records (`rev < orig_rev_len`) are preserved when live formatting matches,
+/// while table-family `fmt_change` records are emitted only for actual stripped-property
+/// differences. Returns whether Compare recorded at least one new formatting difference.
+pub(crate) fn compare_block_in(
+    old: &Arc<Block>,
+    new: &mut Arc<Block>,
+    depth: usize,
+    revisions: &mut Vec<Revision>,
+    orig_rev_len: usize,
+    author: &str,
+    date: &str,
+) -> bool {
     clear_block_fmt_revisions(new);
     let mut r = Recorder {
         author: author.to_string(),
@@ -779,10 +843,21 @@ pub(crate) fn compare_block(old: &Arc<Block>, new: &mut Arc<Block>, depth: usize
         revisions,
         rid: None,
         keep_section_refs: true,
-        clear_prior: true,
+        clear_table_prior: true,
         compare_mode: true,
+        orig_rev_len,
+        recorded: false,
     };
     r.block(old, new, depth);
+    r.recorded
+}
+
+/// Convenience wrapper for [`compare_block_in`] when all existing entries in `revisions` belong
+/// to the original document.
+#[cfg(test)]
+pub(crate) fn compare_block(old: &Arc<Block>, new: &mut Arc<Block>, depth: usize, revisions: &mut Vec<Revision>, author: &str, date: &str) {
+    let orig_rev_len = revisions.len();
+    compare_block_in(old, new, depth, revisions, orig_rev_len, author, date);
 }
 
 /// Compare Documents: record how the final section `new` (the revised version) is formatted
@@ -801,8 +876,10 @@ pub(crate) fn compare_section(old: &SectionProps, new: &mut SectionProps, revisi
         revisions,
         rid: None,
         keep_section_refs: false,
-        clear_prior: true,
+        clear_table_prior: false,
         compare_mode: true,
+        orig_rev_len: 0,
+        recorded: false,
     };
     new.fmt_change = PropChange::boxed(r.rid(), fb);
     true
