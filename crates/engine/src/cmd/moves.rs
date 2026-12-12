@@ -227,10 +227,17 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anch
             }
             // A moved paragraph mark that goes away follows the same empty-paragraph removal and
             // join rules as `review::resolve_para` (including removing an empty paragraph before a
-            // table while preserving a sole separator between two tables).
+            // table while preserving a sole separator between two tables). Evaluate any released
+            // header/footer candidates at this mark's release point so a later section absorption
+            // in the same move pass cannot retroactively drop a part that was still live here.
             if (mark_del && accept) || (mark_ins && !accept) {
                 let pre_len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-                match crate::cmd::review::remove_resolved_mark(s, st, &path, pre_len, &mut hf_candidates)? {
+                let removal = crate::cmd::review::remove_resolved_mark(s, st, &path, pre_len, &mut hf_candidates)?;
+                if !hf_candidates.is_empty() {
+                    crate::cmd::review::prune_unreferenced_hf_ids(&mut s.doc, &hf_candidates);
+                    hf_candidates.clear();
+                }
+                match removal {
                     Some(crate::cmd::review::MarkRemoval::EmptyPara) => {
                         let doc = &s.doc;
                         for_each_tracked_pos(&mut anchor, &mut s.hf_return, |pos| remap_after_remove_empty_para(doc, pos, st, &path));
@@ -258,7 +265,6 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anch
             para.touch();
         }
     }
-    crate::cmd::review::prune_unreferenced_hf_ids(&mut s.doc, &hf_candidates);
     Ok(())
 }
 

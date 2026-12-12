@@ -3235,6 +3235,93 @@ fn range_accept_evaluates_hf_candidates_before_move_or_section_absorption() {
     assert!(s_join.doc.parts.contains_key(&h4), "header H must survive when [0] still referenced it before join_next_para absorption");
 }
 
+/// #8093 (#8152): deferred linked-move paragraph marks must evaluate their released header/footer
+/// candidates at each individual release point in `moves::resolve`, not batched after later
+/// section absorptions. Starting mid-paragraph (offset 1) must match starting at offset 0 for
+/// both Accept and Reject.
+#[test]
+fn deferred_move_marks_evaluate_hf_candidates_at_individual_release_points() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Pos, Revision, RevisionKind, Run, SectionProps, para_block};
+
+    let build = |accept: bool| {
+        let mut doc = Document::new();
+        for name in ["move1", "move2"] {
+            doc.revisions.push(Revision {
+                kind: RevisionKind::Delete,
+                author: "Alice".into(),
+                date: "2026-11-29T00:00:00Z".into(),
+                move_name: Some(name.into()),
+                date_utc: None,
+            });
+            doc.revisions.push(Revision {
+                kind: RevisionKind::Insert,
+                author: "Alice".into(),
+                date: "2026-11-29T00:00:00Z".into(),
+                move_name: Some(name.into()),
+                date_utc: None,
+            });
+        }
+        let h = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header H", CharProps::default()))]);
+        let k = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header K", CharProps::default()))]);
+        let mut sec_h = SectionProps::default();
+        sec_h.headers.default = Some(h);
+
+        let removed_props = |rev: u32| {
+            if accept { CharProps { del: Some(rev), ..Default::default() } } else { CharProps { ins: Some(rev), ..Default::default() } }
+        };
+        let kept_props = |rev: u32| {
+            if accept { CharProps { ins: Some(rev), ..Default::default() } } else { CharProps { del: Some(rev), ..Default::default() } }
+        };
+        let (rem1, keep1, rem2, keep2) = if accept { (0, 1, 2, 3) } else { (1, 0, 3, 2) };
+
+        let mut p0 = Paragraph::with_text("A", removed_props(rem1));
+        p0.mark = removed_props(rem1);
+        p0.section = Some(Box::new(sec_h.clone()));
+
+        let mut p2 = Paragraph::with_text("BC", removed_props(rem2));
+        p2.mark = removed_props(rem2);
+        p2.section = Some(Box::new(sec_h));
+
+        let mut p4 = Paragraph::new();
+        p4.text = "ABC".into();
+        p4.runs = vec![Run { len: 1, props: kept_props(keep1) }, Run { len: 2, props: kept_props(keep2) }];
+
+        doc.last_section.headers.default = Some(k);
+        doc.body = vec![
+            Arc::new(Block::Para(p0)),
+            Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+            Arc::new(Block::Para(p2)),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(p4)),
+        ];
+        (doc, h, k)
+    };
+
+    for (accept, cmd) in [(true, "review.accept"), (false, "review.reject")] {
+        let mut results = Vec::new();
+        for start_off in [0usize, 1usize] {
+            let (doc, h, k) = build(accept);
+            let mut s = Session::new(doc);
+            s.sel = crate::Selection { anchor: Pos::body(2, start_off), focus: Pos::body(4, 1) };
+            s.run(cmd, &json!({})).unwrap();
+            assert_eq!(s.doc.body.len(), 3, "{cmd} off={start_off}: body should be [Keep, Table, ABC]");
+            assert_eq!(s.doc.body[0].as_para().map(|p| p.text.as_str()), Some("Keep"));
+            assert!(matches!(&*s.doc.body[1], Block::Table(_)));
+            assert_eq!(s.doc.body[2].as_para().map(|p| p.text.as_str()), Some("ABC"));
+            assert_eq!(s.doc.sections().len(), 1);
+            assert_eq!(s.doc.last_section.headers.default, Some(k));
+            assert!(s.doc.parts.contains_key(&k), "{cmd} off={start_off}: explicit final header K must survive");
+            assert!(
+                s.doc.parts.contains_key(&h),
+                "{cmd} off={start_off}: header H must survive because [0] still referenced it at [2]'s release point"
+            );
+            results.push((s.sel.clone(), s.doc.parts.keys().copied().collect::<Vec<_>>()));
+        }
+        assert_eq!(results[0], results[1], "{cmd}: starting at offset 0 and offset 1 must agree");
+    }
+}
+
 /// #8093 (#8152, thread 4871746118): a range selection starting mid-paragraph inside a moved
 /// paragraph and spanning its mark into a following table must not clear the move's paragraph mark
 /// before `moves::resolve` deletes the remaining move text; the emptied paragraph is removed
