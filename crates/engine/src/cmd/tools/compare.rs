@@ -2665,11 +2665,11 @@ fn reconcile_deleted_sections(
     ctx: &mut DiffCtx<'_>,
 ) {
     let prior_state = crate::cmd::insert::compare_hf_state(doc).unwrap_or_default();
-    let mut state = prune_compare_hf_state(doc, old, out, trace, prior_state);
     // Fast path: when no original section break was marked deleted in the body trace, preserve
     // any still-valid pending Compare HF evidence (e.g. across a no-op Compare) and skip section
     // metadata collection and header/footer signature building completely.
     if !has_deleted_section_break(trace, out, ctx.del) {
+        let state = prune_compare_hf_state(doc, old, out, trace, prior_state);
         crate::cmd::insert::set_compare_hf_state(doc, &state);
         return;
     }
@@ -2725,8 +2725,9 @@ fn reconcile_deleted_sections(
     let new_inserted =
         adopt_gained_section_parts(doc, revised, media, (&orig_secs, rev_secs.len(), &live_breaks, &trace.out_breaks), out, &gained_slots, ctx);
 
-    // Re-prune preserved prior evidence against the updated document state and merge new records.
-    state = prune_compare_hf_state(doc, old, out, trace, state);
+    // Prune preserved prior evidence once against the updated document state (avoiding double
+    // remapping of `old` break ordinals) and merge new records.
+    let mut state = prune_compare_hf_state(doc, old, out, trace, prior_state);
     state.removed_final.retain(|old_entry| !new_removed_final.iter().any(|n| n.slot == old_entry.slot));
     state.removed_final.extend(new_removed_final);
     state.inserted.retain(|old_entry| !new_inserted.iter().any(|n| n.sec == old_entry.sec && n.slot == old_entry.slot));

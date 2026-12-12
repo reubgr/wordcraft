@@ -3886,3 +3886,83 @@ fn noop_compare_preserves_pending_final_slot_evidence_and_invalidates_when_targe
         "inv-slot-acc",
     );
 }
+
+/// Regression test for single-pass ordinal remapping in `reconcile_deleted_sections`: when a
+/// second Compare both inserts a section break before a previously Compare-inserted header slot
+/// (shifting its break ordinal from `old_ord` to `out_ord`) and deletes a later break (taking the
+/// non-fast path), `prune_compare_hf_state` must remap prior `InsertedHfSlot` ordinals once rather
+/// than double-remapping and dropping the evidence.
+#[test]
+fn chained_compare_preserves_prior_inserted_slot_ordinals_without_double_remap() {
+    let tmp = TempTestDir::new("wc-cmp-6276-chained-remap");
+
+    // Compare #1: `[S0 (H0), S1 (inherits), S2 (H2), S3 (H3)]` -> `[S0 (H0), S1 (Gained H1), S3 (H3)]`.
+    let mut base1 = Document::new();
+    let h0 = add_hf(&mut base1, false, "Header 0");
+    let h2 = add_hf(&mut base1, false, "Header 2");
+    let h3 = add_hf(&mut base1, false, "Header 3");
+    base1.body = vec![
+        text_para("Section 0 body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h0), ..Default::default() }, ..Default::default() }),
+        text_para("Section 1 body."),
+        break_para(SectionProps::default()),
+        text_para("Section 2 deleted body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h2), ..Default::default() }, ..Default::default() }),
+        text_para("Section 3 tail."),
+    ];
+    base1.last_section.headers.default = Some(h3);
+
+    let mut rev1 = Document::new();
+    let rh0 = add_hf(&mut rev1, false, "Header 0");
+    let rh1 = add_hf(&mut rev1, false, "Gained H1");
+    let rh3 = add_hf(&mut rev1, false, "Header 3");
+    rev1.body = vec![
+        text_para("Section 0 body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh0), ..Default::default() }, ..Default::default() }),
+        text_para("Section 1 body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh1), ..Default::default() }, ..Default::default() }),
+        text_para("Section 3 tail."),
+    ];
+    rev1.last_section.headers.default = Some(rh3);
+
+    let (_, pending1) = compare_and_roundtrip(&tmp, "chain-cmp1", base1, &rev1);
+    let st1 = crate::cmd::insert::compare_hf_state(&pending1).expect("Compare #1 records gained slot on S1");
+    assert!(st1.inserted.iter().any(|e| e.sec == Some(1) && e.slot == 0), "Compare #1 recorded S1 at old_ord=1: {st1:?}");
+
+    // Compare #2: prepend a new section break before S0 (shifting S1 from old_ord=1 to out_ord=2)
+    // and drop S2's deleted break so Compare #2 deletes a break and enters the full reconciliation path.
+    let mut rev2 = pending1.clone();
+    rev2.body.retain(|b| !b.as_para().is_some_and(|p| p.section.is_some() && p.mark.del.is_some()));
+    rev2.body.insert(0, break_para(SectionProps::default()));
+    rev2.body.insert(0, text_para("Prepended section."));
+    let rev2_path = tmp.path("chain-rev2.docx");
+    crate::io::save_path(&rev2_path, &rev2).unwrap();
+
+    let mut s2 = Session::new(pending1);
+    s2.run(
+        "review.compare",
+        &json!({
+            "path": rev2_path.to_string_lossy(),
+            "caseChanges": true,
+            "whiteSpace": true,
+            "formatting": true,
+            "level": "word",
+            "showIn": "new",
+        }),
+    )
+    .unwrap();
+    let cmp2_path = tmp.path("chain-cmp2.docx");
+    crate::io::save_path(&cmp2_path, &s2.doc).unwrap();
+    let cmp2_rt = crate::io::open_path(&cmp2_path).unwrap();
+
+    let st2 = crate::cmd::insert::compare_hf_state(&cmp2_rt).expect("Compare #2 preserves shifted S1 inserted slot");
+    assert!(st2.inserted.iter().any(|e| e.sec == Some(2) && e.slot == 0), "S1 shifted once from old_ord=1 to out_ord=2: {st2:?}");
+
+    let rej = resolve_and_roundtrip(&tmp, "chain-rej", cmp2_rt, false);
+    assert_no_dangling_or_orphaned_hf(&rej, "chain-rej");
+    assert_eq!(rej.sections().len(), 4, "Reject All restores the 4 original sections");
+    assert_part_live(&rej, rej.sections()[0].1.headers.default.unwrap(), "Header 0", "chain-rej");
+    assert_eq!(rej.sections()[1].1.headers.default, None, "Reject All strips Compare #1's gained H1 from S1");
+    assert_part_live(&rej, rej.sections()[2].1.headers.default.unwrap(), "Header 2", "chain-rej");
+    assert_part_live(&rej, rej.last_section.headers.default.unwrap(), "Header 3", "chain-rej");
+}
