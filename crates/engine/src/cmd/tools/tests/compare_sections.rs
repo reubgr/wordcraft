@@ -4525,3 +4525,118 @@ fn native_tracked_empty_paragraph_before_table_is_unchanged_by_compare_separator
     assert!(rej_rev.body[0].as_para().is_some_and(|p| p.plain_text() == "Alpha" && p.section.is_some()));
     assert!(rej_rev.body[1].as_table().is_some());
 }
+
+/// #6276 Astra finding 5: when 200 surviving sections adopt references to one shared 64 KiB header
+/// part, fingerprinting and verification must scale with distinct stored parts (<= 1 fingerprint
+/// per distinct part per pass), not O(references * story bytes), across adoption, chained Compare
+/// pruning, Accept All, and Reject All; `compare_hf_state` also deduplicates crafted duplicate
+/// records read from DOCX.
+#[test]
+fn shared_large_header_across_200_sections_is_fingerprinted_once_per_operation() {
+    let tmp = TempTestDir::new("wc-cmp-6276-shared-200");
+    const SECTIONS: usize = 200;
+
+    // Original: leading Cover (own header) + 200 surviving sections with no explicit header.
+    let mut base = Document::new();
+    let h_cover = add_hf(&mut base, false, "Cover Header");
+    base.body = Vec::with_capacity(SECTIONS * 2 + 2);
+    base.body.push(text_para("Deleted Cover Section."));
+    base.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(h_cover), ..Default::default() }, ..Default::default() }));
+    for i in 0..SECTIONS {
+        base.body.push(text_para(&format!("Surviving body paragraph {i}.")));
+        if i + 1 < SECTIONS {
+            base.body.push(break_para(SectionProps::default()));
+        }
+    }
+
+    // Revised: Cover deleted; all 200 surviving sections explicitly reference ONE 64 KiB header part.
+    let mut rev = Document::new();
+    let big_text = "SharedHeader64K ".repeat(4096); // 64 KiB
+    let h_shared = add_hf(&mut rev, false, &big_text);
+    rev.body = Vec::with_capacity(SECTIONS * 2);
+    for i in 0..SECTIONS {
+        rev.body.push(text_para(&format!("Surviving body paragraph {i}.")));
+        if i + 1 < SECTIONS {
+            rev.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(h_shared), ..Default::default() }, ..Default::default() }));
+        }
+    }
+    rev.last_section.headers.default = Some(h_shared);
+
+    let rev_path = tmp.path("shared200-rev.docx");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+
+    // 1. Adoption during Compare: 200 references to 1 adopted part must fingerprint that part ONCE.
+    crate::cmd::insert::reset_hf_fingerprint_calls();
+    let mut s = Session::new(base.clone());
+    s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    let cmp_fp_calls = crate::cmd::insert::hf_fingerprint_calls();
+    assert!(
+        cmp_fp_calls <= 2,
+        "200 references to one 64 KiB shared header must fingerprint once on adoption, not per reference (got {cmp_fp_calls})"
+    );
+    let st = crate::cmd::insert::compare_hf_state(&s.doc).expect("Compare recorded inserted slots");
+    assert_eq!(st.inserted.len(), SECTIONS);
+
+    let cmp_path = tmp.path("shared200-cmp.docx");
+    crate::io::save_path(&cmp_path, &s.doc).unwrap();
+    let pending = crate::io::open_path(&cmp_path).unwrap();
+
+    // 2. Reject All: verifying and clearing all 200 references must fingerprint the shared part ONCE.
+    crate::cmd::insert::reset_hf_fingerprint_calls();
+    let mut s_rej = Session::new(pending.clone());
+    s_rej.run("review.rejectAll", &json!({})).unwrap();
+    let rej_fp_calls = crate::cmd::insert::hf_fingerprint_calls();
+    assert!(rej_fp_calls <= 2, "Reject All over 200 references to one 64 KiB header must fingerprint once, not per entry (got {rej_fp_calls})");
+    assert_no_dangling_or_orphaned_hf(&s_rej.doc, "shared200-rej");
+    assert_eq!(s_rej.doc.sections().len(), SECTIONS + 1);
+    assert_part_live(&s_rej.doc, s_rej.doc.sections()[0].1.headers.default.unwrap(), "Cover Header", "shared200-rej-cover");
+    for sec_idx in 1..=SECTIONS {
+        assert_eq!(s_rej.doc.sections()[sec_idx].1.headers.default, None, "section {sec_idx} stripped back to inherited");
+    }
+
+    // 3. Chained no-op Compare pruning over 200 entries must also fingerprint the shared part ONCE.
+    let pending_copy = tmp.path("shared200-pending-copy.docx");
+    crate::io::save_path(&pending_copy, &pending).unwrap();
+    crate::cmd::insert::reset_hf_fingerprint_calls();
+    let mut s_noop = Session::new(pending.clone());
+    s_noop.run("review.compare", &json!({"path": pending_copy.to_string_lossy(), "showIn": "new"})).unwrap();
+    let noop_fp_calls = crate::cmd::insert::hf_fingerprint_calls();
+    assert!(noop_fp_calls <= 2, "Chained no-op Compare over 200 entries must cache per-part fingerprints (got {noop_fp_calls})");
+
+    // 4. Accept All retains the shared header cleanly across all 200 surviving sections.
+    let mut s_acc = Session::new(pending);
+    s_acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_no_dangling_or_orphaned_hf(&s_acc.doc, "shared200-acc");
+    assert_eq!(s_acc.doc.sections().len(), SECTIONS);
+    assert_eq!(stored_hf_ids(&s_acc.doc).len(), 1, "exactly one shared header part stored");
+
+    // 5. `compare_hf_state` deduplicates duplicate records read from DOCX metadata.
+    let mut dup_doc = Document::new();
+    let dup_entry = crate::cmd::insert::InsertedHfSlot {
+        sec: Some(0),
+        slot: 0,
+        author: "Compare".into(),
+        date: String::new(),
+        fingerprint: 42,
+        staged_on_deleted_break: false,
+        native_before: 0,
+        native_after: 0,
+    };
+    let dup_state = crate::cmd::insert::CompareHfState {
+        removed_final: vec![
+            crate::cmd::insert::RemovedFinalHfSlot { slot: 0, author: "Compare".into(), date: String::new(), fingerprint: 7 },
+            crate::cmd::insert::RemovedFinalHfSlot { slot: 0, author: "Compare".into(), date: String::new(), fingerprint: 8 },
+            crate::cmd::insert::RemovedFinalHfSlot { slot: 9, author: "Compare".into(), date: String::new(), fingerprint: 9 },
+        ],
+        inserted: vec![dup_entry.clone(); 50],
+        sep_revs: vec![
+            crate::cmd::insert::CompareSepRev { author: "Compare".into(), date: String::new() },
+            crate::cmd::insert::CompareSepRev { author: "Compare".into(), date: String::new() },
+        ],
+    };
+    crate::cmd::insert::set_compare_hf_state(&mut dup_doc, &dup_state);
+    let parsed = crate::cmd::insert::compare_hf_state(&dup_doc).expect("valid deduplicated state");
+    assert_eq!(parsed.removed_final.len(), 1, "invalid slots dropped and duplicates collapsed");
+    assert_eq!(parsed.inserted.len(), 1, "50 duplicate inserted entries collapsed to 1");
+    assert_eq!(parsed.sep_revs.len(), 1, "duplicate sep_revs collapsed to 1");
+}

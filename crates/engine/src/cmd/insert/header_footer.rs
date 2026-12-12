@@ -682,12 +682,29 @@ fn fnv1a_blocks(h: &mut u64, doc: &wordcraft_doc::Document, blocks: &[std::sync:
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static HF_FINGERPRINT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_hf_fingerprint_calls() {
+    HF_FINGERPRINT_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn hf_fingerprint_calls() -> usize {
+    HF_FINGERPRINT_CALLS.with(std::cell::Cell::get)
+}
+
 /// Deterministic FNV-1a 64-bit fingerprint of a header/footer part's full story content — text,
 /// tracked-change flags, inline objects (fields, pictures, shapes, groups, equations, controls,
 /// opaque objects…), and referenced media bytes / text-box stories — invariant across DOCX
 /// save/reopen (where part IDs, media keys, and revision indices can be renumbered).
 pub(crate) fn hf_part_fingerprint(doc: &wordcraft_doc::Document, part_id: u32) -> Option<u64> {
     let part = doc.parts.get(&part_id)?;
+    #[cfg(test)]
+    HF_FINGERPRINT_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let kind_tag = match part.kind {
         PartKind::Header => 1u8,
@@ -801,10 +818,20 @@ pub(crate) fn set_compare_hf_state(doc: &mut wordcraft_doc::Document, state: &Co
     append_manifest_line(doc, COMPARE_HF_ROOTS, &format!("D\t{COMPARE_HF_REL}\t{COMPARE_HF_PART}\n"));
 }
 
-/// Reads the Compare header/footer slot-evidence state from `doc.passthrough`, if present and
-/// well-formed.
+/// Maximum raw XML payload size read for Compare header/footer slot-evidence state (hostile DOCX guard).
+const MAX_COMPARE_HF_XML_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum deduplicated `InsertedHfSlot` entries accepted from a DOCX.
+const MAX_COMPARE_HF_INSERTED: usize = 65_536;
+/// Maximum deduplicated `CompareSepRev` entries accepted from a DOCX.
+const MAX_COMPARE_HF_SEP_REVS: usize = 1_024;
+
+/// Reads, bounds, and deduplicates the Compare header/footer slot-evidence state from
+/// `doc.passthrough`, if present and well-formed.
 pub(crate) fn compare_hf_state(doc: &wordcraft_doc::Document) -> Option<CompareHfState> {
     let bytes = doc.passthrough.iter().find(|(k, _)| k.eq_ignore_ascii_case(COMPARE_HF_PART)).map(|(_, v)| v)?;
+    if bytes.len() > MAX_COMPARE_HF_XML_BYTES {
+        return None;
+    }
     let xml = std::str::from_utf8(bytes).ok()?;
     let open_start = xml.find(&format!("<{COMPARE_HF_TAG}"))?;
     let after_open = xml.get(open_start..)?;
@@ -816,7 +843,44 @@ pub(crate) fn compare_hf_state(doc: &wordcraft_doc::Document) -> Option<CompareH
     let body = after_open.get(open_end + 1..)?;
     let close_start = body.find(COMPARE_HF_CLOSE)?;
     let json = xml_unescape_text(body.get(..close_start)?);
-    let state: CompareHfState = serde_json::from_str(&json).ok()?;
+    let raw: CompareHfState = serde_json::from_str(&json).ok()?;
+
+    // Deduplicate and bound records before any downstream resolution or fingerprinting work.
+    let mut seen_removed = [false; 6];
+    let mut removed_final = Vec::with_capacity(raw.removed_final.len().min(6));
+    for entry in raw.removed_final {
+        let slot = entry.slot as usize;
+        if let Some(seen) = seen_removed.get_mut(slot)
+            && !*seen
+        {
+            *seen = true;
+            removed_final.push(entry);
+        }
+    }
+
+    let mut seen_inserted: std::collections::HashSet<(Option<usize>, u8)> = std::collections::HashSet::new();
+    let mut inserted = Vec::with_capacity(raw.inserted.len().min(MAX_COMPARE_HF_INSERTED));
+    for entry in raw.inserted {
+        if entry.slot < 6 && seen_inserted.insert((entry.sec, entry.slot)) {
+            inserted.push(entry);
+            if inserted.len() >= MAX_COMPARE_HF_INSERTED {
+                break;
+            }
+        }
+    }
+
+    let mut seen_sep: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut sep_revs = Vec::with_capacity(raw.sep_revs.len().min(MAX_COMPARE_HF_SEP_REVS));
+    for entry in raw.sep_revs {
+        if seen_sep.insert((entry.author.clone(), entry.date.clone())) {
+            sep_revs.push(entry);
+            if sep_revs.len() >= MAX_COMPARE_HF_SEP_REVS {
+                break;
+            }
+        }
+    }
+
+    let state = CompareHfState { removed_final, inserted, sep_revs };
     (!state.is_empty()).then_some(state)
 }
 

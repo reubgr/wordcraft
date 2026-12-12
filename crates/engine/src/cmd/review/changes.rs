@@ -373,13 +373,14 @@ fn active_removed_final_hf_slots(
     let mut out = [false; 6];
     let Some(state) = state else { return out };
     let last_slots = section_hf_ids(&doc.last_section);
+    let mut fp_cache: std::collections::HashMap<u32, Option<u64>> = std::collections::HashMap::new();
     for entry in &state.removed_final {
         let slot = entry.slot as usize;
         let rev_key = (entry.author.clone(), entry.date.clone());
         if slot < 6
             && group_revs.contains(&rev_key)
             && let Some(pid) = last_slots.get(slot).copied().flatten()
-            && crate::cmd::insert::hf_part_fingerprint(doc, pid) == Some(entry.fingerprint)
+            && *fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)) == Some(entry.fingerprint)
             && let Some(flag) = out.get_mut(slot)
         {
             *flag = true;
@@ -388,31 +389,26 @@ fn active_removed_final_hf_slots(
     out
 }
 
-/// Whether `part` is a header or footer whose entire content (every paragraph's runs and
-/// paragraph mark, including inside any tables) is marked deleted by a revision in `allowed_revs`.
-fn is_wholly_deleted_hf_by(
-    doc: &wordcraft_doc::Document,
-    part: &wordcraft_doc::Part,
-    allowed_revs: &std::collections::BTreeSet<(String, String)>,
-) -> bool {
+/// Returns `Some(del_revs)` when `part` is a header or footer whose entire content (every
+/// paragraph's runs and paragraph mark, including inside any tables) is marked deleted, collecting
+/// the set of deletion `(author, date)` keys once per part so multi-group membership checks never
+/// re-walk `part`. Returns `None` on the first live/unmarked paragraph or run.
+fn wholly_deleted_hf_revs(doc: &wordcraft_doc::Document, part: &wordcraft_doc::Part) -> Option<std::collections::BTreeSet<(String, String)>> {
     if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) || part.blocks.is_empty() {
-        return false;
+        return None;
     }
+    let mut revs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
     let mut saw_para = false;
     let mut stack: Vec<&wordcraft_doc::Block> = part.blocks.iter().map(|b| &**b).collect();
     while let Some(block) = stack.pop() {
         match block {
             wordcraft_doc::Block::Para(p) => {
                 saw_para = true;
-                let Some(mark_del) = p.mark.del else { return false };
-                if !allowed_revs.contains(&del_rev_key(doc, mark_del)) {
-                    return false;
-                }
+                let mark_del = p.mark.del?;
+                revs.insert(del_rev_key(doc, mark_del));
                 for r in &p.runs {
-                    let Some(run_del) = r.props.del else { return false };
-                    if !allowed_revs.contains(&del_rev_key(doc, run_del)) {
-                        return false;
-                    }
+                    let run_del = r.props.del?;
+                    revs.insert(del_rev_key(doc, run_del));
                 }
             }
             wordcraft_doc::Block::Table(t) => {
@@ -424,7 +420,7 @@ fn is_wholly_deleted_hf_by(
             }
         }
     }
-    saw_para
+    saw_para.then_some(revs)
 }
 
 /// Header and footer part IDs eligible to be stripped on Accept All: parts owned exclusively by
@@ -530,7 +526,8 @@ fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document, state: Option<&
                 && doc
                     .parts
                     .get(id)
-                    .is_some_and(|part| groups.iter().all(|&gi| group_rev_sets.get(gi).is_some_and(|revs| is_wholly_deleted_hf_by(doc, part, revs))))
+                    .and_then(|part| wholly_deleted_hf_revs(doc, part))
+                    .is_some_and(|del_revs| groups.iter().all(|&gi| group_rev_sets.get(gi).is_some_and(|revs| del_revs.is_subset(revs))))
         })
         .map(|(id, _)| id)
         .collect();
@@ -707,10 +704,11 @@ fn resolve_compare_inserted_pids(
             } else {
                 // More distinct matching parts than recorded Compare entries: prefer exact ordinal
                 // matches, then closest carrier ordinals, capped at `group_entries.len()`.
+                let pid_set: std::collections::HashSet<u32> = pids.iter().copied().collect();
                 let mut picked: std::collections::HashSet<u32> = std::collections::HashSet::new();
                 for entry in &group_entries {
                     if let Some(pid) = carrier_pid(entry.sec, slot)
-                        && pids.contains(&pid)
+                        && pid_set.contains(&pid)
                     {
                         picked.insert(pid);
                     }
@@ -765,9 +763,10 @@ fn resolve_compare_inserted_pids(
                 }
             } else {
                 // Ambiguous extra parts alongside native twins: only clear exact recorded ordinals.
+                let pid_set: std::collections::HashSet<u32> = pids.iter().copied().collect();
                 for entry in &group_entries {
                     if let Some(pid) = carrier_pid(entry.sec, slot)
-                        && pids.contains(&pid)
+                        && pid_set.contains(&pid)
                         && let Some(dst) = verified.get_mut(slot)
                     {
                         dst.insert(pid);
@@ -813,7 +812,7 @@ fn resolve_inserted_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&c
         return;
     }
 
-    let mut cleared_ids: Vec<u32> = Vec::new();
+    let mut cleared_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for (slot, pids) in verified.iter().enumerate() {
         if pids.is_empty() {
             continue;
@@ -823,7 +822,7 @@ fn resolve_inserted_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&c
             && pids.contains(&pid)
         {
             *dst = None;
-            cleared_ids.push(pid);
+            cleared_ids.insert(pid);
         }
     }
     for blk in &mut doc.body {
@@ -853,7 +852,7 @@ fn resolve_inserted_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&c
                     && pids.contains(&pid)
                 {
                     *dst = None;
-                    cleared_ids.push(pid);
+                    cleared_ids.insert(pid);
                     touched = true;
                 }
             }
@@ -862,7 +861,8 @@ fn resolve_inserted_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&c
             }
         }
     }
-    remove_unreferenced_hf_parts(doc, &cleared_ids);
+    let cleared_vec: Vec<u32> = cleared_ids.into_iter().collect();
+    remove_unreferenced_hf_parts(doc, &cleared_vec);
 }
 
 /// Resolves `doc.last_section` header/footer slots whose Compare removal evidence (`active_removed`,

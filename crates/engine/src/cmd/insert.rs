@@ -18,6 +18,8 @@ pub(crate) use header_footer::{
     set_compare_hf_state, strip_headers,
 };
 use header_footer::{create_hf, edit_hf, header_footer, invalidate_compare_hf_kind, new_empty_headers, remove_first_hf};
+#[cfg(test)]
+pub(crate) use header_footer::{hf_fingerprint_calls, reset_hf_fingerprint_calls};
 pub use items::{
     DropCapState, default_date_picture, default_time_picture, drop_cap_state, format_date, format_date_at, format_date_at_in, format_date_in,
     format_date_parts, format_date_parts_in,

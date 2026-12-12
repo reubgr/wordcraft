@@ -2500,15 +2500,15 @@ fn adopt_gained_section_parts(
         .get(ctx.ins as usize)
         .map(|r| (r.author.clone(), r.date.clone()))
         .unwrap_or_else(|| (ctx.author.to_string(), ctx.date.to_string()));
-    let mut adopted_parts: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut adopted_parts: std::collections::HashMap<u32, (u32, u64)> = std::collections::HashMap::new();
     let mut created_part_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut inserted_records: Vec<crate::cmd::insert::InsertedHfSlot> = Vec::new();
     for g in gained_slots {
         let Some(target_out_idx) = resolve_gained_target(doc, out, (orig_secs, rev_count), (live_breaks, &old_break_to_out), g) else {
             continue;
         };
-        let new_id = if let Some(&id) = adopted_parts.get(&g.rev_part_id) {
-            id
+        let (new_id, fingerprint) = if let Some(&cached) = adopted_parts.get(&g.rev_part_id) {
+            cached
         } else {
             let Some(rev_part) = revised.parts.get(&g.rev_part_id) else { continue };
             let kind = if g.slot < 3 { wordcraft_doc::PartKind::Header } else { wordcraft_doc::PartKind::Footer };
@@ -2518,12 +2518,12 @@ fn adopt_gained_section_parts(
             }
             let marked: Vec<Arc<Block>> = adopted.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins), &|c| c.del = None))).collect();
             let id = doc.add_part(kind, marked);
-            adopted_parts.insert(g.rev_part_id, id);
+            let Some(fp) = crate::cmd::insert::hf_part_fingerprint(doc, id) else {
+                continue;
+            };
+            adopted_parts.insert(g.rev_part_id, (id, fp));
             created_part_ids.insert(id);
-            id
-        };
-        let Some(fingerprint) = crate::cmd::insert::hf_part_fingerprint(doc, new_id) else {
-            continue;
+            (id, fp)
         };
         match target_out_idx {
             Some(out_idx) => {
@@ -2749,6 +2749,9 @@ fn prune_compare_hf_state(
         out_trailing_revs.insert(compare_rev_key(doc, del_id));
     }
 
+    let mut fp_cache: std::collections::HashMap<u32, Option<u64>> = std::collections::HashMap::new();
+    let mut cached_fp = |pid: u32| -> Option<u64> { *fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)) };
+
     let removed_final: Vec<crate::cmd::insert::RemovedFinalHfSlot> = prior
         .removed_final
         .into_iter()
@@ -2757,9 +2760,7 @@ fn prune_compare_hf_state(
             let rev_key = (entry.author.clone(), entry.date.clone());
             slot < 6
                 && out_trailing_revs.contains(&rev_key)
-                && section_slot(&doc.last_section, slot)
-                    .and_then(|pid| crate::cmd::insert::hf_part_fingerprint(doc, pid))
-                    .is_some_and(|fp| fp == entry.fingerprint)
+                && section_slot(&doc.last_section, slot).and_then(&mut cached_fp).is_some_and(|fp| fp == entry.fingerprint)
         })
         .collect();
 
@@ -2800,6 +2801,12 @@ fn prune_compare_hf_state(
                 old_ord_to_out_ord.insert(o_ord, n_ord);
             }
         }
+
+        // Lazily indexed map from `(slot, author, date, fp)` -> unambiguous old break ordinals
+        // (only populated once if any prior entry's ordinal shifted before this Compare).
+        type ShiftedKey = (u8, String, String, u64);
+        let mut shifted_index: Option<std::collections::HashMap<ShiftedKey, Vec<usize>>> = None;
+
         let mut seen_out_slots: std::collections::HashSet<(Option<usize>, u8)> = std::collections::HashSet::new();
         for entry in prior.inserted {
             let slot = entry.slot as usize;
@@ -2807,48 +2814,66 @@ fn prune_compare_hf_state(
             if slot >= 6 || !out_section_revs.contains(&rev_key) {
                 continue;
             }
-            let matches_sec = |sec: &SectionProps| -> bool {
-                section_slot(sec, slot).and_then(|pid| crate::cmd::insert::hf_part_fingerprint(doc, pid)).is_some_and(|fp| fp == entry.fingerprint)
-            };
             match entry.sec {
                 None => {
-                    if matches_sec(&doc.last_section) && seen_out_slots.insert((None, entry.slot)) {
+                    if section_slot(&doc.last_section, slot).and_then(&mut cached_fp) == Some(entry.fingerprint)
+                        && seen_out_slots.insert((None, entry.slot))
+                    {
                         inserted.push(crate::cmd::insert::InsertedHfSlot { sec: None, ..entry });
                     }
                 }
                 Some(o_ord) => {
-                    let resolved_old_ords: Vec<usize> = if old_break_secs.get(o_ord).is_some_and(|sec| matches_sec(sec)) {
+                    let exact_match =
+                        old_break_secs.get(o_ord).and_then(|sec| section_slot(sec, slot)).and_then(&mut cached_fp) == Some(entry.fingerprint);
+                    let resolved_old_ords: Vec<usize> = if exact_match {
                         vec![o_ord]
                     } else if entry.native_before == 0 && entry.native_after == 0 {
                         // Ordinal shifted by an earlier structural edit (e.g. `layout.break`):
-                        // locate the moved carrier break(s) matching this Compare-inserted part.
-                        let mut matching_pids: Vec<u32> = Vec::new();
-                        let mut pid_ords: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-                        for (cand_ord, sec) in old_break_secs.iter().enumerate() {
-                            if let Some(pid) = section_slot(sec, slot)
-                                && doc.parts.get(&pid).is_some_and(|part| {
-                                    wholly_inserted_single_rev_key(doc, part).as_ref() == Some(&rev_key)
-                                        && crate::cmd::insert::hf_part_fingerprint(doc, pid) == Some(entry.fingerprint)
-                                })
-                            {
-                                if !pid_ords.contains_key(&pid) {
-                                    matching_pids.push(pid);
+                        // lazily index old breaks once per operation, caching per-part checks.
+                        let idx_map = shifted_index.get_or_insert_with(|| {
+                            let mut rev_cache: std::collections::HashMap<u32, Option<(String, String)>> = std::collections::HashMap::new();
+                            let mut by_key: std::collections::HashMap<ShiftedKey, (Option<u32>, bool, Vec<usize>)> = std::collections::HashMap::new();
+                            for (cand_ord, sec) in old_break_secs.iter().enumerate() {
+                                for cand_slot in 0..6usize {
+                                    let Some(pid) = section_slot(sec, cand_slot) else { continue };
+                                    let rev_opt = rev_cache
+                                        .entry(pid)
+                                        .or_insert_with(|| doc.parts.get(&pid).and_then(|part| wholly_inserted_single_rev_key(doc, part)))
+                                        .clone();
+                                    let Some((author, date)) = rev_opt else { continue };
+                                    if !out_section_revs.contains(&(author.clone(), date.clone())) {
+                                        continue;
+                                    }
+                                    let Some(fp) = cached_fp(pid) else { continue };
+                                    let k = (cand_slot as u8, author, date, fp);
+                                    let slot_entry = by_key.entry(k).or_insert((None, false, Vec::new()));
+                                    match slot_entry.0 {
+                                        None => {
+                                            slot_entry.0 = Some(pid);
+                                            slot_entry.2.push(cand_ord);
+                                        }
+                                        Some(existing_pid) if existing_pid == pid => {
+                                            slot_entry.2.push(cand_ord);
+                                        }
+                                        Some(_) => {
+                                            slot_entry.1 = true;
+                                        }
+                                    }
                                 }
-                                pid_ords.entry(pid).or_default().push(cand_ord);
                             }
-                        }
-                        if matching_pids.len() == 1 {
-                            matching_pids.first().and_then(|pid| pid_ords.remove(pid)).unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        }
+                            by_key.into_iter().filter_map(|(k, (_, ambiguous, ords))| (!ambiguous).then_some((k, ords))).collect()
+                        });
+                        let key = (entry.slot, rev_key.0, rev_key.1, entry.fingerprint);
+                        idx_map.get(&key).cloned().unwrap_or_default()
                     } else {
                         Vec::new()
                     };
                     for resolved_old in resolved_old_ords {
                         let Some(&n_ord) = old_ord_to_out_ord.get(&resolved_old) else { continue };
                         let Some(&sec) = out_break_secs.get(n_ord) else { continue };
-                        if matches_sec(sec) && seen_out_slots.insert((Some(n_ord), entry.slot)) {
+                        if section_slot(sec, slot).and_then(&mut cached_fp) == Some(entry.fingerprint)
+                            && seen_out_slots.insert((Some(n_ord), entry.slot))
+                        {
                             inserted.push(crate::cmd::insert::InsertedHfSlot { sec: Some(n_ord), ..entry.clone() });
                         }
                     }
@@ -2957,6 +2982,7 @@ fn reconcile_deleted_sections(
         .get(ctx.del as usize)
         .map(|r| (r.author.clone(), r.date.clone()))
         .unwrap_or_else(|| (ctx.author.to_string(), ctx.date.to_string()));
+    let mut last_fp_cache: std::collections::HashMap<u32, Option<u64>> = std::collections::HashMap::new();
     let new_removed_final: Vec<crate::cmd::insert::RemovedFinalHfSlot> = removed_final_slots
         .into_iter()
         .enumerate()
@@ -2965,7 +2991,7 @@ fn reconcile_deleted_sections(
                 return None;
             }
             let pid = section_slot(&doc.last_section, slot)?;
-            let fingerprint = crate::cmd::insert::hf_part_fingerprint(doc, pid)?;
+            let fingerprint = (*last_fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)))?;
             Some(crate::cmd::insert::RemovedFinalHfSlot { slot: slot as u8, author: del_author.clone(), date: del_date.clone(), fingerprint })
         })
         .collect();
@@ -2973,7 +2999,7 @@ fn reconcile_deleted_sections(
         adopt_gained_section_parts(doc, revised, media, (&orig_secs, rev_secs.len(), &live_breaks, &trace.out_breaks), out, &gained_slots, ctx);
 
     // Prune preserved prior evidence once against the updated document state (avoiding double
-    // remapping of `old` break ordinals) and merge new records.
+    // remapping of `old` break ordinals) and merge new records in O(|old| + |new|).
     let mut state = prune_compare_hf_state(doc, old, out, trace, prior_state);
     if !state.inserted.is_empty() && !new_inserted.is_empty() {
         let out_break_secs: Vec<&SectionProps> = out.iter().filter_map(|b| b.as_para().and_then(|p| p.section.as_deref())).collect();
@@ -2988,10 +3014,21 @@ fn reconcile_deleted_sections(
         }
     }
     populate_native_twin_counts(doc, out, &mut new_inserted, &compare_pids);
-    state.removed_final.retain(|old_entry| !new_removed_final.iter().any(|n| n.slot == old_entry.slot));
-    state.removed_final.extend(new_removed_final);
-    state.inserted.retain(|old_entry| !new_inserted.iter().any(|n| n.sec == old_entry.sec && n.slot == old_entry.slot));
-    state.inserted.extend(new_inserted);
+    if !new_removed_final.is_empty() {
+        let mut new_removed_mask = [false; 6];
+        for n in &new_removed_final {
+            if let Some(flag) = new_removed_mask.get_mut(n.slot as usize) {
+                *flag = true;
+            }
+        }
+        state.removed_final.retain(|old_entry| !new_removed_mask.get(old_entry.slot as usize).copied().unwrap_or(false));
+        state.removed_final.extend(new_removed_final);
+    }
+    if !new_inserted.is_empty() {
+        let new_inserted_keys: std::collections::HashSet<(Option<usize>, u8)> = new_inserted.iter().map(|n| (n.sec, n.slot)).collect();
+        state.inserted.retain(|old_entry| !new_inserted_keys.contains(&(old_entry.sec, old_entry.slot)));
+        state.inserted.extend(new_inserted);
+    }
     if let Some(rev) = new_sep_rev
         && !state.sep_revs.contains(&rev)
     {
