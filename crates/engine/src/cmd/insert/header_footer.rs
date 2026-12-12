@@ -316,6 +316,10 @@ pub(crate) struct RemovedFinalHfSlot {
     pub fingerprint: u64,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// One section header/footer slot (`sec`: `Some(break_ordinal)` or `None` for `doc.last_section`,
 /// `slot`: `0..6`) explicitly populated by Compare with a wholly-inserted part.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -325,6 +329,19 @@ pub(crate) struct InsertedHfSlot {
     pub author: String,
     pub date: String,
     pub fingerprint: u64,
+    /// `true` when Compare staged this gained final slot on a trailing deleted break because
+    /// `doc.last_section` still held an obsolete deleted reference.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub staged_on_deleted_break: bool,
+    /// Count of distinct non-Compare parts earlier in document order at Compare time carrying the
+    /// same `(slot, author, date, fingerprint)` — protects coincidental native twins if break
+    /// ordinals shift after structural edits.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub native_before: usize,
+    /// Count of distinct non-Compare parts later in document order at Compare time carrying the
+    /// same `(slot, author, date, fingerprint)`.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub native_after: usize,
 }
 
 /// Persisted Compare header/footer slot-evidence state.

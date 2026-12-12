@@ -509,17 +509,15 @@ fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document, state: Option<&
     (ids, retained_rev_keys, trailing_removed_final)
 }
 
-/// Whether `part` is a header or footer whose entire content (every paragraph's runs and
-/// paragraph mark, including inside any tables) is marked inserted by a revision in `allowed_revs`
-/// (and carries no deletions).
-fn is_wholly_inserted_hf_by(
-    doc: &wordcraft_doc::Document,
-    part: &wordcraft_doc::Part,
-    allowed_revs: &std::collections::BTreeSet<(String, String)>,
-) -> bool {
+/// Returns `Some((author, date))` when `part` is a header or footer whose entire content (every
+/// paragraph's runs and paragraph mark, including inside any tables) is marked inserted by a
+/// single `(author, date)` revision key and carries no deletions; `None` otherwise (short-circuiting
+/// on the first live or deleted paragraph).
+fn wholly_inserted_single_rev(doc: &wordcraft_doc::Document, part: &wordcraft_doc::Part) -> Option<(String, String)> {
     if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) || part.blocks.is_empty() {
-        return false;
+        return None;
     }
+    let mut rev_key: Option<(String, String)> = None;
     let mut saw_para = false;
     let mut stack: Vec<&wordcraft_doc::Block> = part.blocks.iter().map(|b| &**b).collect();
     while let Some(block) = stack.pop() {
@@ -527,19 +525,23 @@ fn is_wholly_inserted_hf_by(
             wordcraft_doc::Block::Para(p) => {
                 saw_para = true;
                 if p.mark.del.is_some() {
-                    return false;
+                    return None;
                 }
-                let Some(mark_ins) = p.mark.ins else { return false };
-                if !allowed_revs.contains(&del_rev_key(doc, mark_ins)) {
-                    return false;
+                let mark_key = del_rev_key(doc, p.mark.ins?);
+                if let Some(ref existing) = rev_key {
+                    if *existing != mark_key {
+                        return None;
+                    }
+                } else {
+                    rev_key = Some(mark_key);
                 }
                 for r in &p.runs {
                     if r.props.del.is_some() {
-                        return false;
+                        return None;
                     }
-                    let Some(run_ins) = r.props.ins else { return false };
-                    if !allowed_revs.contains(&del_rev_key(doc, run_ins)) {
-                        return false;
+                    let run_key = del_rev_key(doc, r.props.ins?);
+                    if rev_key.as_ref() != Some(&run_key) {
+                        return None;
                     }
                 }
             }
@@ -552,27 +554,222 @@ fn is_wholly_inserted_hf_by(
             }
         }
     }
-    saw_para
+    if saw_para { rev_key } else { None }
+}
+
+/// Resolves which `(slot, part_id)` pairs currently in `doc` correspond to Compare-inserted
+/// records in `entries` whose revision key is in `allowed_revs`.
+///
+/// Reconciles carrier break ordinals across structural edits (e.g. `layout.break` splits inserted
+/// before or inside a carrier section) by matching distinct wholly-inserted parts on content
+/// fingerprint and revision key while respecting recorded `native_before` / `native_after` twin
+/// counts so pre-existing native wholly-inserted headers are never stripped.
+fn resolve_compare_inserted_pids(
+    doc: &wordcraft_doc::Document,
+    entries: &[crate::cmd::insert::InsertedHfSlot],
+    allowed_revs: &std::collections::BTreeSet<(String, String)>,
+    only_staged_deleted: bool,
+) -> [std::collections::HashSet<u32>; 6] {
+    let mut verified: [std::collections::HashSet<u32>; 6] = std::array::from_fn(|_| std::collections::HashSet::new());
+    if entries.is_empty() || allowed_revs.is_empty() {
+        return verified;
+    }
+
+    // Collect body section breaks in document order (ordinal -> (is_deleted, slots)).
+    let mut break_info: Vec<(bool, [Option<u32>; 6])> = Vec::new();
+    for b in &doc.body {
+        if let wordcraft_doc::Block::Para(p) = &**b
+            && let Some(sec) = p.section.as_deref()
+        {
+            break_info.push((p.mark.del.is_some(), section_hf_ids(sec)));
+        }
+    }
+    let last_slots = section_hf_ids(&doc.last_section);
+
+    type EntryKey = (u8, String, String, u64);
+    let mut active_slots = [false; 6];
+    let mut groups: std::collections::HashMap<EntryKey, Vec<&crate::cmd::insert::InsertedHfSlot>> = std::collections::HashMap::new();
+    for entry in entries {
+        let slot = entry.slot as usize;
+        if slot >= 6 {
+            continue;
+        }
+        let rev_key = (entry.author.clone(), entry.date.clone());
+        if !allowed_revs.contains(&rev_key) {
+            continue;
+        }
+        if only_staged_deleted && !entry.staged_on_deleted_break && !entry.sec.and_then(|ord| break_info.get(ord)).is_some_and(|(is_del, _)| *is_del)
+        {
+            continue;
+        }
+        if let Some(flag) = active_slots.get_mut(slot) {
+            *flag = true;
+        }
+        groups.entry((entry.slot, rev_key.0, rev_key.1, entry.fingerprint)).or_default().push(entry);
+    }
+    if groups.is_empty() {
+        return verified;
+    }
+
+    // Scan document carriers once, caching per-part revision and fingerprint checks so each
+    // distinct part ID is traversed at most once.
+    let mut rev_cache: std::collections::HashMap<u32, Option<(String, String)>> = std::collections::HashMap::new();
+    let mut fp_cache: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    // Per key: distinct matching part IDs in document order of first appearance.
+    let mut key_pids: std::collections::HashMap<EntryKey, Vec<u32>> = std::collections::HashMap::new();
+    let mut key_pid_seen: std::collections::HashSet<(EntryKey, u32)> = std::collections::HashSet::new();
+    // Per `(slot, pid)`: all carrier ordinals (`Some(ord)` or `None` for `last_section`) referencing it.
+    let mut pid_carriers: std::collections::HashMap<(u8, u32), Vec<Option<usize>>> = std::collections::HashMap::new();
+
+    let mut visit_carrier = |carrier: Option<usize>, is_del_break: bool, slots: [Option<u32>; 6]| {
+        if only_staged_deleted && !is_del_break {
+            return;
+        }
+        for (slot, active) in active_slots.iter().enumerate() {
+            if !*active {
+                continue;
+            }
+            let Some(pid) = slots.get(slot).copied().flatten() else { continue };
+            let rev_opt = rev_cache.entry(pid).or_insert_with(|| doc.parts.get(&pid).and_then(|part| wholly_inserted_single_rev(doc, part))).clone();
+            let Some(rev_key) = rev_opt else { continue };
+            if !allowed_revs.contains(&rev_key) {
+                continue;
+            }
+            let Some(fp) = (match fp_cache.entry(pid) {
+                std::collections::hash_map::Entry::Occupied(o) => Some(*o.get()),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    doc.parts.get(&pid).map(|part| *v.insert(crate::cmd::insert::hf_part_fingerprint(part)))
+                }
+            }) else {
+                continue;
+            };
+            let key: EntryKey = (slot as u8, rev_key.0, rev_key.1, fp);
+            if !groups.contains_key(&key) {
+                continue;
+            }
+            pid_carriers.entry((slot as u8, pid)).or_default().push(carrier);
+            if key_pid_seen.insert((key.clone(), pid)) {
+                key_pids.entry(key).or_default().push(pid);
+            }
+        }
+    };
+
+    for (ord, &(is_del, slots)) in break_info.iter().enumerate() {
+        visit_carrier(Some(ord), is_del, slots);
+    }
+    visit_carrier(None, false, last_slots);
+
+    let carrier_pid = |sec: Option<usize>, slot: usize| -> Option<u32> {
+        match sec {
+            None => last_slots.get(slot).copied().flatten(),
+            Some(ord) => break_info.get(ord).and_then(|(_, slots)| slots.get(slot).copied().flatten()),
+        }
+    };
+
+    for (key, group_entries) in groups {
+        let slot = key.0 as usize;
+        let Some(pids) = key_pids.get(&key) else { continue };
+        if pids.is_empty() {
+            continue;
+        }
+        let has_native_twins = group_entries.iter().any(|e| e.native_before > 0 || e.native_after > 0);
+        if !has_native_twins {
+            if pids.len() <= group_entries.len() {
+                if let Some(dst) = verified.get_mut(slot) {
+                    dst.extend(pids.iter().copied());
+                }
+            } else {
+                // More distinct matching parts than recorded Compare entries: prefer exact ordinal
+                // matches, then closest carrier ordinals, capped at `group_entries.len()`.
+                let mut picked: std::collections::HashSet<u32> = std::collections::HashSet::new();
+                for entry in &group_entries {
+                    if let Some(pid) = carrier_pid(entry.sec, slot)
+                        && pids.contains(&pid)
+                    {
+                        picked.insert(pid);
+                    }
+                }
+                if picked.len() < group_entries.len() {
+                    let mut candidates: Vec<(usize, u32)> = pids
+                        .iter()
+                        .copied()
+                        .filter(|pid| !picked.contains(pid))
+                        .map(|pid| {
+                            let carriers = pid_carriers.get(&(key.0, pid));
+                            let min_dist = group_entries
+                                .iter()
+                                .map(|e| {
+                                    let target = e.sec.unwrap_or(break_info.len());
+                                    carriers
+                                        .and_then(|cs| cs.iter().map(|c| c.unwrap_or(break_info.len()).abs_diff(target)).min())
+                                        .unwrap_or(usize::MAX)
+                                })
+                                .min()
+                                .unwrap_or(usize::MAX);
+                            (min_dist, pid)
+                        })
+                        .collect();
+                    candidates.sort_unstable();
+                    for (_, pid) in candidates.into_iter().take(group_entries.len().saturating_sub(picked.len())) {
+                        picked.insert(pid);
+                    }
+                }
+                if let Some(dst) = verified.get_mut(slot) {
+                    dst.extend(picked);
+                }
+            }
+        } else {
+            // Coincidental native twin(s) existed at Compare time: never clear a native part.
+            let max_native = group_entries.iter().map(|e| e.native_before.saturating_add(e.native_after)).max().unwrap_or(0);
+            if pids.len() <= max_native {
+                continue;
+            }
+            if pids.len() <= max_native.saturating_add(group_entries.len()) {
+                for entry in &group_entries {
+                    if pids.len() > entry.native_before.saturating_add(entry.native_after) {
+                        let start = entry.native_before;
+                        let end = pids.len().saturating_sub(entry.native_after);
+                        if start < end
+                            && let Some(slice) = pids.get(start..end)
+                            && let Some(dst) = verified.get_mut(slot)
+                        {
+                            dst.extend(slice.iter().copied());
+                        }
+                    }
+                }
+            } else {
+                // Ambiguous extra parts alongside native twins: only clear exact recorded ordinals.
+                for entry in &group_entries {
+                    if let Some(pid) = carrier_pid(entry.sec, slot)
+                        && pids.contains(&pid)
+                        && let Some(dst) = verified.get_mut(slot)
+                    {
+                        dst.insert(pid);
+                    }
+                }
+            }
+        }
+    }
+
+    verified
 }
 
 /// Strips header/footer slots that Compare explicitly inserted (recorded in [`CompareHfState`])
 /// during Reject All, leaving ordinary tracked insertions inside pre-existing explicit headers
-/// intact to be resolved in place. Only clears a recorded slot when a matching tracked section
-/// break still exists in `doc.body`, the slot's part still matches Compare's fingerprint, and its
-/// content is wholly inserted by that revision; any part left unreferenced is removed from
-/// `doc.parts`.
+/// intact to be resolved in place. Reconciles carrier break ordinals across structural edits (such
+/// as `layout.break` splits) while requiring a matching tracked section break in `doc.body`, an
+/// intact Compare content fingerprint, and wholly-inserted content by that revision; any part left
+/// unreferenced is removed from `doc.parts`.
 fn resolve_inserted_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&crate::cmd::insert::CompareHfState>) {
     let Some(state) = state else { return };
     if state.inserted.is_empty() {
         return;
     }
     let mut section_revs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
-    let mut break_body_indices: Vec<usize> = Vec::new();
-    for (idx, b) in doc.body.iter().enumerate() {
+    for b in &doc.body {
         if let wordcraft_doc::Block::Para(p) = &**b
             && p.section.is_some()
         {
-            break_body_indices.push(idx);
             if let Some(id) = p.mark.del {
                 section_revs.insert(del_rev_key(doc, id));
             }
@@ -585,52 +782,57 @@ fn resolve_inserted_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&c
         return;
     }
 
+    let verified = resolve_compare_inserted_pids(doc, &state.inserted, &section_revs, false);
+    if verified.iter().all(std::collections::HashSet::is_empty) {
+        return;
+    }
+
     let mut cleared_ids: Vec<u32> = Vec::new();
-    for entry in &state.inserted {
-        let slot = entry.slot as usize;
-        if slot >= 6 {
+    for (slot, pids) in verified.iter().enumerate() {
+        if pids.is_empty() {
             continue;
         }
-        let rev_key = (entry.author.clone(), entry.date.clone());
-        if !section_revs.contains(&rev_key) {
+        if let Some(dst) = section_hf_slot_mut(&mut doc.last_section, slot)
+            && let Some(pid) = *dst
+            && pids.contains(&pid)
+        {
+            *dst = None;
+            cleared_ids.push(pid);
+        }
+    }
+    for blk in &mut doc.body {
+        let has_match = matches!(
+            &**blk,
+            wordcraft_doc::Block::Para(p)
+                if p.section.as_deref().is_some_and(|sec| {
+                    section_hf_ids(sec)
+                        .into_iter()
+                        .enumerate()
+                        .any(|(slot, pid)| pid.is_some_and(|id| verified.get(slot).is_some_and(|s| s.contains(&id))))
+                })
+        );
+        if !has_match {
             continue;
         }
-        let current_id = match entry.sec {
-            None => section_hf_ids(&doc.last_section).get(slot).copied().flatten(),
-            Some(ord) => break_body_indices
-                .get(ord)
-                .and_then(|&bi| doc.body.get(bi))
-                .and_then(|b| b.as_para())
-                .and_then(|p| p.section.as_deref())
-                .and_then(|sec| section_hf_ids(sec).get(slot).copied().flatten()),
-        };
-        let Some(pid) = current_id else { continue };
-        let allowed = std::collections::BTreeSet::from([rev_key]);
-        let verified = doc
-            .parts
-            .get(&pid)
-            .is_some_and(|part| crate::cmd::insert::hf_part_fingerprint(part) == entry.fingerprint && is_wholly_inserted_hf_by(doc, part, &allowed));
-        if !verified {
-            continue;
-        }
-        match entry.sec {
-            None => {
-                if let Some(dst) = section_hf_slot_mut(&mut doc.last_section, slot) {
-                    *dst = None;
-                    cleared_ids.push(pid);
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(blk)
+            && let Some(sec) = p.section.as_deref_mut()
+        {
+            let mut touched = false;
+            for (slot, pids) in verified.iter().enumerate() {
+                if pids.is_empty() {
+                    continue;
                 }
-            }
-            Some(ord) => {
-                if let Some(&bi) = break_body_indices.get(ord)
-                    && let Some(blk) = doc.body.get_mut(bi)
-                    && let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(blk)
-                    && let Some(sec) = p.section.as_deref_mut()
-                    && let Some(dst) = section_hf_slot_mut(sec, slot)
+                if let Some(dst) = section_hf_slot_mut(sec, slot)
+                    && let Some(pid) = *dst
+                    && pids.contains(&pid)
                 {
                     *dst = None;
-                    p.touch();
                     cleared_ids.push(pid);
+                    touched = true;
                 }
+            }
+            if touched {
+                p.touch();
             }
         }
     }
@@ -673,17 +875,8 @@ fn resolve_removed_final_hf_slots(doc: &mut wordcraft_doc::Document, state: Opti
         return;
     }
 
-    let is_compare_staged = |doc: &wordcraft_doc::Document, ord: usize, slot: usize, pid: u32| -> bool {
-        state.inserted.iter().any(|entry| {
-            entry.sec == Some(ord)
-                && entry.slot as usize == slot
-                && group_revs.contains(&(entry.author.clone(), entry.date.clone()))
-                && doc.parts.get(&pid).is_some_and(|part| {
-                    let allowed = std::collections::BTreeSet::from([(entry.author.clone(), entry.date.clone())]);
-                    crate::cmd::insert::hf_part_fingerprint(part) == entry.fingerprint && is_wholly_inserted_hf_by(doc, part, &allowed)
-                })
-        })
-    };
+    let verified_staged = resolve_compare_inserted_pids(doc, &state.inserted, &group_revs, true);
+    let is_compare_staged = |slot: usize, pid: u32| -> bool { verified_staged.get(slot).is_some_and(|s| s.contains(&pid)) };
 
     let mut replacements: [Option<u32>; 6] = [None; 6];
     let mut cleared_ids: Vec<u32> = Vec::new();
@@ -691,9 +884,9 @@ fn resolve_removed_final_hf_slots(doc: &mut wordcraft_doc::Document, state: Opti
 
     for (slot, flag) in active_removed.into_iter().enumerate() {
         if flag {
-            for &(_, ord, slots) in &trailing_secs {
+            for &(_, _, slots) in &trailing_secs {
                 if let Some(pid) = slots.get(slot).copied().flatten()
-                    && is_compare_staged(doc, ord, slot, pid)
+                    && is_compare_staged(slot, pid)
                 {
                     if let Some(dst) = replacements.get_mut(slot) {
                         *dst = Some(pid);
@@ -704,9 +897,9 @@ fn resolve_removed_final_hf_slots(doc: &mut wordcraft_doc::Document, state: Opti
         } else {
             // The final slot was edited/invalidated: discard any obsolete Compare-staged part on a
             // trailing deleted break so accepting the break doesn't orphan it in `doc.parts`.
-            for &(body_idx, ord, slots) in &trailing_secs {
+            for &(body_idx, _, slots) in &trailing_secs {
                 if let Some(pid) = slots.get(slot).copied().flatten()
-                    && is_compare_staged(doc, ord, slot, pid)
+                    && is_compare_staged(slot, pid)
                 {
                     drop_staged.push((body_idx, slot, pid));
                 }

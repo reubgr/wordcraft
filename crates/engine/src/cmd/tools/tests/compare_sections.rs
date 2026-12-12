@@ -3966,3 +3966,190 @@ fn chained_compare_preserves_prior_inserted_slot_ordinals_without_double_remap()
     assert_part_live(&rej, rej.sections()[2].1.headers.default.unwrap(), "Header 2", "chain-rej");
     assert_part_live(&rej, rej.last_section.headers.default.unwrap(), "Header 3", "chain-rej");
 }
+
+/// #6276 Astra finding 1: an ordinary section split (`layout.break`) after Compare shifts break
+/// ordinals; Reject All must still identify and strip every Compare-inserted header/footer slot
+/// (restoring inheritance instead of fabricating explicit empty stories), Accept All must still
+/// install a shifted Compare-staged gained final slot, and a coincidental native wholly-inserted
+/// twin with identical author/date/text must remain protected.
+#[test]
+fn reject_all_after_section_split_restores_inherited_variants_without_fabricating_empty_stories() {
+    use wordcraft_doc::{Pos, Revision, RevisionKind};
+
+    let tmp = TempTestDir::new("wc-cmp-6276-split-reject");
+
+    let add_six_set = |doc: &mut Document, tag: &str| -> SectionProps {
+        let hd = add_hf(doc, false, &format!("{tag} Default H"));
+        let hf = add_hf(doc, false, &format!("{tag} First H"));
+        let he = add_hf(doc, false, &format!("{tag} Even H"));
+        let fd = add_hf(doc, true, &format!("{tag} Default F"));
+        let ff = add_hf(doc, true, &format!("{tag} First F"));
+        let fe = add_hf(doc, true, &format!("{tag} Even F"));
+        SectionProps {
+            title_page: true,
+            headers: HeaderSet { default: Some(hd), first: Some(hf), even: Some(he) },
+            footers: HeaderSet { default: Some(fd), first: Some(ff), even: Some(fe) },
+            ..Default::default()
+        }
+    };
+
+    let sec_six_texts = |doc: &Document, sec: &SectionProps| -> [Option<String>; 6] {
+        [sec.headers.default, sec.headers.first, sec.headers.even, sec.footers.default, sec.footers.first, sec.footers.even]
+            .map(|opt| opt.map(|id| live_part_text(doc, id)))
+    };
+
+    // Case 1 (exact Astra reproducer): Start(A), Keep(inherit A), Drop(D), End(E) ->
+    // Start(A), Keep(K), End(E); save/reopen; layout.break continuous at block 0 off 2; rejectAll.
+    let mut base = Document::new();
+    base.settings.even_odd_headers = true;
+    let sec_a = add_six_set(&mut base, "SetA");
+    let sec_d = add_six_set(&mut base, "SetD");
+    let sec_e = add_six_set(&mut base, "SetE");
+    base.body = vec![
+        text_para("Start body paragraph."),
+        break_para(sec_a),
+        text_para("Keep body paragraph."),
+        break_para(SectionProps { title_page: true, ..Default::default() }),
+        text_para("Drop body paragraph."),
+        break_para(sec_d),
+        text_para("End body paragraph."),
+    ];
+    base.last_section = sec_e;
+
+    let mut rev = Document::new();
+    rev.settings.even_odd_headers = true;
+    let rev_a = add_six_set(&mut rev, "SetA");
+    let rev_k = add_six_set(&mut rev, "SetK");
+    let rev_e = add_six_set(&mut rev, "SetE");
+    rev.body = vec![
+        text_para("Start body paragraph."),
+        break_para(rev_a),
+        text_para("Keep body paragraph."),
+        break_para(rev_k),
+        text_para("End body paragraph."),
+    ];
+    rev.last_section = rev_e;
+
+    let (_, pending) = compare_and_roundtrip(&tmp, "split-repro", base, &rev);
+
+    let mut s = Session::new(pending.clone());
+    s.sel = crate::Selection::caret(Pos::body(0, 2));
+    s.run("layout.break", &json!({"kind": "continuous"})).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let rej_path = tmp.path("split-repro-rej.docx");
+    crate::io::save_path(&rej_path, &s.doc).unwrap();
+    let rej = crate::io::open_path(&rej_path).unwrap();
+
+    assert_no_dangling_or_orphaned_hf(&rej, "split-repro-rej");
+    let secs = rej.sections();
+    assert_eq!(secs.len(), 5, "extra untracked split remains: Start1, Start2, Keep, Drop, End");
+    let expected_a = [
+        Some("SetA Default H".to_string()),
+        Some("SetA First H".to_string()),
+        Some("SetA Even H".to_string()),
+        Some("SetA Default F".to_string()),
+        Some("SetA First F".to_string()),
+        Some("SetA Even F".to_string()),
+    ];
+    let expected_d = [
+        Some("SetD Default H".to_string()),
+        Some("SetD First H".to_string()),
+        Some("SetD Even H".to_string()),
+        Some("SetD Default F".to_string()),
+        Some("SetD First F".to_string()),
+        Some("SetD Even F".to_string()),
+    ];
+    let expected_e = [
+        Some("SetE Default H".to_string()),
+        Some("SetE First H".to_string()),
+        Some("SetE Even H".to_string()),
+        Some("SetE Default F".to_string()),
+        Some("SetE First F".to_string()),
+        Some("SetE Even F".to_string()),
+    ];
+    assert_eq!(sec_six_texts(&rej, secs[0].1), expected_a, "Start1 keeps SetA");
+    assert_eq!(sec_six_texts(&rej, secs[1].1), expected_a, "Start2 keeps SetA");
+    assert_eq!(sec_six_texts(&rej, secs[2].1), [None, None, None, None, None, None], "Keep inherits SetA (zero fabricated empty stories)");
+    assert_eq!(sec_six_texts(&rej, secs[3].1), expected_d, "Drop restores SetD");
+    assert_eq!(sec_six_texts(&rej, secs[4].1), expected_e, "End keeps SetE");
+
+    // Case 2: Splitting a section before a Compare-staged gained final header still installs it on Accept All.
+    let mut base_staged = Document::new();
+    let h_old_fin = add_hf(&mut base_staged, false, "Old Final H");
+    base_staged.body = vec![text_para("Keep body."), break_para(SectionProps::default()), text_para("Drop tail.")];
+    base_staged.last_section.headers.default = Some(h_old_fin);
+
+    let mut rev_staged = Document::new();
+    let h_new_fin = add_hf(&mut rev_staged, false, "New Staged Final H");
+    rev_staged.body = vec![text_para("Keep body.")];
+    rev_staged.last_section.headers.default = Some(h_new_fin);
+
+    let (_, staged_pending) = compare_and_roundtrip(&tmp, "split-staged", base_staged, &rev_staged);
+    let mut s_staged = Session::new(staged_pending);
+    s_staged.sel = crate::Selection::caret(Pos::body(0, 2));
+    s_staged.run("layout.break", &json!({"kind": "continuous"})).unwrap();
+    s_staged.run("review.acceptAll", &json!({})).unwrap();
+    let acc_path = tmp.path("split-staged-acc.docx");
+    crate::io::save_path(&acc_path, &s_staged.doc).unwrap();
+    let acc = crate::io::open_path(&acc_path).unwrap();
+    assert_no_dangling_or_orphaned_hf(&acc, "split-staged-acc");
+    assert_eq!(acc.sections().len(), 2, "untracked split survives plus final section");
+    assert_part_live(
+        &acc,
+        acc.last_section.headers.default.expect("staged final header installed despite shifted ordinal"),
+        "New Staged Final H",
+        "split-staged-acc",
+    );
+
+    // Case 3: Coincidental native wholly-inserted twin with same author/date/text stays protected
+    // even when a Compare-inserted header exists elsewhere and a section split shifts ordinals.
+    let mut twin_base = Document::new();
+    twin_base.revisions.push(Revision::new(RevisionKind::Insert, "Compare", ""));
+    let mut native_p = Paragraph::with_text("Twin Header", CharProps { ins: Some(0), ..Default::default() });
+    native_p.mark.ins = Some(0);
+    let h_native = twin_base.add_part(PartKind::Header, vec![Arc::new(Block::Para(native_p))]);
+    let h_drop = add_hf(&mut twin_base, false, "Drop H");
+    let h_end = add_hf(&mut twin_base, false, "End H");
+    twin_base.body = vec![
+        text_para("Native Twin Section."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_native), ..Default::default() }, ..Default::default() }),
+        text_para("Compare Gain Section."),
+        break_para(SectionProps::default()),
+        text_para("Drop Section."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_drop), ..Default::default() }, ..Default::default() }),
+        text_para("End Section."),
+    ];
+    twin_base.last_section.headers.default = Some(h_end);
+
+    let mut twin_rev = Document::new();
+    let r_twin = add_hf(&mut twin_rev, false, "Twin Header");
+    let r_gain = add_hf(&mut twin_rev, false, "Twin Header");
+    let r_end = add_hf(&mut twin_rev, false, "End H");
+    twin_rev.body = vec![
+        text_para("Native Twin Section."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(r_twin), ..Default::default() }, ..Default::default() }),
+        text_para("Compare Gain Section."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(r_gain), ..Default::default() }, ..Default::default() }),
+        text_para("End Section."),
+    ];
+    twin_rev.last_section.headers.default = Some(r_end);
+
+    let mut s_twin = Session::new(twin_base);
+    let twin_rev_path = tmp.path("twin-rev.docx");
+    crate::io::save_path(&twin_rev_path, &twin_rev).unwrap();
+    s_twin.run("review.compare", &json!({"path": twin_rev_path.to_string_lossy(), "author": "Compare", "date": "", "showIn": "new"})).unwrap();
+    let twin_cmp_path = tmp.path("twin-cmp.docx");
+    crate::io::save_path(&twin_cmp_path, &s_twin.doc).unwrap();
+    let mut s_twin_rt = Session::new(crate::io::open_path(&twin_cmp_path).unwrap());
+    s_twin_rt.sel = crate::Selection::caret(Pos::body(0, 3));
+    s_twin_rt.run("layout.break", &json!({"kind": "continuous"})).unwrap();
+    s_twin_rt.run("review.rejectAll", &json!({})).unwrap();
+    let twin_rej_path = tmp.path("twin-rej.docx");
+    crate::io::save_path(&twin_rej_path, &s_twin_rt.doc).unwrap();
+    let twin_rej = crate::io::open_path(&twin_rej_path).unwrap();
+    assert_no_dangling_or_orphaned_hf(&twin_rej, "twin-rej");
+    let twin_secs = twin_rej.sections();
+    assert_eq!(twin_secs.len(), 5);
+    assert!(twin_secs[1].1.headers.default.is_some(), "pre-existing native twin keeps explicit header slot (resolved in place)");
+    assert_eq!(twin_secs[2].1.headers.default, None, "Compare-inserted slot is still stripped after split");
+}
