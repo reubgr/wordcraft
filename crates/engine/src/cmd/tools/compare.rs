@@ -4,7 +4,7 @@ use super::{
     Arc, Block, CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, RevisionKind, Selection, Session, StoryRef, Value, json, p,
     para_block,
 };
-use crate::cmd::fmt_revisions::{MAX_DEPTH, clear_block_revisions, clear_para_revisions};
+use crate::cmd::fmt_revisions::{MAX_DEPTH, clean_matched_block_revisions, clean_matched_para_revisions, clean_revised_block_revisions};
 use wordcraft_doc::para::OBJ;
 
 /// Compare and Combine take the same settings.
@@ -98,6 +98,10 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let mut media_map = BTreeMap::new();
     let notes = prepare_notes(&mut s.doc, &mut revised, &mut raw_media, &mut media_map, &opts, compare_notes);
     let old: Vec<Arc<Block>> = s.doc.body.clone();
+    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
+    let ins = (s.doc.revisions.len() - 1) as u32;
+    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
+    let del = (s.doc.revisions.len() - 1) as u32;
     let mut new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         let mut frag = revised.body_fragment();
         for b in &mut frag.blocks {
@@ -105,7 +109,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         }
         for part in frag.parts.values_mut() {
             for b in &mut part.blocks {
-                clear_block_revisions(b);
+                clean_revised_block_revisions(b, Some(del));
                 remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
             }
         }
@@ -121,10 +125,6 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     // Its paragraphs name the revised document's lists: they name the result's (the original's
     // where the definitions match), so a copied paragraph keeps its list and its number (#6900).
     s.doc.adopt_lists(&revised.numbering, &mut new);
-    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
-    let ins = (s.doc.revisions.len() - 1) as u32;
-    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
-    let del = (s.doc.revisions.len() - 1) as u32;
     let mut char_fallbacks = 0usize;
     let mut table_fallbacks = 0usize;
     let (out, mut changes) = {
@@ -438,14 +438,16 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         let mut p = pb.clone();
-                        clear_para_revisions(&mut p);
+                        let del_changed = clean_matched_para_revisions(pa, &mut p, ctx.ins as usize, ctx.del);
+                        let mut fmt_changed = false;
                         if ctx.opts.formatting && pa.text == pb.text {
                             let baseline = p.clone();
                             let before = doc.revisions.len();
                             crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
-                            if doc.revisions.len() > before || para_changed_ignoring_refs(&p, &baseline) {
-                                ctx.changes = ctx.changes.saturating_add(1);
-                            }
+                            fmt_changed = doc.revisions.len() > before || para_changed_ignoring_refs(&p, &baseline);
+                        }
+                        if del_changed || fmt_changed {
+                            ctx.changes = ctx.changes.saturating_add(1);
                         }
                         out.push(para_block(p));
                     }
@@ -453,8 +455,8 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
                 } else if let Some(x) = b.or(a) {
                     let mut kept = x.clone();
-                    if b.is_some() {
-                        clear_block_revisions(&mut kept);
+                    if b.is_some() && clean_revised_block_revisions(&mut kept, Some(ctx.del)) {
+                        ctx.changes = ctx.changes.saturating_add(1);
                     }
                     out.push(kept);
                 }
@@ -1367,20 +1369,22 @@ fn diff_matched_table(
             // `fmt_change` records at adoption, then property-compare so only Compare's
             // own changes are tracked on the kept revised table.
             let mut t = (*bb).clone();
-            clear_block_revisions(&mut t);
+            let del_changed = clean_matched_block_revisions(ab, &mut t, ctx.ins as usize, ctx.del);
+            let mut fmt_changed = false;
             if ctx.opts.formatting {
                 let baseline = t.clone();
                 let before = doc.revisions.len();
                 crate::cmd::fmt_revisions::compare_block(ab, &mut t, depth, &mut doc.revisions, ctx.author, ctx.date);
-                if doc.revisions.len() > before || block_changed_ignoring_refs(&t, &baseline, depth) {
-                    ctx.changes = ctx.changes.saturating_add(1);
-                }
+                fmt_changed = doc.revisions.len() > before || block_changed_ignoring_refs(&t, &baseline, depth);
+            }
+            if del_changed || fmt_changed {
+                ctx.changes = ctx.changes.saturating_add(1);
             }
             out.push(t);
         } else if let Some(x) = b.or(a) {
             let mut kept = x.clone();
-            if b.is_some() {
-                clear_block_revisions(&mut kept);
+            if b.is_some() && clean_revised_block_revisions(&mut kept, Some(ctx.del)) {
+                ctx.changes = ctx.changes.saturating_add(1);
             }
             out.push(kept);
         }
@@ -1390,7 +1394,7 @@ fn diff_matched_table(
         if let Some(x) = a.or(b) {
             let mut kept = x.clone();
             if a.is_none() {
-                clear_block_revisions(&mut kept);
+                clean_revised_block_revisions(&mut kept, Some(ctx.del));
             }
             out.push(kept);
         }

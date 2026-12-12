@@ -5319,34 +5319,139 @@ fn compare_clears_revised_prior_revisions_on_matched_paragraph() {
     assert_eq!(r_docx["changes"], 0, "matching live props with foreign para revisions is zero changes: {r_docx}");
     assert_no_para_revisions(&s_docx.doc, s_docx.doc.body[0].as_para().unwrap(), "docx");
 
-    // 2. Native JSON with run `del`, `mark.ins`, and `props.num_change` at dangling index 5.
+    // 2. Native JSON with `mark.ins` and `props.num_change` at dangling index 5 (no pending
+    //    deletion): foreign non-deletion metadata is cleared with zero changes, matching direct
+    //    resolution of both endpoints.
     let mut rev_json = make_rev();
     if let Block::Para(p) = Arc::make_mut(&mut rev_json.body[0]) {
-        p.runs[0].props.del = Some(4);
         p.mark.ins = Some(4);
         p.props.num_change = Some(Box::new(NumChange { rev: 5, original: "1.".into() }));
     }
-    rev_json.revisions.push(prior_rev(RevisionKind::Delete, 5));
+    rev_json.revisions.push(prior_rev(RevisionKind::Insert, 5));
     rev_json.revisions.push(prior_rev(RevisionKind::Format, 6));
     let (s_json, r_json) = compare_saved_json("para_clear_json", make_orig(), &rev_json, json!({"author": "Comparer"}));
     assert_eq!(r_json["changes"], 0, "matching live props (json) is zero changes: {r_json}");
     assert_no_para_revisions(&s_json.doc, s_json.doc.body[0].as_para().unwrap(), "json");
 
+    let mut direct_rej = Session::new(make_orig());
+    direct_rej.run("review.rejectAll", &json!({})).unwrap();
     let mut rej = Session::new(s_json.doc.clone());
     rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej.doc.plain_text(StoryRef::Body), direct_rej.doc.plain_text(StoryRef::Body));
     let p_rej = rej.doc.body[0].as_para().unwrap();
-    assert_eq!(p_rej.plain_text(), "Same text");
-    assert_eq!(p_rej.runs[0].props.bold, Some(true));
-    assert_eq!(p_rej.mark.italic, Some(true));
-    assert_eq!(p_rej.props.align, Some(Align::Center));
+    assert_eq!(p_rej.runs[0].props.bold, direct_rej.doc.body[0].as_para().unwrap().runs[0].props.bold);
+    assert_eq!(p_rej.mark.italic, direct_rej.doc.body[0].as_para().unwrap().mark.italic);
+    assert_eq!(p_rej.props.align, direct_rej.doc.body[0].as_para().unwrap().props.align);
 
+    let mut direct_acc = Session::new(rev_json.clone());
+    direct_acc.run("review.acceptAll", &json!({})).unwrap();
     let mut acc = Session::new(s_json.doc.clone());
     acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(acc.doc.plain_text(StoryRef::Body), direct_acc.doc.plain_text(StoryRef::Body));
     let p_acc = acc.doc.body[0].as_para().unwrap();
-    assert_eq!(p_acc.plain_text(), "Same text");
-    assert_eq!(p_acc.runs[0].props.bold, Some(true));
-    assert_eq!(p_acc.mark.italic, Some(true));
-    assert_eq!(p_acc.props.align, Some(Align::Center));
+    assert_eq!(p_acc.runs[0].props.bold, direct_acc.doc.body[0].as_para().unwrap().runs[0].props.bold);
+    assert_eq!(p_acc.mark.italic, direct_acc.doc.body[0].as_para().unwrap().mark.italic);
+    assert_eq!(p_acc.props.align, direct_acc.doc.body[0].as_para().unwrap().props.align);
+}
+
+/// Endpoint equivalence (#5570 item 1): a pending deletion on a matched revised paragraph (run
+/// `del` or paragraph-mark `del`, top-level or inside a matched table cell) must never be silently
+/// stripped into live content. Compare rebinds it to a valid Delete revision and reports a change,
+/// so Compare -> Accept All equals direct Accept All on `revised` and Compare -> Reject All equals
+/// direct Reject All on `original`.
+#[test]
+fn compare_matched_revised_deletions_preserve_endpoint_equivalence() {
+    let del_rev = |author: &str| wordcraft_doc::Revision {
+        kind: RevisionKind::Delete,
+        author: author.into(),
+        date: "2021-06-01T00:00:00Z".into(),
+        date_utc: None,
+        move_name: None,
+    };
+
+    // 1. Run deletion on matched paragraph: original = "x\ny", revised = "[del: x]\ny".
+    let orig_run = Document::from_text("x\ny");
+    let mut rev_run = Document::from_text("x\ny");
+    rev_run.revisions.push(del_rev("RevisedPrior"));
+    if let Block::Para(p) = Arc::make_mut(&mut rev_run.body[0]) {
+        p.runs[0].props.del = Some(0);
+    }
+    let mut direct_acc_run = Session::new(rev_run.clone());
+    direct_acc_run.run("review.acceptAll", &json!({})).unwrap();
+    let mut direct_rej_run = Session::new(orig_run.clone());
+    direct_rej_run.run("review.rejectAll", &json!({})).unwrap();
+
+    let (s_run, r_run) = compare_saved_json("rev_run_del", orig_run, &rev_run, json!({"author": "Comparer"}));
+    assert_eq!(r_run["changes"], 1, "revised pending run deletion is a real change: {r_run}");
+    let p0 = s_run.doc.body[0].as_para().unwrap();
+    let del_idx = p0.runs[0].props.del.expect("deletion remains tracked");
+    let rec = s_run.doc.revisions.get(del_idx as usize).expect("del rev index valid");
+    assert_eq!(rec.kind, RevisionKind::Delete);
+    assert_eq!(rec.author, "Comparer");
+
+    let mut cmp_acc_run = Session::new(s_run.doc.clone());
+    cmp_acc_run.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(cmp_acc_run.doc.plain_text(StoryRef::Body), direct_acc_run.doc.plain_text(StoryRef::Body));
+    assert!(cmp_acc_run.doc.revisions.is_empty());
+
+    let mut cmp_rej_run = Session::new(s_run.doc.clone());
+    cmp_rej_run.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(cmp_rej_run.doc.plain_text(StoryRef::Body), direct_rej_run.doc.plain_text(StoryRef::Body));
+    assert!(cmp_rej_run.doc.revisions.is_empty());
+
+    // 2. Paragraph-mark deletion on matched paragraph: original = "x\ny", revised = "x[mark.del]\ny".
+    let orig_mark = Document::from_text("x\ny");
+    let mut rev_mark = Document::from_text("x\ny");
+    rev_mark.revisions.push(del_rev("RevisedPrior"));
+    if let Block::Para(p) = Arc::make_mut(&mut rev_mark.body[0]) {
+        p.mark.del = Some(0);
+    }
+    let mut direct_acc_mark = Session::new(rev_mark.clone());
+    direct_acc_mark.run("review.acceptAll", &json!({})).unwrap();
+    let mut direct_rej_mark = Session::new(orig_mark.clone());
+    direct_rej_mark.run("review.rejectAll", &json!({})).unwrap();
+
+    let (s_mark, r_mark) = compare_saved_json("rev_mark_del", orig_mark, &rev_mark, json!({"author": "Comparer"}));
+    assert_eq!(r_mark["changes"], 1, "revised pending mark deletion is a real change: {r_mark}");
+    let m_idx = s_mark.doc.body[0].as_para().unwrap().mark.del.expect("mark deletion remains tracked");
+    let m_rec = s_mark.doc.revisions.get(m_idx as usize).expect("mark del rev index valid");
+    assert_eq!(m_rec.kind, RevisionKind::Delete);
+    assert_eq!(m_rec.author, "Comparer");
+
+    let mut cmp_acc_mark = Session::new(s_mark.doc.clone());
+    cmp_acc_mark.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(cmp_acc_mark.doc.plain_text(StoryRef::Body), direct_acc_mark.doc.plain_text(StoryRef::Body));
+    assert!(cmp_acc_mark.doc.revisions.is_empty());
+
+    let mut cmp_rej_mark = Session::new(s_mark.doc.clone());
+    cmp_rej_mark.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(cmp_rej_mark.doc.plain_text(StoryRef::Body), direct_rej_mark.doc.plain_text(StoryRef::Body));
+    assert!(cmp_rej_mark.doc.revisions.is_empty());
+
+    // 3. Matched table cell paragraph carrying a pending revised run deletion.
+    let orig_tbl = table_doc(|t| {
+        t.rows[0].cells[0].blocks =
+            vec![para_block(Paragraph::with_text("x", CharProps::default())), para_block(Paragraph::with_text("y", CharProps::default()))];
+    });
+    let mut rev_tbl = table_doc(|t| {
+        let mut px = Paragraph::with_text("x", CharProps::default());
+        px.runs[0].props.del = Some(0);
+        t.rows[0].cells[0].blocks = vec![para_block(px), para_block(Paragraph::with_text("y", CharProps::default()))];
+    });
+    rev_tbl.revisions.push(del_rev("RevisedPrior"));
+    let mut direct_acc_tbl = Session::new(rev_tbl.clone());
+    direct_acc_tbl.run("review.acceptAll", &json!({})).unwrap();
+    let mut direct_rej_tbl = Session::new(orig_tbl.clone());
+    direct_rej_tbl.run("review.rejectAll", &json!({})).unwrap();
+
+    let (s_tbl, r_tbl) = compare_saved_json("rev_tbl_run_del", orig_tbl, &rev_tbl, json!({"author": "Comparer"}));
+    assert_eq!(r_tbl["changes"], 1, "revised table-cell run deletion is a real change: {r_tbl}");
+    let mut cmp_acc_tbl = Session::new(s_tbl.doc.clone());
+    cmp_acc_tbl.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(cmp_acc_tbl.doc.plain_text(StoryRef::Body), direct_acc_tbl.doc.plain_text(StoryRef::Body));
+    let mut cmp_rej_tbl = Session::new(s_tbl.doc.clone());
+    cmp_rej_tbl.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(cmp_rej_tbl.doc.plain_text(StoryRef::Body), direct_rej_tbl.doc.plain_text(StoryRef::Body));
 }
 
 /// A pre-existing revised-side `run.ins = Some(0)` must not collide with Compare's own `Insert`

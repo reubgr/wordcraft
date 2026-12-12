@@ -60,6 +60,9 @@ struct Recorder<'a> {
     /// from either input: a record exists in the result only when Compare itself creates one for a
     /// stripped-property difference.
     clear_prior: bool,
+    /// Set by [`compare_formatting`], [`compare_block`], and [`compare_section`] so run formatting
+    /// is never suppressed as the author's own live insertion (`own_insert`).
+    compare_mode: bool,
 }
 
 impl Recorder<'_> {
@@ -130,7 +133,7 @@ impl Recorder<'_> {
         while let (Some((x, pb)), Some((y, pa))) = (rb.get(i), ra.get(j)) {
             let (from, to) = (x.start.max(y.start), x.end.min(y.end));
             // Formatting text the author is inserting themselves changes the insertion, as in Word.
-            let own_insert = pa.ins.and_then(|i| self.revisions.get(i as usize)).is_some_and(|r| r.author == self.author);
+            let own_insert = !self.compare_mode && pa.ins.and_then(|i| self.revisions.get(i as usize)).is_some_and(|r| r.author == self.author);
             if from < to
                 && !own_insert
                 && let Some(want) = self.change(*pb, *pa, CharProps::formatting, |c| &c.fmt_change)
@@ -307,6 +310,7 @@ pub(crate) fn record(s: &mut Session, id: &str, before: &Document) {
         rid: None,
         keep_section_refs: false,
         clear_prior: false,
+        compare_mode: false,
     };
     r.blocks(&before.body, &mut doc.body, 0);
     for (k, pb) in &before.parts {
@@ -344,6 +348,7 @@ impl ParaPropTracker {
             rid: None,
             keep_section_refs: false,
             clear_prior: false,
+            compare_mode: false,
         };
         r.change(before, after, ParaProps::formatting, |p| &p.fmt_change)
             .map(|Replacement(change)| change)
@@ -369,6 +374,7 @@ pub(crate) fn record_para_props(s: &mut Session, story: StoryRef, path: &Path, b
         rid: None,
         keep_section_refs: false,
         clear_prior: false,
+        compare_mode: false,
     };
     if let Some(Replacement(want)) = r.change(before, &after, ParaProps::formatting, |p| &p.fmt_change) {
         let p = s.doc.para_mut(story, path)?;
@@ -376,6 +382,34 @@ pub(crate) fn record_para_props(s: &mut Session, story: StoryRef, path: &Path, b
         p.touch();
     }
     Ok(())
+}
+
+/// Whether `p` carries any tracked formatting/numbering revision metadata (`fmt_change` or
+/// `num_change`, excluding text `ins`/`del`).
+fn para_has_fmt_revisions(p: &Paragraph) -> bool {
+    p.runs.iter().any(|r| r.props.fmt_change.is_some())
+        || p.mark.fmt_change.is_some()
+        || p.props.fmt_change.is_some()
+        || p.props.num_change.is_some()
+        || p.section.as_deref().is_some_and(|s| s.fmt_change.is_some())
+}
+
+/// Clears tracked formatting/numbering revision metadata from `p` without touching text `ins`/`del`.
+fn clear_para_fmt_revisions(p: &mut Paragraph) {
+    if !para_has_fmt_revisions(p) {
+        return;
+    }
+    for r in &mut p.runs {
+        r.props.fmt_change = None;
+    }
+    p.mark.fmt_change = None;
+    p.props.fmt_change = None;
+    p.props.num_change = None;
+    if let Some(sect) = p.section.as_deref_mut() {
+        sect.fmt_change = None;
+    }
+    p.normalize();
+    p.touch();
 }
 
 /// Whether `p` carries any tracked revision metadata (run or paragraph-mark `ins`/`del`/`fmt_change`,
@@ -390,19 +424,29 @@ fn para_has_revisions(p: &Paragraph) -> bool {
         || p.section.as_deref().is_some_and(|s| s.fmt_change.is_some())
 }
 
-/// Clears all tracked revision metadata from `p` (runs, paragraph mark, paragraph props, numbering
-/// change, and embedded section) without altering visible formatting.
-pub(crate) fn clear_para_revisions(p: &mut Paragraph) {
+/// Cleans foreign tracked revision metadata from a revised paragraph `p`. Foreign `ins`,
+/// `fmt_change`, `num_change`, and embedded-section `fmt_change` are cleared. When `rebind_del` is
+/// `Some(del_rev)`, any pending run or paragraph-mark deletion is rebound to `del_rev` so Accept All
+/// still deletes it (never silently promoting deleted text to live content); when `None`, deletions
+/// are stripped too. Returns whether any deletion was rebound.
+pub(crate) fn clean_revised_para_revisions(p: &mut Paragraph, rebind_del: Option<u32>) -> bool {
     if !para_has_revisions(p) {
-        return;
+        return false;
     }
+    let mut rebound_del = false;
     for r in &mut p.runs {
         r.props.ins = None;
-        r.props.del = None;
+        if r.props.del.is_some() {
+            r.props.del = rebind_del;
+            rebound_del |= rebind_del.is_some();
+        }
         r.props.fmt_change = None;
     }
     p.mark.ins = None;
-    p.mark.del = None;
+    if p.mark.del.is_some() {
+        p.mark.del = rebind_del;
+        rebound_del |= rebind_del.is_some();
+    }
     p.mark.fmt_change = None;
     p.props.fmt_change = None;
     p.props.num_change = None;
@@ -411,6 +455,97 @@ pub(crate) fn clear_para_revisions(p: &mut Paragraph) {
     }
     p.normalize();
     p.touch();
+    rebound_del
+}
+
+/// Cleans foreign tracked revision metadata from a matched revised paragraph `p` against its
+/// original counterpart `orig` (whose valid revision indices are `< orig_rev_len`), preserving
+/// endpoint equivalence with direct Accept All (revised) and direct Reject All (original):
+/// - Foreign `ins`/`fmt_change`/`num_change`/section `fmt_change` on `p` are cleared.
+/// - Pending `del` on `p` (runs or mark) stays deletable on Accept All: if `orig` already carried
+///   a valid `del` on the same range/mark, that original revision is kept; otherwise it is rebound
+///   to `compare_del` and counted as a new Compare change.
+/// - Valid pending `ins` on `orig` (runs when `orig.text == p.text`, and mark) is preserved so
+///   Reject All still removes it.
+/// Returns whether Compare had to attribute at least one newly rebound deletion to `compare_del`.
+pub(crate) fn clean_matched_para_revisions(orig: &Paragraph, p: &mut Paragraph, orig_rev_len: usize, compare_del: u32) -> bool {
+    let valid_orig = |rev: Option<u32>| rev.filter(|&r| (r as usize) < orig_rev_len);
+    let same_text = orig.text == p.text;
+    let orig_has_ins = valid_orig(orig.mark.ins).is_some() || (same_text && orig.runs.iter().any(|r| valid_orig(r.props.ins).is_some()));
+    if !para_has_revisions(p) && !orig_has_ins {
+        return false;
+    }
+
+    let rev_run_dels: Vec<std::ops::Range<usize>> = if p.runs.iter().any(|r| r.props.del.is_some()) {
+        p.run_ranges().filter_map(|(range, c)| c.del.is_some().then_some(range)).collect()
+    } else {
+        Vec::new()
+    };
+    let rev_mark_del = p.mark.del.is_some();
+
+    clean_revised_para_revisions(p, None);
+
+    let mut new_del_change = false;
+    let mut restored_any = false;
+    if !rev_run_dels.is_empty() {
+        if same_text {
+            let orig_runs: Vec<_> = orig.run_ranges().collect();
+            let (mut i, mut j) = (0usize, 0usize);
+            while let (Some(dr), Some((or, oc))) = (rev_run_dels.get(i), orig_runs.get(j)) {
+                let (from, to) = (dr.start.max(or.start), dr.end.min(or.end));
+                if from < to {
+                    let rev = match valid_orig(oc.del) {
+                        Some(r) => r,
+                        None => {
+                            new_del_change = true;
+                            compare_del
+                        }
+                    };
+                    let _ = p.format(from, to, &|c| c.del = Some(rev));
+                    restored_any = true;
+                }
+                if dr.end <= or.end {
+                    i += 1;
+                }
+                if or.end <= dr.end {
+                    j += 1;
+                }
+            }
+        } else {
+            for dr in rev_run_dels {
+                let _ = p.format(dr.start, dr.end, &|c| c.del = Some(compare_del));
+                new_del_change = true;
+                restored_any = true;
+            }
+        }
+    }
+    if same_text && orig.runs.iter().any(|r| valid_orig(r.props.ins).is_some()) {
+        for (range, oc) in orig.run_ranges() {
+            if let Some(orig_ins) = valid_orig(oc.ins) {
+                let _ = p.format(range.start, range.end, &|c| c.ins = Some(orig_ins));
+                restored_any = true;
+            }
+        }
+    }
+    if rev_mark_del {
+        p.mark.del = Some(match valid_orig(orig.mark.del) {
+            Some(r) => r,
+            None => {
+                new_del_change = true;
+                compare_del
+            }
+        });
+        restored_any = true;
+    }
+    if let Some(orig_ins) = valid_orig(orig.mark.ins) {
+        p.mark.ins = Some(orig_ins);
+        restored_any = true;
+    }
+    if restored_any {
+        p.normalize();
+        p.touch();
+    }
+    new_del_change
 }
 
 /// Whether `b` (a paragraph, table, or any nested block inside table cells at any depth) carries
@@ -447,17 +582,85 @@ fn block_has_revisions(b: &Block) -> bool {
     false
 }
 
-/// Clears every tracked revision record in `b` (paragraphs, runs, marks, embedded sections, tables,
-/// rows including per-row `exceptions`, cells, and nested blocks at any depth) without altering
-/// visible properties. No-op (without cloning `Arc`) when none are present.
-pub(crate) fn clear_block_revisions(b: &mut Arc<Block>) {
-    if !block_has_revisions(b) {
+/// Whether `b` carries any tracked formatting/merge revision metadata (excluding paragraph text
+/// `ins`/`del`).
+fn block_has_fmt_revisions(b: &Block) -> bool {
+    let mut stack = vec![b];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Block::Para(p) => {
+                if para_has_fmt_revisions(p) {
+                    return true;
+                }
+            }
+            Block::Table(t) => {
+                if t.props.fmt_change.is_some() {
+                    return true;
+                }
+                for row in &t.rows {
+                    if row.props.fmt_change.is_some() || row.props.exceptions.as_deref().is_some_and(|e| e.fmt_change.is_some()) {
+                        return true;
+                    }
+                    for cell in &row.cells {
+                        if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() {
+                            return true;
+                        }
+                        for cb in &cell.blocks {
+                            stack.push(cb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Clears tracked formatting/merge revision metadata in `b` at any depth without touching paragraph
+/// text `ins`/`del`.
+fn clear_block_fmt_revisions(b: &mut Arc<Block>) {
+    if !block_has_fmt_revisions(b) {
         return;
     }
     let mut stack = vec![Arc::make_mut(b)];
     while let Some(cur) = stack.pop() {
         match cur {
-            Block::Para(p) => clear_para_revisions(p),
+            Block::Para(p) => clear_para_fmt_revisions(p),
+            Block::Table(t) => {
+                t.props.fmt_change = None;
+                for row in &mut t.rows {
+                    row.props.fmt_change = None;
+                    if let Some(ex) = row.props.exceptions.as_deref_mut() {
+                        ex.fmt_change = None;
+                    }
+                    for cell in &mut row.cells {
+                        cell.props.fmt_change = None;
+                        cell.props.merge_change = None;
+                        for cb in &mut cell.blocks {
+                            if block_has_fmt_revisions(cb) {
+                                stack.push(Arc::make_mut(cb));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Cleans every foreign tracked revision record in `b` (paragraphs, runs, marks, embedded sections,
+/// tables, rows including per-row `exceptions`, cells, and nested blocks at any depth). When
+/// `rebind_del` is `Some(del_rev)`, pending paragraph run/mark deletions are rebound to `del_rev`
+/// instead of being silently promoted to live content. Returns whether any deletion was rebound.
+pub(crate) fn clean_revised_block_revisions(b: &mut Arc<Block>, rebind_del: Option<u32>) -> bool {
+    if !block_has_revisions(b) {
+        return false;
+    }
+    let mut rebound_del = false;
+    let mut stack = vec![Arc::make_mut(b)];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Block::Para(p) => rebound_del |= clean_revised_para_revisions(p, rebind_del),
             Block::Table(t) => {
                 t.props.fmt_change = None;
                 for row in &mut t.rows {
@@ -478,13 +681,74 @@ pub(crate) fn clear_block_revisions(b: &mut Arc<Block>) {
             }
         }
     }
+    rebound_del
+}
+
+/// Cleans foreign tracked revisions in a matched revised block `new` against its original
+/// counterpart `orig`, preserving valid original `ins`/`del` on matching paragraphs and rebinding
+/// revised-only deletions to `compare_del` at any nesting depth. Returns whether Compare had to
+/// attribute at least one newly rebound deletion to `compare_del`.
+pub(crate) fn clean_matched_block_revisions(orig: &Block, new: &mut Arc<Block>, orig_rev_len: usize, compare_del: u32) -> bool {
+    let mut new_del_change = false;
+    let mut stack: Vec<(Option<&Block>, &mut Arc<Block>)> = vec![(Some(orig), new)];
+    while let Some((o_opt, n_arc)) = stack.pop() {
+        match (o_opt, &**n_arc) {
+            (Some(Block::Para(op)), Block::Para(_)) => {
+                let valid_orig_ins = op.mark.ins.is_some_and(|r| (r as usize) < orig_rev_len)
+                    || op.runs.iter().any(|r| r.props.ins.is_some_and(|i| (i as usize) < orig_rev_len));
+                if block_has_revisions(n_arc) || valid_orig_ins {
+                    if let Block::Para(np) = Arc::make_mut(n_arc) {
+                        new_del_change |= clean_matched_para_revisions(op, np, orig_rev_len, compare_del);
+                    }
+                }
+            }
+            (Some(Block::Table(ot)), Block::Table(nt)) => {
+                let needs_self = nt.props.fmt_change.is_some()
+                    || nt.rows.iter().any(|r| {
+                        r.props.fmt_change.is_some()
+                            || r.props.exceptions.as_deref().is_some_and(|e| e.fmt_change.is_some())
+                            || r.cells.iter().any(|c| c.props.fmt_change.is_some() || c.props.merge_change.is_some())
+                    });
+                let needs_descend = block_has_revisions(n_arc) || o_opt.is_some_and(block_has_revisions);
+                if !needs_self && !needs_descend {
+                    continue;
+                }
+                let Block::Table(nt) = Arc::make_mut(n_arc) else { continue };
+                nt.props.fmt_change = None;
+                let same_rows = ot.rows.len() == nt.rows.len();
+                for (r_idx, row) in nt.rows.iter_mut().enumerate() {
+                    row.props.fmt_change = None;
+                    if let Some(ex) = row.props.exceptions.as_deref_mut() {
+                        ex.fmt_change = None;
+                    }
+                    let o_row = same_rows.then(|| ot.rows.get(r_idx)).flatten();
+                    let same_cells = o_row.is_some_and(|or| or.cells.len() == row.cells.len());
+                    for (c_idx, cell) in row.cells.iter_mut().enumerate() {
+                        cell.props.fmt_change = None;
+                        cell.props.merge_change = None;
+                        let o_cell = same_cells.then(|| o_row.and_then(|or| or.cells.get(c_idx))).flatten();
+                        let same_blocks = o_cell.is_some_and(|oc| oc.blocks.len() == cell.blocks.len());
+                        for (b_idx, cb) in cell.blocks.iter_mut().enumerate() {
+                            let ob = same_blocks.then(|| o_cell.and_then(|oc| oc.blocks.get(b_idx)).map(|x| &**x)).flatten();
+                            stack.push((ob, cb));
+                        }
+                    }
+                }
+            }
+            _ => {
+                new_del_change |= clean_revised_block_revisions(n_arc, Some(compare_del));
+            }
+        }
+    }
+    new_del_change
 }
 
 /// Compare Documents: record how paragraph `new` (the revised version, same text) is formatted
-/// differently from `old` as tracked formatting changes by `author`. Pre-existing revision records
-/// on `new` are cleared before comparison, and pre-existing records on `old` are never copied over.
+/// differently from `old` as tracked formatting changes by `author`. Pre-existing formatting
+/// revision records on `new` are cleared before comparison, and pre-existing records on `old` are
+/// never copied over.
 pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions: &mut Vec<Revision>, author: &str, date: &str) {
-    clear_para_revisions(new);
+    clear_para_fmt_revisions(new);
     let mut r = Recorder {
         author: author.to_string(),
         date: date.to_string(),
@@ -493,6 +757,7 @@ pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions
         rid: None,
         keep_section_refs: true,
         clear_prior: true,
+        compare_mode: true,
     };
     r.para(old, new);
 }
@@ -500,13 +765,13 @@ pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions
 /// Compare Documents: record how block `new` (the revised version) is formatted differently from
 /// `old` as tracked formatting changes by `author`: a paragraph's runs, mark, properties, and
 /// embedded section, or a matched table's, rows' and cells' properties (`w:sectPrChange`,
-/// `w:tblPrChange`, `w:trPrChange`, `w:tcPrChange`). Pre-existing revision records on `new` (at
-/// any nesting depth) are cleared before comparison, and pre-existing records on `old` are never
-/// copied over, so any surviving `fmt_change` is always one Compare created. A table is compared
-/// when its row count and grid match; each row's properties are compared even when another row's
-/// cell count differs (only that row's cells are then skipped).
+/// `w:tblPrChange`, `w:trPrChange`, `w:tcPrChange`). Pre-existing formatting revision records on
+/// `new` (at any nesting depth) are cleared before comparison, and pre-existing records on `old`
+/// are never copied over, so any surviving `fmt_change` is always one Compare created. A table is
+/// compared when its row count and grid match; each row's properties are compared even when another
+/// row's cell count differs (only that row's cells are then skipped).
 pub(crate) fn compare_block(old: &Arc<Block>, new: &mut Arc<Block>, depth: usize, revisions: &mut Vec<Revision>, author: &str, date: &str) {
-    clear_block_revisions(new);
+    clear_block_fmt_revisions(new);
     let mut r = Recorder {
         author: author.to_string(),
         date: date.to_string(),
@@ -515,6 +780,7 @@ pub(crate) fn compare_block(old: &Arc<Block>, new: &mut Arc<Block>, depth: usize
         rid: None,
         keep_section_refs: true,
         clear_prior: true,
+        compare_mode: true,
     };
     r.block(old, new, depth);
 }
@@ -536,6 +802,7 @@ pub(crate) fn compare_section(old: &SectionProps, new: &mut SectionProps, revisi
         rid: None,
         keep_section_refs: false,
         clear_prior: true,
+        compare_mode: true,
     };
     new.fmt_change = PropChange::boxed(r.rid(), fb);
     true
