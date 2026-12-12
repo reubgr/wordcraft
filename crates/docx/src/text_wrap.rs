@@ -714,8 +714,42 @@ struct FlatPartState {
     keep: bool,
     xml_data_start: Option<usize>,
     binary_data_start: Option<usize>,
+    binary_repair_range: Option<std::ops::Range<usize>>,
+    binary_active: bool,
+    binary_b64_len: u64,
+    binary_trailing_eq: u64,
     got_data: bool,
     pending_span: Option<PendingFlatSpan>,
+}
+
+impl FlatPartState {
+    fn push_binary_text(&mut self, text: &str) {
+        let mut saw_non_ws = false;
+        for b in text.bytes() {
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            saw_non_ws = true;
+            self.binary_b64_len = self.binary_b64_len.saturating_add(1);
+            if b == b'=' {
+                self.binary_trailing_eq = self.binary_trailing_eq.saturating_add(1);
+            } else {
+                self.binary_trailing_eq = 0;
+            }
+        }
+        // If text arrives at depth 3 after `</pkg:binaryData>` closed (inside a later sibling
+        // element), `craft_docx::flat` still appends it to the binary payload; decline to splice
+        // only the first `<pkg:binaryData>` span while still accounting for the full payload.
+        if saw_non_ws && self.binary_data_start.is_none() {
+            self.binary_repair_range = None;
+            self.pending_span = None;
+        }
+    }
+
+    fn binary_decoded_len(&self) -> u64 {
+        let effective = self.binary_b64_len.saturating_sub(self.binary_trailing_eq);
+        (effective / 4).saturating_mul(3).saturating_add((effective % 4).saturating_sub(1))
+    }
 }
 
 /// Descriptor for a candidate Flat OPC XML part.
@@ -825,17 +859,20 @@ pub(crate) fn normalize_flat_opc(bytes: &[u8]) -> Option<Vec<u8>> {
     normalize_flat_opc_with_limits(bytes, PackageLimits::DEFAULT)
 }
 
-struct FlatPartAccounting {
-    range: std::ops::Range<usize>,
-    raw_len: u64,
-    unpacked_len: u64,
+enum FlatPartAccounting {
+    Xml { range: Option<std::ops::Range<usize>>, raw_len: u64, unpacked_len: u64 },
+    Binary { range: Option<std::ops::Range<usize>>, b64_len: u64, decoded_len: u64 },
+}
+
+enum FlatOpcReplacementKind {
+    Xml { raw_len: u64, unpacked_len: u64 },
+    Binary { b64_len: u64, decoded_len: u64 },
 }
 
 struct FlatOpcReplacement {
     range: std::ops::Range<usize>,
     bytes: Vec<u8>,
-    raw_len: u64,
-    unpacked_len: u64,
+    kind: FlatOpcReplacementKind,
 }
 
 struct FlatOpcScan {
@@ -949,75 +986,7 @@ fn flat_xml_unpacked_len(frag: &[u8], outer_hoist_frames: &[FlatHoistFrame]) -> 
     (rest.len() as u64).saturating_add(hoisted as u64)
 }
 
-/// Decoded byte length of `<pkg:binaryData>` without allocating the payload, matching
-/// `craft_docx::flat::{add_base64, finish_part}` on valid base64 (including comments, processing
-/// instructions, CDATA sections, and numeric character references).
-fn flat_binary_decoded_len(raw: &[u8]) -> u64 {
-    let mut total_chars = 0u64;
-    let mut trailing_eq = 0u64;
-    let mut push_slice = |slice: &[u8]| {
-        for &b in slice {
-            if b.is_ascii_whitespace() {
-                continue;
-            }
-            total_chars = total_chars.saturating_add(1);
-            if b == b'=' {
-                trailing_eq = trailing_eq.saturating_add(1);
-            } else {
-                trailing_eq = 0;
-            }
-        }
-    };
-    let mut i = 0usize;
-    while let Some(&b) = raw.get(i) {
-        if b == b'<' {
-            let rest = raw.get(i..).unwrap_or_default();
-            if rest.starts_with(b"<!--")
-                && let Some(end) = find_slice(raw, i + 4, b"-->")
-            {
-                i = end + 3;
-                continue;
-            }
-            if rest.starts_with(b"<?")
-                && let Some(end) = find_slice(raw, i + 2, b"?>")
-            {
-                i = end + 2;
-                continue;
-            }
-            if rest.starts_with(b"<![CDATA[")
-                && let Some(end) = find_slice(raw, i + 9, b"]]>")
-            {
-                if let Some(body) = raw.get(i + 9..end) {
-                    push_slice(body);
-                }
-                i = end + 3;
-                continue;
-            }
-            break;
-        } else if b == b'&'
-            && let Some(semi) = find_byte(raw, i + 1, b';')
-            && let Some(ent) = raw.get(i + 1..semi).and_then(|s| std::str::from_utf8(s).ok())
-        {
-            let code = if let Some(hex) = ent.strip_prefix("#x") {
-                u32::from_str_radix(hex, 16).ok()
-            } else {
-                ent.strip_prefix('#').and_then(|dec| dec.parse::<u32>().ok())
-            };
-            if let Some(ch) = code.and_then(char::from_u32) {
-                let mut buf = [0u8; 4];
-                push_slice(ch.encode_utf8(&mut buf).as_bytes());
-            }
-            i = semi + 1;
-        } else {
-            push_slice(&[b]);
-            i += 1;
-        }
-    }
-    let effective = total_chars.saturating_sub(trailing_eq);
-    (effective / 4).saturating_mul(3).saturating_add((effective % 4).saturating_sub(1))
-}
-
-fn record_flat_part_accounting(
+fn record_flat_xml_accounting(
     p: &FlatPartState,
     src: &[u8],
     end_pos: usize,
@@ -1028,16 +997,11 @@ fn record_flat_part_accounting(
         && start <= end_pos
         && let Some(frag) = src.get(start..end_pos)
     {
-        part_accounting.push(FlatPartAccounting {
-            range: start..end_pos,
+        part_accounting.push(FlatPartAccounting::Xml {
+            range: Some(start..end_pos),
             raw_len: frag.len() as u64,
             unpacked_len: flat_xml_unpacked_len(frag, outer_hoist_frames),
         });
-    } else if let Some(start) = p.binary_data_start
-        && start <= end_pos
-        && let Some(frag) = src.get(start..end_pos)
-    {
-        part_accounting.push(FlatPartAccounting { range: start..end_pos, raw_len: 0, unpacked_len: flat_binary_decoded_len(frag) });
     }
 }
 
@@ -1065,18 +1029,20 @@ fn finish_flat_data_end(
                 Some(PendingFlatSpan::Xml { range: start..end_pos, xml_data_ns: popped_ns, xml_data_hoist: popped_hoist, preserve_space });
         }
     } else if let Some(start) = p.binary_data_start.take()
-        && p.keep
         && start <= end_pos
         && let Some(frag) = src.get(start..end_pos)
     {
-        if p.key.ends_with(".rels") {
-            if let Some(decoded) = decode_flat_binary_data(frag, pkg_limits.max_part)
-                && let Ok(root) = metadata_parse_options(pkg_limits.max_part).parse(&decoded)
-            {
-                rels_map.insert(p.key.clone(), parse_rels_from_el(&root));
+        p.binary_repair_range = Some(start..end_pos);
+        if p.keep {
+            if p.key.ends_with(".rels") {
+                if let Some(decoded) = decode_flat_binary_data(frag, pkg_limits.max_part)
+                    && let Ok(root) = metadata_parse_options(pkg_limits.max_part).parse(&decoded)
+                {
+                    rels_map.insert(p.key.clone(), parse_rels_from_el(&root));
+                }
+            } else {
+                p.pending_span = Some(PendingFlatSpan::Binary { range: start..end_pos });
             }
-        } else {
-            p.pending_span = Some(PendingFlatSpan::Binary { range: start..end_pos });
         }
     }
 }
@@ -1130,8 +1096,18 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                                 }
                                 None => (String::new(), false),
                             };
-                            cur_part =
-                                Some(FlatPartState { key, keep, xml_data_start: None, binary_data_start: None, got_data: false, pending_span: None });
+                            cur_part = Some(FlatPartState {
+                                key,
+                                keep,
+                                xml_data_start: None,
+                                binary_data_start: None,
+                                binary_repair_range: None,
+                                binary_active: false,
+                                binary_b64_len: 0,
+                                binary_trailing_eq: 0,
+                                got_data: false,
+                                pending_span: None,
+                            });
                         }
                     }
                     3 => {
@@ -1144,10 +1120,18 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                             } else if is_pkg_name(&ns, &name, "binaryData") {
                                 p.got_data = true;
                                 p.binary_data_start = Some(span.end);
+                                p.binary_active = true;
                             }
                         }
                     }
                     _ => {}
+                }
+            }
+            craft_xml::Event::Text(text) | craft_xml::Event::CData(text) if depth == 3 => {
+                if let Some(p) = cur_part.as_mut()
+                    && p.binary_active
+                {
+                    p.push_binary_text(&text);
                 }
             }
             craft_xml::Event::End { .. } => {
@@ -1156,7 +1140,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                 if depth == 3
                     && let Some(p) = cur_part.as_ref()
                 {
-                    record_flat_part_accounting(p, src, span.start, &hoist_frames, &mut part_accounting);
+                    record_flat_xml_accounting(p, src, span.start, &hoist_frames, &mut part_accounting);
                 }
                 let (popped_ns, popped_hoist) = if depth <= 3 {
                     (ns.pop_frame().unwrap_or_default(), hoist_frames.pop().unwrap_or_default())
@@ -1168,23 +1152,31 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                 {
                     finish_flat_data_end(p, src, span.start, (popped_ns, popped_hoist), preserve_space, pkg_limits, &mut rels_map);
                 } else if depth == 2 {
-                    if let Some(p) = cur_part.take()
-                        && let Some(pending) = p.pending_span
-                    {
-                        match pending {
-                            PendingFlatSpan::Xml { range, xml_data_ns, xml_data_hoist, preserve_space } => {
-                                part_spans.push(FlatOpcCandidate::Xml(FlatOpcPartSpan {
-                                    key: p.key,
-                                    range,
-                                    part_ns: popped_ns,
-                                    xml_data_ns,
-                                    part_hoist: popped_hoist,
-                                    xml_data_hoist,
-                                    preserve_space,
-                                }));
-                            }
-                            PendingFlatSpan::Binary { range } => {
-                                part_spans.push(FlatOpcCandidate::Binary { key: p.key, range });
+                    if let Some(p) = cur_part.take() {
+                        if p.binary_active {
+                            let decoded_len = p.binary_decoded_len();
+                            part_accounting.push(FlatPartAccounting::Binary {
+                                range: p.binary_repair_range,
+                                b64_len: p.binary_b64_len,
+                                decoded_len,
+                            });
+                        }
+                        if let Some(pending) = p.pending_span {
+                            match pending {
+                                PendingFlatSpan::Xml { range, xml_data_ns, xml_data_hoist, preserve_space } => {
+                                    part_spans.push(FlatOpcCandidate::Xml(FlatOpcPartSpan {
+                                        key: p.key,
+                                        range,
+                                        part_ns: popped_ns,
+                                        xml_data_ns,
+                                        part_hoist: popped_hoist,
+                                        xml_data_hoist,
+                                        preserve_space,
+                                    }));
+                                }
+                                PendingFlatSpan::Binary { range } => {
+                                    part_spans.push(FlatOpcCandidate::Binary { key: p.key, range });
+                                }
                             }
                         }
                     }
@@ -1260,7 +1252,11 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
                     continue;
                 }
                 let raw_len = fixed.len() as u64;
-                replacements.push(FlatOpcReplacement { range: part_span.range, bytes: fixed, raw_len, unpacked_len });
+                replacements.push(FlatOpcReplacement {
+                    range: part_span.range,
+                    bytes: fixed,
+                    kind: FlatOpcReplacementKind::Xml { raw_len, unpacked_len },
+                });
             }
             FlatOpcCandidate::Binary { key, range } => {
                 if !story_parts.contains(&key) {
@@ -1278,9 +1274,14 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
                     }
                     continue;
                 };
-                let unpacked_len = fixed.len() as u64;
+                let decoded_len = fixed.len() as u64;
                 let encoded = base64::engine::general_purpose::STANDARD.encode(&fixed).into_bytes();
-                replacements.push(FlatOpcReplacement { range, bytes: encoded, raw_len: 0, unpacked_len });
+                let b64_len = encoded.len() as u64;
+                replacements.push(FlatOpcReplacement {
+                    range,
+                    bytes: encoded,
+                    kind: FlatOpcReplacementKind::Binary { b64_len, decoded_len },
+                });
             }
         }
     }
@@ -1294,19 +1295,46 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
     let mut unpacked_total: u64 = 0;
     let mut rep_idx = 0usize;
     for part in &scan.part_accounting {
-        let (raw_len, unpacked_len) = if let Some(rep) = replacements.get(rep_idx)
-            && rep.range == part.range
-        {
-            rep_idx += 1;
-            (rep.raw_len, rep.unpacked_len)
-        } else {
-            (part.raw_len, part.unpacked_len)
-        };
         let room = pkg_limits.max_part.min(pkg_limits.max_total.saturating_sub(unpacked_total));
-        if raw_len > room || unpacked_len > room {
-            return None;
-        }
-        unpacked_total = unpacked_total.checked_add(unpacked_len)?;
+        let added = match part {
+            FlatPartAccounting::Xml { range, raw_len, unpacked_len } => {
+                let (raw_len, unpacked_len) = if let Some(pr) = range
+                    && let Some(rep) = replacements.get(rep_idx)
+                    && rep.range == *pr
+                {
+                    rep_idx += 1;
+                    match rep.kind {
+                        FlatOpcReplacementKind::Xml { raw_len, unpacked_len } => (raw_len, unpacked_len),
+                        FlatOpcReplacementKind::Binary { .. } => return None,
+                    }
+                } else {
+                    (*raw_len, *unpacked_len)
+                };
+                if raw_len > room || unpacked_len > room {
+                    return None;
+                }
+                unpacked_len
+            }
+            FlatPartAccounting::Binary { range, b64_len, decoded_len } => {
+                let (b64_len, decoded_len) = if let Some(pr) = range
+                    && let Some(rep) = replacements.get(rep_idx)
+                    && rep.range == *pr
+                {
+                    rep_idx += 1;
+                    match rep.kind {
+                        FlatOpcReplacementKind::Binary { b64_len, decoded_len } => (b64_len, decoded_len),
+                        FlatOpcReplacementKind::Xml { .. } => return None,
+                    }
+                } else {
+                    (*b64_len, *decoded_len)
+                };
+                if b64_len > max_base64_len(room) || decoded_len > room {
+                    return None;
+                }
+                decoded_len
+            }
+        };
+        unpacked_total = unpacked_total.checked_add(added)?;
         if unpacked_total > pkg_limits.max_total {
             return None;
         }
@@ -4018,5 +4046,65 @@ mod tests {
                 "exact unpacked total with hoisted xmlns:q must publish for {part_tag}"
             );
         }
+    }
+
+    #[test]
+    fn flat_opc_binary_accounting_counts_text_after_nested_element_and_checks_b64_room() {
+        let story = r#"<w:document><w:body><w:p><w:r><w:t>a<w:tab/>b</w:t></w:r></w:p></w:body></w:document>"#;
+        let w_hoisted = format!(r#" xmlns:w="{W_NS}""#).len();
+        let story_orig_u = story.len() + w_hoisted;
+
+        // 1. Nested element inside `<pkg:binaryData>`: text on both sides at depth 3 is counted,
+        // while text inside the nested element (depth 4) is ignored, matching `craft_docx::flat`.
+        let tail_b64 = base64::engine::general_purpose::STANDARD.encode(vec![b'Z'; 150]);
+        for bin_frag in [format!("QUJD<x/>{tail_b64}"), format!("QUJD<x>IGNORED_DEPTH_4</x>{tail_b64}")] {
+            let flat = format!(
+                r#"<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}"><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData>{story}</pkg:xmlData></pkg:part><pkg:part pkg:name="/word/media/b.bin" pkg:contentType="application/octet-stream"><pkg:binaryData>{bin_frag}</pkg:binaryData></pkg:part></pkg:package>"#
+            );
+            let full = normalize_flat_opc(flat.as_bytes()).expect("default limits repair");
+            let full_str = String::from_utf8(full).expect("utf8");
+            let s = full_str.find("<pkg:xmlData>").expect("s") + "<pkg:xmlData>".len();
+            let e = full_str.find("</pkg:xmlData>").expect("e");
+            let fixed_story_len = e - s;
+            let orig_total = (story_orig_u + 153) as u64;
+            let repaired_total = (fixed_story_len + w_hoisted + 153) as u64;
+            assert!(repaired_total > orig_total);
+            assert!(
+                normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_total: orig_total, ..PackageLimits::DEFAULT }).is_none(),
+                "must count binary text following nested element in {bin_frag}"
+            );
+            assert!(
+                normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_total: repaired_total, ..PackageLimits::DEFAULT }).is_some(),
+                "exact unpacked total including text after nested element must publish"
+            );
+        }
+
+        // 2. Over-padded `QQ======` (8 base64 chars -> 1 decoded byte): fits when room >= 3
+        // (`max_base64_len(3) == 8`), rejected when room == 1 (`max_base64_len(1) == 4`), whereas
+        // canonical `QQ==` (4 base64 chars -> 1 decoded byte) still fits when room == 1.
+        let overpadded = format!(
+            r#"<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}"><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData>{story}</pkg:xmlData></pkg:part><pkg:part pkg:name="/word/media/b.bin" pkg:contentType="application/octet-stream"><pkg:binaryData>QQ======</pkg:binaryData></pkg:part></pkg:package>"#
+        );
+        let canonical = overpadded.replace("QQ======", "QQ==");
+        let full = normalize_flat_opc(overpadded.as_bytes()).expect("default limits repair");
+        let full_str = String::from_utf8(full).expect("utf8");
+        let s = full_str.find("<pkg:xmlData>").expect("s") + "<pkg:xmlData>".len();
+        let e = full_str.find("</pkg:xmlData>").expect("e");
+        let story_repaired_u = (e - s) + w_hoisted;
+
+        let room1_cap = (story_repaired_u + 1) as u64;
+        let room3_cap = (story_repaired_u + 3) as u64;
+        assert!(
+            normalize_flat_opc_with_limits(overpadded.as_bytes(), PackageLimits { max_total: room1_cap, ..PackageLimits::DEFAULT }).is_none(),
+            "over-padded QQ====== (8 chars) must be rejected when room == 1 (max_base64_len(1) == 4)"
+        );
+        assert!(
+            normalize_flat_opc_with_limits(overpadded.as_bytes(), PackageLimits { max_total: room3_cap, ..PackageLimits::DEFAULT }).is_some(),
+            "over-padded QQ====== (8 chars) must publish when room == 3 (max_base64_len(3) == 8)"
+        );
+        assert!(
+            normalize_flat_opc_with_limits(canonical.as_bytes(), PackageLimits { max_total: room1_cap, ..PackageLimits::DEFAULT }).is_some(),
+            "canonical QQ== (4 chars) must still publish when room == 1"
+        );
     }
 }
