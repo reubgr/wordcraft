@@ -591,8 +591,121 @@ fn flat_opc_scan_options() -> Options<'static> {
     }
 }
 
+struct FlatHoistFrameInner {
+    decls: Box<[(String, usize)]>,
+    total_bytes: usize,
+}
+
+/// Cached eligible inherited `xmlns` declarations from one Flat OPC outer start tag
+/// (`<pkg:package>`, `<pkg:part>`, or `<pkg:xmlData>`), matching `craft_docx::flat::{ns_decls, with_scope}`.
+///
+/// Each entry stores `(attr_key, hoisted_bytes)` where `attr_key` is `"xmlns"` or `"xmlns:<prefix>"`
+/// and `hoisted_bytes` is the exact serialized byte length of ` {k}="{raw_v}"` measured once from
+/// the raw start tag without retaining the URI bytes.
+#[derive(Clone, Default)]
+struct FlatHoistFrame(Option<Rc<FlatHoistFrameInner>>);
+
+impl FlatHoistFrame {
+    fn from_raw_start_tag(raw_tag: &[u8]) -> Self {
+        let Some(lt) = raw_tag.iter().position(|&b| b == b'<') else {
+            return Self(None);
+        };
+        let mut i = lt + 1;
+        while let Some(&b) = raw_tag.get(i) {
+            if b.is_ascii_whitespace() || b == b'>' || b == b'/' {
+                break;
+            }
+            i += 1;
+        }
+        let mut raw_decls: Vec<(String, usize)> = Vec::new();
+        let mut taken = 0usize;
+        while let Some(&b) = raw_tag.get(i) {
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if b == b'>' || b == b'/' {
+                break;
+            }
+            let name_start = i;
+            while let Some(&c) = raw_tag.get(i) {
+                if c.is_ascii_whitespace() || matches!(c, b'=' | b'>' | b'/') {
+                    break;
+                }
+                i += 1;
+            }
+            let attr_name = raw_tag.get(name_start..i).unwrap_or_default();
+            while raw_tag.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            if raw_tag.get(i) != Some(&b'=') {
+                continue;
+            }
+            i += 1;
+            while raw_tag.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            let Some(&q) = raw_tag.get(i).filter(|&&c| c == b'"' || c == b'\'') else {
+                while let Some(&c) = raw_tag.get(i) {
+                    if c.is_ascii_whitespace() || c == b'>' || c == b'/' {
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            };
+            i += 1;
+            let val_start = i;
+            let Some(val_end) = find_byte(raw_tag, val_start, q) else {
+                break;
+            };
+            let raw_val = raw_tag.get(val_start..val_end).unwrap_or_default();
+            i = val_end + 1;
+            // Match `craft_docx::flat::ns_decls`: filter `xmlns*` and `!value.contains(b'"')`
+            // BEFORE applying `.take(256)`. `xmlns:pkg` consumes one of the 256 slots and is
+            // excluded afterward in `with_scope`.
+            if !(attr_name == b"xmlns" || attr_name.starts_with(b"xmlns:")) {
+                continue;
+            }
+            if raw_val.contains(&b'"') {
+                continue;
+            }
+            if taken >= 256 {
+                break;
+            }
+            taken += 1;
+            if attr_name == b"xmlns:pkg" {
+                continue;
+            }
+            let key = String::from_utf8_lossy(attr_name);
+            let val_len = String::from_utf8_lossy(raw_val).len();
+            // ` {k}="{v}"`
+            let hoisted_bytes = key.len().saturating_add(val_len).saturating_add(4);
+            raw_decls.push((key.into_owned(), hoisted_bytes));
+        }
+        if raw_decls.is_empty() {
+            return Self(None);
+        }
+        // Innermost (last) duplicate key on the same tag wins, matching `with_scope`'s `.rev()`.
+        let mut seen: HashSet<String> = HashSet::with_capacity(raw_decls.len());
+        let mut dedup: Vec<(String, usize)> = Vec::with_capacity(raw_decls.len());
+        let mut total_bytes = 0usize;
+        for (key, bytes) in raw_decls.into_iter().rev() {
+            if seen.insert(key.clone()) {
+                total_bytes = total_bytes.saturating_add(bytes);
+                dedup.push((key, bytes));
+            }
+        }
+        Self(Some(Rc::new(FlatHoistFrameInner { decls: dedup.into_boxed_slice(), total_bytes })))
+    }
+
+    fn decls(&self) -> &[(String, usize)] {
+        self.0.as_deref().map_or(&[], |inner| &inner.decls)
+    }
+}
+
 enum PendingFlatSpan {
-    Xml { range: std::ops::Range<usize>, xml_data_ns: NsFrame, preserve_space: bool },
+    Xml { range: std::ops::Range<usize>, xml_data_ns: NsFrame, xml_data_hoist: FlatHoistFrame, preserve_space: bool },
     Binary { range: std::ops::Range<usize> },
 }
 
@@ -613,12 +726,18 @@ struct FlatOpcPartSpan {
     range: std::ops::Range<usize>,
     part_ns: NsFrame,
     xml_data_ns: NsFrame,
+    part_hoist: FlatHoistFrame,
+    xml_data_hoist: FlatHoistFrame,
     preserve_space: bool,
 }
 
 impl FlatOpcPartSpan {
     fn materialize_scope(&self, pkg_ns: &NsFrame) -> [NsFrame; 3] {
         [pkg_ns.clone(), self.part_ns.clone(), self.xml_data_ns.clone()]
+    }
+
+    fn materialize_hoist(&self, pkg_hoist: &FlatHoistFrame) -> [FlatHoistFrame; 3] {
+        [pkg_hoist.clone(), self.part_hoist.clone(), self.xml_data_hoist.clone()]
     }
 }
 
@@ -721,6 +840,7 @@ struct FlatOpcReplacement {
 
 struct FlatOpcScan {
     pkg_ns: NsFrame,
+    pkg_hoist: FlatHoistFrame,
     seen: HashSet<String>,
     ct_stories: Vec<String>,
     rels_map: HashMap<String, Vec<RelEntry>>,
@@ -751,8 +871,8 @@ fn flat_root_tag_start(frag: &[u8]) -> Option<usize> {
     }
 }
 
-/// Collect `xmlns` / `xmlns:*` prefixes already declared on the root start tag at `rest`.
-fn root_tag_declared_ns_prefixes(rest: &[u8]) -> HashSet<&str> {
+/// Collect `xmlns` / `xmlns:*` attribute keys already declared on the root start tag at `rest`.
+fn root_tag_declared_ns_keys(rest: &[u8]) -> HashSet<&str> {
     let mut declared = HashSet::new();
     if rest.first() != Some(&b'<') {
         return declared;
@@ -805,10 +925,10 @@ fn root_tag_declared_ns_prefixes(rest: &[u8]) -> HashSet<&str> {
                 }
             }
         }
-        if attr_name == b"xmlns" {
-            declared.insert("");
-        } else if let Some(prefix) = attr_name.strip_prefix(b"xmlns:").and_then(|p| std::str::from_utf8(p).ok()) {
-            declared.insert(prefix);
+        if (attr_name == b"xmlns" || attr_name.starts_with(b"xmlns:"))
+            && let Ok(key) = std::str::from_utf8(attr_name)
+        {
+            declared.insert(key);
         }
     }
     declared
@@ -816,13 +936,13 @@ fn root_tag_declared_ns_prefixes(rest: &[u8]) -> HashSet<&str> {
 
 /// Unpacked byte length of an inline `<pkg:xmlData>` fragment after `craft_docx::flat::with_scope`
 /// strips leading prolog/whitespace and hoists inherited `xmlns` declarations onto the root tag.
-fn flat_xml_unpacked_len(frag: &[u8], outer_frames: &[NsFrame]) -> u64 {
+fn flat_xml_unpacked_len(frag: &[u8], outer_hoist_frames: &[FlatHoistFrame]) -> u64 {
     let Some(open) = flat_root_tag_start(frag) else {
         return frag.len() as u64;
     };
     let rest = frag.get(open..).unwrap_or_default();
-    let declared = root_tag_declared_ns_prefixes(rest);
-    let hoisted = outer_hoisted_ns_bytes_with(|prefix| declared.contains(prefix), outer_frames);
+    let declared = root_tag_declared_ns_keys(rest);
+    let hoisted = flat_hoisted_ns_bytes(&declared, outer_hoist_frames);
     (rest.len() as u64).saturating_add(hoisted as u64)
 }
 
@@ -898,7 +1018,7 @@ fn record_flat_part_accounting(
     p: &FlatPartState,
     src: &[u8],
     end_pos: usize,
-    outer_frames: &[NsFrame],
+    outer_hoist_frames: &[FlatHoistFrame],
     part_accounting: &mut Vec<FlatPartAccounting>,
 ) {
     if let Some(start) = p.xml_data_start
@@ -908,7 +1028,7 @@ fn record_flat_part_accounting(
         part_accounting.push(FlatPartAccounting {
             range: start..end_pos,
             raw_len: frag.len() as u64,
-            unpacked_len: flat_xml_unpacked_len(frag, outer_frames),
+            unpacked_len: flat_xml_unpacked_len(frag, outer_hoist_frames),
         });
     } else if let Some(start) = p.binary_data_start
         && start <= end_pos
@@ -922,11 +1042,12 @@ fn finish_flat_data_end(
     p: &mut FlatPartState,
     src: &[u8],
     end_pos: usize,
-    popped_ns: NsFrame,
+    popped: (NsFrame, FlatHoistFrame),
     preserve_space: bool,
     pkg_limits: PackageLimits,
     rels_map: &mut HashMap<String, Vec<RelEntry>>,
 ) {
+    let (popped_ns, popped_hoist) = popped;
     if let Some(start) = p.xml_data_start.take()
         && p.keep
         && start <= end_pos
@@ -937,7 +1058,8 @@ fn finish_flat_data_end(
                 rels_map.insert(p.key.clone(), parse_rels_from_el(&root));
             }
         } else if frag.len() as u64 <= pkg_limits.max_part && might_have_element_inside_text_tag_utf8(frag) {
-            p.pending_span = Some(PendingFlatSpan::Xml { range: start..end_pos, xml_data_ns: popped_ns, preserve_space });
+            p.pending_span =
+                Some(PendingFlatSpan::Xml { range: start..end_pos, xml_data_ns: popped_ns, xml_data_hoist: popped_hoist, preserve_space });
         }
     } else if let Some(start) = p.binary_data_start.take()
         && p.keep
@@ -961,7 +1083,9 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
     let mut depth = 0usize;
     let mut part_entries = 0u64;
     let mut ns = NsScope::default();
+    let mut hoist_frames: Vec<FlatHoistFrame> = Vec::with_capacity(3);
     let mut pkg_ns = NsFrame::default();
+    let mut pkg_hoist = FlatHoistFrame::default();
     let mut seen: HashSet<String> = HashSet::new();
     let mut ct_stories: Vec<String> = Vec::new();
     let mut rels_map: HashMap<String, Vec<RelEntry>> = HashMap::new();
@@ -976,6 +1100,8 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                 let span = events.span();
                 if depth <= 3 {
                     ns.push_attrs(&attrs);
+                    let raw_tag = src.get(span.start..span.end).unwrap_or_default();
+                    hoist_frames.push(FlatHoistFrame::from_raw_start_tag(raw_tag));
                 }
                 match depth {
                     1 => {
@@ -1027,24 +1153,30 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                 if depth == 3
                     && let Some(p) = cur_part.as_ref()
                 {
-                    record_flat_part_accounting(p, src, span.start, &ns.frames, &mut part_accounting);
+                    record_flat_part_accounting(p, src, span.start, &hoist_frames, &mut part_accounting);
                 }
-                let popped_ns = if depth <= 3 { ns.pop_frame().unwrap_or_default() } else { NsFrame::default() };
+                let (popped_ns, popped_hoist) = if depth <= 3 {
+                    (ns.pop_frame().unwrap_or_default(), hoist_frames.pop().unwrap_or_default())
+                } else {
+                    (NsFrame::default(), FlatHoistFrame::default())
+                };
                 if depth == 3
                     && let Some(p) = cur_part.as_mut()
                 {
-                    finish_flat_data_end(p, src, span.start, popped_ns, preserve_space, pkg_limits, &mut rels_map);
+                    finish_flat_data_end(p, src, span.start, (popped_ns, popped_hoist), preserve_space, pkg_limits, &mut rels_map);
                 } else if depth == 2 {
                     if let Some(p) = cur_part.take()
                         && let Some(pending) = p.pending_span
                     {
                         match pending {
-                            PendingFlatSpan::Xml { range, xml_data_ns, preserve_space } => {
+                            PendingFlatSpan::Xml { range, xml_data_ns, xml_data_hoist, preserve_space } => {
                                 part_spans.push(FlatOpcCandidate::Xml(FlatOpcPartSpan {
                                     key: p.key,
                                     range,
                                     part_ns: popped_ns,
                                     xml_data_ns,
+                                    part_hoist: popped_hoist,
+                                    xml_data_hoist,
                                     preserve_space,
                                 }));
                             }
@@ -1055,6 +1187,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                     }
                 } else if depth == 1 {
                     pkg_ns = popped_ns;
+                    pkg_hoist = popped_hoist;
                 }
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
@@ -1065,7 +1198,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
         }
     }
 
-    Some(FlatOpcScan { pkg_ns, seen, ct_stories, rels_map, part_spans, part_accounting })
+    Some(FlatOpcScan { pkg_ns, pkg_hoist, seen, ct_stories, rels_map, part_spans, part_accounting })
 }
 
 fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Option<Vec<u8>> {
@@ -1118,8 +1251,8 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
                 let mut w = Writer::new();
                 w.tree(&story_root);
                 let fixed = w.finish().into_bytes();
-                let hoisted_bytes = outer_hoisted_ns_bytes(&story_root, &outer_frames);
-                let unpacked_len = (fixed.len() as u64).saturating_add(hoisted_bytes as u64);
+                let outer_hoist = part_span.materialize_hoist(&scan.pkg_hoist);
+                let unpacked_len = flat_xml_unpacked_len(&fixed, &outer_hoist);
                 if unpacked_len > pkg_limits.max_part {
                     continue;
                 }
@@ -1929,41 +2062,23 @@ fn outer_hoisted_ns_count(root: &El, outer_frames: &[NsFrame]) -> usize {
 }
 
 /// Compute the byte overhead that Flat OPC unpacking (`craft_docx::flat::ns_decls` + `with_scope`)
-/// adds when hoisting inherited `xmlns` declarations (capped at the first 256 `xmlns*` attributes
-/// per outer element, including `xmlns:pkg`, then excluding `xmlns:pkg`) onto `root`.
-fn outer_hoisted_ns_bytes(root: &El, outer_frames: &[NsFrame]) -> usize {
-    outer_hoisted_ns_bytes_with(
-        |prefix| {
-            if prefix.is_empty() {
-                root.attrs.iter().any(|(k, _)| k == "xmlns")
-            } else {
-                root.attrs.iter().any(|(k, _)| k.strip_prefix("xmlns:") == Some(prefix))
-            }
-        },
-        outer_frames,
-    )
-}
-
-fn outer_hoisted_ns_bytes_with(is_declared: impl Fn(&str) -> bool, outer_frames: &[NsFrame]) -> usize {
+/// adds when hoisting cached raw inherited `xmlns` declarations onto an inline root tag whose
+/// already-declared `xmlns` / `xmlns:*` keys are in `declared`.
+fn flat_hoisted_ns_bytes(declared: &HashSet<&str>, outer_frames: &[FlatHoistFrame]) -> usize {
+    if declared.is_empty() {
+        let mut non_empty = outer_frames.iter().filter_map(|f| f.0.as_deref());
+        match (non_empty.next(), non_empty.next()) {
+            (None, _) => return 0,
+            (Some(only), None) => return only.total_bytes,
+            (Some(_), Some(_)) => {}
+        }
+    }
     let mut seen: HashSet<&str> = HashSet::new();
     let mut extra = 0usize;
     for frame in outer_frames.iter().rev() {
-        for (prefix, uri) in frame.as_slice().iter().take(256).rev() {
-            if prefix == "pkg" || uri.contains('"') || !seen.insert(prefix.as_str()) {
-                continue;
-            }
-            if !is_declared(prefix) {
-                let key_len = if prefix.is_empty() { "xmlns".len() } else { "xmlns:".len().saturating_add(prefix.len()) };
-                let val_len: usize = uri
-                    .bytes()
-                    .map(|b| match b {
-                        b'&' => 5,
-                        b'<' | b'>' => 4,
-                        _ => 1,
-                    })
-                    .sum();
-                // ` {k}="{v}"`
-                extra = extra.saturating_add(key_len).saturating_add(val_len).saturating_add(4);
+        for (key, bytes) in frame.decls() {
+            if seen.insert(key.as_str()) && !declared.contains(key.as_str()) {
+                extra = extra.saturating_add(*bytes);
             }
         }
     }
@@ -3486,6 +3601,8 @@ mod tests {
             range: 0..1,
             part_ns: NsFrame::from_vec(vec![("q".into(), W_NS.into())]),
             xml_data_ns: NsFrame::default(),
+            part_hoist: FlatHoistFrame::default(),
+            xml_data_hoist: FlatHoistFrame::default(),
             preserve_space: false,
         };
         let s2 = FlatOpcPartSpan {
@@ -3493,6 +3610,8 @@ mod tests {
             range: 1..2,
             part_ns: NsFrame::default(),
             xml_data_ns: NsFrame::from_vec(vec![("z".into(), W_NS.into())]),
+            part_hoist: FlatHoistFrame::default(),
+            xml_data_hoist: FlatHoistFrame::default(),
             preserve_space: true,
         };
         let m1 = s1.materialize_scope(&pkg_ns);
@@ -3786,5 +3905,78 @@ mod tests {
                 .is_some(),
             "exact inline unpacked total must publish"
         );
+    }
+
+    #[test]
+    fn flat_opc_hoisted_ns_uses_raw_spelling_and_filters_before_256_cap() {
+        let story = r#"<w:document><w:body><w:p><w:r><w:t>a<w:tab/>b</w:t></w:r></w:p></w:body></w:document>"#;
+        let w_hoisted = format!(r#" xmlns:w="{W_NS}""#).len();
+        // Raw spelling `urn:&#65;...` is 4 bytes longer per char ref than decoded `urn:A...`.
+        let raw_val = format!("urn:{}", "&#65;".repeat(40));
+        let q_hoisted = format!(r#" xmlns:q="{raw_val}""#).len();
+        // Single-quoted value containing `&quot;` has no literal `"` in raw bytes -> kept by flat.rs.
+        let quot_raw = "urn:a&quot;b";
+        let quot_hoisted = format!(r#" xmlns:e="{quot_raw}""#).len();
+        // Single-quoted value containing literal `"` -> filtered BEFORE `.take(256)`.
+        let flat = format!(
+            r#"<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:bad='has"quote' xmlns:w="{W_NS}" xmlns:q="{raw_val}" xmlns:e='{quot_raw}'><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData>{story}</pkg:xmlData></pkg:part><pkg:part pkg:name="/customXml/a.xml" pkg:contentType="application/xml"><pkg:xmlData><a/></pkg:xmlData></pkg:part></pkg:package>"#
+        );
+        let full = normalize_flat_opc(flat.as_bytes()).expect("default limits repair");
+        let full_str = String::from_utf8(full).expect("utf8");
+        let s = full_str.find("<pkg:xmlData>").expect("s") + "<pkg:xmlData>".len();
+        let e = full_str.find("</pkg:xmlData>").expect("e");
+        let fixed_story_len = e - s;
+        let hoisted_per_part = w_hoisted + q_hoisted + quot_hoisted;
+        let orig_total = (story.len() + hoisted_per_part + 4 + hoisted_per_part) as u64;
+        let repaired_total = (fixed_story_len + hoisted_per_part + 4 + hoisted_per_part) as u64;
+        assert!(repaired_total > orig_total);
+        assert!(
+            normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_total: orig_total, ..PackageLimits::DEFAULT }).is_none(),
+            "raw inherited xmlns spelling must prevent publishing past max_total"
+        );
+        assert!(
+            normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_total: repaired_total, ..PackageLimits::DEFAULT }).is_some(),
+            "exact raw inherited xmlns unpacked total must publish"
+        );
+
+        // Verify filter-before-256 cap directly: `xmlns:bad='x"y'` does not consume one of the 256
+        // slots, while `xmlns:pkg` does consume a slot and is then excluded from hoisting.
+        let mut tag = String::from(r#"<pkg:package xmlns:bad='x"y' xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage""#);
+        let mut expected_bytes = 0usize;
+        for i in 0..256 {
+            let decl = format!(r#" xmlns:n{i:03}="urn:{i:03}""#);
+            // Slot 0 is xmlns:pkg; slots 1..=255 are n000..=n254; n255 is past the 256 cap.
+            if i < 255 {
+                expected_bytes += decl.len();
+            }
+            tag.push_str(&decl);
+        }
+        tag.push('>');
+        let frame = FlatHoistFrame::from_raw_start_tag(tag.as_bytes());
+        assert_eq!(frame.decls().len(), 255, "xmlns:bad must not consume a slot, xmlns:pkg must consume one");
+        assert_eq!(flat_hoisted_ns_bytes(&HashSet::new(), &[frame]), expected_bytes);
+    }
+
+    #[test]
+    fn flat_opc_large_inherited_ns_cached_across_many_parts() {
+        let big_uri = format!("urn:{}", "a".repeat(4 * 1024 * 1024));
+        let n_parts = 2000usize;
+        let mut flat = String::with_capacity(big_uri.len() + n_parts * 120 + 512);
+        flat.push_str(&format!(
+            r#"<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}" xmlns:big="{big_uri}">"#
+        ));
+        flat.push_str(
+            r#"<pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData><w:document><w:body><w:p><w:r><w:t>a<w:tab/>b</w:t></w:r></w:p></w:body></w:document></pkg:xmlData></pkg:part>"#,
+        );
+        for i in 0..n_parts {
+            flat.push_str(&format!(
+                r#"<pkg:part pkg:name="/p{i}.xml" pkg:contentType="application/xml"><pkg:xmlData><a/></pkg:xmlData></pkg:part>"#
+            ));
+        }
+        flat.push_str("</pkg:package>");
+        let res = normalize_flat_opc(flat.as_bytes());
+        // Total unpacked bytes exceed MAX_TOTAL (2001 * 4 MiB > 256 MiB), so repair must decline
+        // without rescanning the 4 MiB URI on every part.
+        assert!(res.is_none());
     }
 }
