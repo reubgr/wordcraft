@@ -540,73 +540,17 @@ fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document, state: Option<&
     (ids, retained_rev_keys, trailing_removed_final)
 }
 
-/// Returns `Some((author, date))` when `part` is a header or footer whose entire content (every
-/// paragraph's runs and paragraph mark, including inside any tables) is marked inserted by a
-/// single `(author, date)` revision key and carries no deletions; `None` otherwise (short-circuiting
-/// on the first live or deleted paragraph).
-fn wholly_inserted_single_rev(doc: &wordcraft_doc::Document, part: &wordcraft_doc::Part) -> Option<(std::sync::Arc<str>, std::sync::Arc<str>)> {
-    if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) || part.blocks.is_empty() {
-        return None;
-    }
-    let mut rev_key: Option<(std::sync::Arc<str>, std::sync::Arc<str>)> = None;
-    let mut saw_para = false;
-    let mut stack: Vec<&wordcraft_doc::Block> = part.blocks.iter().map(|b| &**b).collect();
-    while let Some(block) = stack.pop() {
-        match block {
-            wordcraft_doc::Block::Para(p) => {
-                saw_para = true;
-                if p.mark.del.is_some() {
-                    return None;
-                }
-                let mark_key = del_rev_key(doc, p.mark.ins?);
-                if let Some(ref existing) = rev_key {
-                    if *existing != mark_key {
-                        return None;
-                    }
-                } else {
-                    rev_key = Some(mark_key);
-                }
-                for r in &p.runs {
-                    if r.props.del.is_some() {
-                        return None;
-                    }
-                    let run_key = del_rev_key(doc, r.props.ins?);
-                    if rev_key.as_ref() != Some(&run_key) {
-                        return None;
-                    }
-                }
-            }
-            wordcraft_doc::Block::Table(t) => {
-                for row in &t.rows {
-                    for cell in &row.cells {
-                        stack.extend(cell.blocks.iter().map(|b| &**b));
-                    }
-                }
-            }
-        }
-    }
-    if saw_para { rev_key } else { None }
-}
-
 /// Resolves which `(slot, part_id)` pairs currently in `doc` correspond to Compare-inserted
 /// records in `entries` whose revision key is in `allowed_revs`.
-///
-/// Reconciles carrier break ordinals across structural edits (e.g. `layout.break` splits inserted
-/// before or inside a carrier section) by matching distinct wholly-inserted parts on content
-/// fingerprint and revision key while respecting recorded `native_before` / `native_after` twin
-/// counts so pre-existing native wholly-inserted headers are never stripped.
 fn resolve_compare_inserted_pids(
     doc: &wordcraft_doc::Document,
     entries: &[crate::cmd::insert::InsertedHfSlot],
     allowed_revs: &std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)>,
     only_staged_deleted: bool,
 ) -> [std::collections::HashSet<u32>; 6] {
-    let mut verified: [std::collections::HashSet<u32>; 6] = std::array::from_fn(|_| std::collections::HashSet::new());
     if entries.is_empty() || allowed_revs.is_empty() {
-        return verified;
+        return std::array::from_fn(|_| std::collections::HashSet::new());
     }
-
-    // Collect body section breaks in document order (ordinal -> (is_deleted, slots)).
     let mut break_info: Vec<(bool, [Option<u32>; 6])> = Vec::new();
     for b in &doc.body {
         if let wordcraft_doc::Block::Para(p) = &**b
@@ -616,173 +560,16 @@ fn resolve_compare_inserted_pids(
         }
     }
     let last_slots = section_hf_ids(&doc.last_section);
-
-    type EntryKey = (u8, std::sync::Arc<str>, std::sync::Arc<str>, u64);
-    let mut active_slots = [false; 6];
-    let mut groups: std::collections::HashMap<EntryKey, Vec<&crate::cmd::insert::InsertedHfSlot>> = std::collections::HashMap::new();
-    for entry in entries {
-        let slot = entry.slot as usize;
-        if slot >= 6 {
-            continue;
-        }
-        let rev_key = (entry.author.clone(), entry.date.clone());
-        if !allowed_revs.contains(&rev_key) {
-            continue;
-        }
-        if only_staged_deleted && !entry.staged_on_deleted_break && !entry.sec.and_then(|ord| break_info.get(ord)).is_some_and(|(is_del, _)| *is_del)
-        {
-            continue;
-        }
-        if let Some(flag) = active_slots.get_mut(slot) {
-            *flag = true;
-        }
-        groups.entry((entry.slot, rev_key.0, rev_key.1, entry.fingerprint)).or_default().push(entry);
-    }
-    if groups.is_empty() {
-        return verified;
-    }
-
-    // Scan document carriers once, caching per-part revision and fingerprint checks so each
-    // distinct part ID is traversed at most once.
-    let mut rev_cache: std::collections::HashMap<u32, Option<(std::sync::Arc<str>, std::sync::Arc<str>)>> = std::collections::HashMap::new();
-    let mut fp_cache: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
-    // Per key: distinct matching part IDs in document order of first appearance.
-    let mut key_pids: std::collections::HashMap<EntryKey, Vec<u32>> = std::collections::HashMap::new();
-    let mut key_pid_seen: std::collections::HashSet<(EntryKey, u32)> = std::collections::HashSet::new();
-    // Per `(slot, pid)`: all carrier ordinals (`Some(ord)` or `None` for `last_section`) referencing it.
-    let mut pid_carriers: std::collections::HashMap<(u8, u32), Vec<Option<usize>>> = std::collections::HashMap::new();
-
-    let mut visit_carrier = |carrier: Option<usize>, is_del_break: bool, slots: [Option<u32>; 6]| {
-        if only_staged_deleted && !is_del_break {
-            return;
-        }
-        for (slot, active) in active_slots.iter().enumerate() {
-            if !*active {
-                continue;
-            }
-            let Some(pid) = slots.get(slot).copied().flatten() else { continue };
-            let rev_opt = rev_cache.entry(pid).or_insert_with(|| doc.parts.get(&pid).and_then(|part| wholly_inserted_single_rev(doc, part))).clone();
-            let Some(rev_key) = rev_opt else { continue };
-            if !allowed_revs.contains(&rev_key) {
-                continue;
-            }
-            let Some(fp) = (match fp_cache.entry(pid) {
-                std::collections::hash_map::Entry::Occupied(o) => Some(*o.get()),
-                std::collections::hash_map::Entry::Vacant(v) => crate::cmd::insert::hf_part_fingerprint(doc, pid).map(|f| *v.insert(f)),
-            }) else {
-                continue;
-            };
-            let key: EntryKey = (slot as u8, rev_key.0, rev_key.1, fp);
-            if !groups.contains_key(&key) {
-                continue;
-            }
-            pid_carriers.entry((slot as u8, pid)).or_default().push(carrier);
-            if key_pid_seen.insert((key.clone(), pid)) {
-                key_pids.entry(key).or_default().push(pid);
-            }
-        }
-    };
-
-    for (ord, &(is_del, slots)) in break_info.iter().enumerate() {
-        visit_carrier(Some(ord), is_del, slots);
-    }
-    visit_carrier(None, false, last_slots);
-
-    let carrier_pid = |sec: Option<usize>, slot: usize| -> Option<u32> {
-        match sec {
-            None => last_slots.get(slot).copied().flatten(),
-            Some(ord) => break_info.get(ord).and_then(|(_, slots)| slots.get(slot).copied().flatten()),
-        }
-    };
-
-    for (key, group_entries) in groups {
-        let slot = key.0 as usize;
-        let Some(pids) = key_pids.get(&key) else { continue };
-        if pids.is_empty() {
-            continue;
-        }
-        let has_native_twins = group_entries.iter().any(|e| e.native_before > 0 || e.native_after > 0);
-        if !has_native_twins {
-            if pids.len() <= group_entries.len() {
-                if let Some(dst) = verified.get_mut(slot) {
-                    dst.extend(pids.iter().copied());
-                }
-            } else {
-                // More distinct matching parts than recorded Compare entries: prefer exact ordinal
-                // matches, then closest carrier ordinals, capped at `group_entries.len()`.
-                let pid_set: std::collections::HashSet<u32> = pids.iter().copied().collect();
-                let mut picked: std::collections::HashSet<u32> = std::collections::HashSet::new();
-                for entry in &group_entries {
-                    if let Some(pid) = carrier_pid(entry.sec, slot)
-                        && pid_set.contains(&pid)
-                    {
-                        picked.insert(pid);
-                    }
-                }
-                if picked.len() < group_entries.len() {
-                    let mut candidates: Vec<(usize, u32)> = pids
-                        .iter()
-                        .copied()
-                        .filter(|pid| !picked.contains(pid))
-                        .map(|pid| {
-                            let carriers = pid_carriers.get(&(key.0, pid));
-                            let min_dist = group_entries
-                                .iter()
-                                .map(|e| {
-                                    let target = e.sec.unwrap_or(break_info.len());
-                                    carriers
-                                        .and_then(|cs| cs.iter().map(|c| c.unwrap_or(break_info.len()).abs_diff(target)).min())
-                                        .unwrap_or(usize::MAX)
-                                })
-                                .min()
-                                .unwrap_or(usize::MAX);
-                            (min_dist, pid)
-                        })
-                        .collect();
-                    candidates.sort_unstable();
-                    for (_, pid) in candidates.into_iter().take(group_entries.len().saturating_sub(picked.len())) {
-                        picked.insert(pid);
-                    }
-                }
-                if let Some(dst) = verified.get_mut(slot) {
-                    dst.extend(picked);
-                }
-            }
-        } else {
-            // Coincidental native twin(s) existed at Compare time: never clear a native part.
-            let max_native = group_entries.iter().map(|e| e.native_before.saturating_add(e.native_after)).max().unwrap_or(0);
-            if pids.len() <= max_native {
-                continue;
-            }
-            if pids.len() <= max_native.saturating_add(group_entries.len()) {
-                for entry in &group_entries {
-                    if pids.len() > entry.native_before.saturating_add(entry.native_after) {
-                        let start = entry.native_before;
-                        let end = pids.len().saturating_sub(entry.native_after);
-                        if start < end
-                            && let Some(slice) = pids.get(start..end)
-                            && let Some(dst) = verified.get_mut(slot)
-                        {
-                            dst.extend(slice.iter().copied());
-                        }
-                    }
-                }
-            } else {
-                // Ambiguous extra parts alongside native twins: only clear exact recorded ordinals.
-                let pid_set: std::collections::HashSet<u32> = pids.iter().copied().collect();
-                for entry in &group_entries {
-                    if let Some(pid) = carrier_pid(entry.sec, slot)
-                        && pid_set.contains(&pid)
-                        && let Some(dst) = verified.get_mut(slot)
-                    {
-                        dst.insert(pid);
-                    }
-                }
-            }
-        }
-    }
-
-    verified
+    let mut fp_cache = std::collections::HashMap::new();
+    crate::cmd::insert::resolve_compare_inserted_pids_for_breaks(
+        doc,
+        &break_info,
+        last_slots,
+        entries,
+        allowed_revs,
+        only_staged_deleted,
+        &mut fp_cache,
+    )
 }
 
 /// Strips header/footer slots that Compare explicitly inserted (recorded in [`CompareHfState`])

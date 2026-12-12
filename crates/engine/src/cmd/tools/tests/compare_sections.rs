@@ -3974,7 +3974,7 @@ fn chained_compare_preserves_prior_inserted_slot_ordinals_without_double_remap()
 /// twin with identical author/date/text must remain protected.
 #[test]
 fn reject_all_after_section_split_restores_inherited_variants_without_fabricating_empty_stories() {
-    use wordcraft_doc::{Pos, Revision, RevisionKind};
+    use wordcraft_doc::{Pos, RevisionKind};
 
     let tmp = TempTestDir::new("wc-cmp-6276-split-reject");
 
@@ -4101,10 +4101,22 @@ fn reject_all_after_section_split_restores_inherited_variants_without_fabricatin
         "split-staged-acc",
     );
 
-    // Case 3: Coincidental native wholly-inserted twin with same author/date/text stays protected
-    // even when a Compare-inserted header exists elsewhere and a section split shifts ordinals.
+    // Case 3: Coincidental native wholly-inserted twin with the EXACT SAME author, second, and
+    // text stays protected even when a Compare-inserted header exists elsewhere and a section
+    // split shifts ordinals. Pin the test clock so the native date and Compare's clock collide.
+    struct PinNowGuard;
+    impl Drop for PinNowGuard {
+        fn drop(&mut self) {
+            crate::cmd::TEST_NOW.with(|c| c.set(None));
+        }
+    }
+    crate::cmd::TEST_NOW.with(|c| c.set(Some(1_765_000_000)));
+    let _pin_now = PinNowGuard;
+    let native_rev = crate::cmd::made_revision(RevisionKind::Insert, "Compare".into(), crate::cmd::now_iso());
+    let pinned_date = native_rev.date.clone();
+
     let mut twin_base = Document::new();
-    twin_base.revisions.push(Revision::new(RevisionKind::Insert, "Compare", ""));
+    twin_base.revisions.push(native_rev);
     let mut native_p = Paragraph::with_text("Twin Header", CharProps { ins: Some(0), ..Default::default() });
     native_p.mark.ins = Some(0);
     let h_native = twin_base.add_part(PartKind::Header, vec![Arc::new(Block::Para(native_p))]);
@@ -4137,7 +4149,12 @@ fn reject_all_after_section_split_restores_inherited_variants_without_fabricatin
     let mut s_twin = Session::new(twin_base);
     let twin_rev_path = tmp.path("twin-rev.docx");
     crate::io::save_path(&twin_rev_path, &twin_rev).unwrap();
-    s_twin.run("review.compare", &json!({"path": twin_rev_path.to_string_lossy(), "author": "Compare", "date": "", "showIn": "new"})).unwrap();
+    s_twin.run("review.compare", &json!({"path": twin_rev_path.to_string_lossy(), "author": "Compare", "showIn": "new"})).unwrap();
+    let twin_state = crate::cmd::insert::compare_hf_state(&s_twin.doc).expect("Compare recorded gained twin slot");
+    assert_eq!(twin_state.inserted.len(), 1);
+    assert_eq!(twin_state.inserted[0].author.as_ref(), "Compare");
+    assert_eq!(twin_state.inserted[0].date.as_ref(), pinned_date.as_str(), "Compare date must actually collide with native revision date");
+    assert_eq!(twin_state.inserted[0].native_before, 1, "coincidental native twin detected before Compare gain");
     let twin_cmp_path = tmp.path("twin-cmp.docx");
     crate::io::save_path(&twin_cmp_path, &s_twin.doc).unwrap();
     let mut s_twin_rt = Session::new(crate::io::open_path(&twin_cmp_path).unwrap());
@@ -4621,6 +4638,8 @@ fn shared_large_header_across_200_sections_is_fingerprinted_once_per_operation()
         staged_on_deleted_break: false,
         native_before: 0,
         native_after: 0,
+        compare_before: 0,
+        compare_after: 0,
     };
     let dup_state = crate::cmd::insert::CompareHfState {
         removed_final: vec![
@@ -4777,6 +4796,8 @@ fn interned_hf_evidence_survives_1000_sections_long_author_and_fails_explicitly_
             staged_on_deleted_break: false,
             native_before: 0,
             native_after: 0,
+            compare_before: 0,
+            compare_after: 0,
         });
     }
     assert!(
@@ -4784,4 +4805,132 @@ fn interned_hf_evidence_survives_1000_sections_long_author_and_fails_explicitly_
         "writer refuses >65,536 inserted entries instead of silently truncating on read"
     );
     assert!(crate::cmd::insert::compare_hf_state(&over_doc).is_none());
+}
+
+/// #6276 Astra round-2 finding 2: when two Compare-gained headers surround a native wholly-inserted
+/// header with the exact same author, second, and text (whether the two Compare gains share one
+/// part or use distinct parts, with or without a post-Compare continuous split, or when one gain
+/// is edited before Reject All), Reject All must clear only Compare's gains and preserve the
+/// middle native header as an explicit (empty) override.
+#[test]
+fn surrounding_compare_gains_preserve_middle_native_inserted_header_on_reject() {
+    struct PinNowGuard;
+    impl Drop for PinNowGuard {
+        fn drop(&mut self) {
+            crate::cmd::TEST_NOW.with(|c| c.set(None));
+        }
+    }
+    crate::cmd::TEST_NOW.with(|c| c.set(Some(1_765_000_123)));
+    let _pin_now = PinNowGuard;
+    let native_rev_template = crate::cmd::made_revision(RevisionKind::Insert, "Compare".into(), crate::cmd::now_iso());
+    let pinned_date = native_rev_template.date.clone();
+
+    let tmp = TempTestDir::new("wc-cmp-6276-surround-native");
+
+    for (label, shared_gain) in [("shared-gain", true), ("distinct-gains", false)] {
+        let mut base = Document::new();
+        base.revisions.push(native_rev_template.clone());
+        let mut native_p = Paragraph::with_text("Same Header", CharProps { ins: Some(0), ..Default::default() });
+        native_p.mark.ins = Some(0);
+        let h_native = base.add_part(PartKind::Header, vec![Arc::new(Block::Para(native_p))]);
+        let h_drop = add_hf(&mut base, false, "Drop H");
+        let h_end = add_hf(&mut base, false, "End H");
+        base.body = vec![
+            text_para("First section body."),
+            break_para(SectionProps::default()),
+            text_para("Native middle section body."),
+            break_para(SectionProps { headers: HeaderSet { default: Some(h_native), ..Default::default() }, ..Default::default() }),
+            text_para("Third section body."),
+            break_para(SectionProps::default()),
+            text_para("Drop section body."),
+            break_para(SectionProps { headers: HeaderSet { default: Some(h_drop), ..Default::default() }, ..Default::default() }),
+            text_para("End section body."),
+        ];
+        base.last_section.headers.default = Some(h_end);
+
+        let mut rev = Document::new();
+        let r_first = add_hf(&mut rev, false, "Same Header");
+        let r_native = add_hf(&mut rev, false, "Same Header");
+        let r_third = if shared_gain { r_first } else { add_hf(&mut rev, false, "Same Header") };
+        let r_end = add_hf(&mut rev, false, "End H");
+        rev.body = vec![
+            text_para("First section body."),
+            break_para(SectionProps { headers: HeaderSet { default: Some(r_first), ..Default::default() }, ..Default::default() }),
+            text_para("Native middle section body."),
+            break_para(SectionProps { headers: HeaderSet { default: Some(r_native), ..Default::default() }, ..Default::default() }),
+            text_para("Third section body."),
+            break_para(SectionProps { headers: HeaderSet { default: Some(r_third), ..Default::default() }, ..Default::default() }),
+            text_para("End section body."),
+        ];
+        rev.last_section.headers.default = Some(r_end);
+
+        let rev_path = tmp.path(&format!("{label}-rev.docx"));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+
+        let mut s = Session::new(base);
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "author": "Compare", "showIn": "new"})).unwrap();
+        let st = crate::cmd::insert::compare_hf_state(&s.doc).expect("Compare recorded both surrounding gains");
+        assert_eq!(st.inserted.len(), 2, "{label}: First and Third recorded");
+        assert!(
+            st.inserted.iter().all(|e| e.author.as_ref() == "Compare" && e.date.as_ref() == pinned_date.as_str()),
+            "{label}: Compare keys must collide with native insertion"
+        );
+
+        let cmp_path = tmp.path(&format!("{label}-cmp.docx"));
+        crate::io::save_path(&cmp_path, &s.doc).unwrap();
+        let reopened = crate::io::open_path(&cmp_path).unwrap();
+
+        // 1. Direct Reject All without any split: First -> inherit, Native -> explicit empty, Third -> inherit.
+        let mut s_rej = Session::new(reopened.clone());
+        s_rej.run("review.rejectAll", &json!({})).unwrap();
+        let rej_path = tmp.path(&format!("{label}-rej.docx"));
+        crate::io::save_path(&rej_path, &s_rej.doc).unwrap();
+        let rej = crate::io::open_path(&rej_path).unwrap();
+        assert_no_dangling_or_orphaned_hf(&rej, &format!("{label}-rej"));
+        let secs = rej.sections();
+        assert_eq!(secs.len(), 5, "{label}: all 5 original sections restored");
+        assert_eq!(secs[0].1.headers.default, None, "{label}: First reverts to inherit");
+        let native_id = secs[1].1.headers.default.expect("Native middle section must keep explicit empty header override");
+        assert_eq!(live_part_text(&rej, native_id), "", "{label}: native insertion resolves to explicit empty story");
+        assert_eq!(secs[2].1.headers.default, None, "{label}: Third reverts to inherit");
+
+        // 2. Continuous split inside First (shifting Native into Third's old ordinal 2!):
+        // First_a, First_b -> inherit; Native -> explicit empty; Third -> inherit.
+        let mut s_split = Session::new(reopened.clone());
+        s_split.sel = crate::Selection::caret(Pos::body(0, 5));
+        s_split.run("layout.break", &json!({"kind": "continuous"})).unwrap();
+        s_split.run("review.rejectAll", &json!({})).unwrap();
+        let split_path = tmp.path(&format!("{label}-split-rej.docx"));
+        crate::io::save_path(&split_path, &s_split.doc).unwrap();
+        let split_rej = crate::io::open_path(&split_path).unwrap();
+        assert_no_dangling_or_orphaned_hf(&split_rej, &format!("{label}-split-rej"));
+        let s_secs = split_rej.sections();
+        assert_eq!(s_secs.len(), 6, "{label}: split adds 1 section");
+        assert_eq!(s_secs[0].1.headers.default, None, "{label}: First_a reverts to inherit");
+        assert_eq!(s_secs[1].1.headers.default, None, "{label}: First_b reverts to inherit");
+        let split_native_id = s_secs[2].1.headers.default.expect("Native must survive even after shifting into Third's old ordinal");
+        assert_eq!(live_part_text(&split_rej, split_native_id), "", "{label}: shifted native resolves to explicit empty story");
+        assert_eq!(s_secs[3].1.headers.default, None, "{label}: Third reverts to inherit after split");
+
+        // 3. Distinct gains + user edits First's header before Reject All (no split):
+        // First keeps edited text, Native keeps explicit empty, Third reverts to inherit.
+        if !shared_gain {
+            let mut s_edit = Session::new(reopened);
+            let first_pid = s_edit.doc.sections()[0].1.headers.default.unwrap();
+            let fresh = add_hf(&mut s_edit.doc, false, "User Edited First");
+            if let Some(Block::Para(p)) = s_edit.doc.body.get_mut(1).map(Arc::make_mut)
+                && let Some(sec) = p.section.as_deref_mut()
+            {
+                sec.headers.default = Some(fresh);
+            }
+            s_edit.doc.parts.remove(&first_pid);
+            s_edit.run("review.rejectAll", &json!({})).unwrap();
+            assert_no_dangling_or_orphaned_hf(&s_edit.doc, "distinct-edited-first-rej");
+            let e_secs = s_edit.doc.sections();
+            assert_part_live(&s_edit.doc, e_secs[0].1.headers.default.unwrap(), "User Edited First", "edited-first");
+            let e_native = e_secs[1].1.headers.default.expect("Native keeps explicit empty override when First was edited");
+            assert_eq!(live_part_text(&s_edit.doc, e_native), "");
+            assert_eq!(e_secs[2].1.headers.default, None, "Third still cleared via exact carrier when First was edited");
+        }
+    }
 }

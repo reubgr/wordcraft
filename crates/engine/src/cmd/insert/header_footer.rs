@@ -339,6 +339,13 @@ pub(crate) struct InsertedHfSlot {
     /// Count of distinct non-Compare parts later in document order at Compare time carrying the
     /// same `(slot, author, date, fingerprint)`.
     pub native_after: usize,
+    /// Count of distinct Compare-inserted parts earlier in document order (by first appearance)
+    /// carrying the same `(slot, author, date, fingerprint)`; also groups carriers sharing one
+    /// Compare-inserted part.
+    pub compare_before: usize,
+    /// Count of distinct Compare-inserted parts later in document order (by first appearance)
+    /// carrying the same `(slot, author, date, fingerprint)`.
+    pub compare_after: usize,
 }
 
 /// Revision key `(author, date)` of a Compare run that emitted a synthetic empty inline-section
@@ -394,6 +401,10 @@ struct WireInsertedHfSlot {
     nb: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     na: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    cb: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    ca: usize,
 }
 
 impl CompareHfState {
@@ -919,6 +930,8 @@ pub(crate) fn try_set_compare_hf_state(doc: &mut wordcraft_doc::Document, state:
                 d: entry.staged_on_deleted_break,
                 nb: entry.native_before,
                 na: entry.native_after,
+                cb: entry.compare_before,
+                ca: entry.compare_after,
             });
         }
     }
@@ -1017,6 +1030,8 @@ pub(crate) fn compare_hf_state(doc: &wordcraft_doc::Document) -> Option<CompareH
                 staged_on_deleted_break: entry.d,
                 native_before: entry.nb,
                 native_after: entry.na,
+                compare_before: entry.cb,
+                compare_after: entry.ca,
             });
             if inserted.len() >= MAX_COMPARE_HF_INSERTED {
                 break;
@@ -1043,6 +1058,327 @@ pub(crate) fn compare_hf_state(doc: &wordcraft_doc::Document) -> Option<CompareH
 
 fn sec_slot_ids(sec: &wordcraft_doc::section::SectionProps) -> [Option<u32>; 6] {
     [sec.headers.default, sec.headers.first, sec.headers.even, sec.footers.default, sec.footers.first, sec.footers.even]
+}
+
+/// Stable `(author, date)` revision key across DOCX round-trip.
+pub(crate) fn compare_rev_key(doc: &wordcraft_doc::Document, rev_id: u32) -> (std::sync::Arc<str>, std::sync::Arc<str>) {
+    doc.revisions
+        .get(rev_id as usize)
+        .map(|r| (std::sync::Arc::from(r.author.as_str()), std::sync::Arc::from(r.date.as_str())))
+        .unwrap_or_else(|| (std::sync::Arc::from(""), std::sync::Arc::from(rev_id.to_string())))
+}
+
+/// Returns `Some((author, date))` when `part` is a header or footer whose entire content (every
+/// paragraph's runs and paragraph mark, including inside any tables) is marked inserted by a
+/// single `(author, date)` revision key and carries no deletions; `None` otherwise.
+pub(crate) fn wholly_inserted_single_rev(
+    doc: &wordcraft_doc::Document,
+    part: &wordcraft_doc::Part,
+) -> Option<(std::sync::Arc<str>, std::sync::Arc<str>)> {
+    if !matches!(part.kind, PartKind::Header | PartKind::Footer) || part.blocks.is_empty() {
+        return None;
+    }
+    let mut rev_key: Option<(std::sync::Arc<str>, std::sync::Arc<str>)> = None;
+    let mut saw_para = false;
+    let mut stack: Vec<&Block> = part.blocks.iter().map(|b| &**b).collect();
+    while let Some(block) = stack.pop() {
+        match block {
+            Block::Para(p) => {
+                saw_para = true;
+                if p.mark.del.is_some() {
+                    return None;
+                }
+                let mark_key = compare_rev_key(doc, p.mark.ins?);
+                if let Some(ref existing) = rev_key {
+                    if *existing != mark_key {
+                        return None;
+                    }
+                } else {
+                    rev_key = Some(mark_key);
+                }
+                for r in &p.runs {
+                    if r.props.del.is_some() {
+                        return None;
+                    }
+                    let run_key = compare_rev_key(doc, r.props.ins?);
+                    if rev_key.as_ref() != Some(&run_key) {
+                        return None;
+                    }
+                }
+            }
+            Block::Table(t) => {
+                for row in &t.rows {
+                    for cell in &row.cells {
+                        stack.extend(cell.blocks.iter().map(|b| &**b));
+                    }
+                }
+            }
+        }
+    }
+    if saw_para { rev_key } else { None }
+}
+
+/// Resolves which `(slot, part_id)` pairs in `(doc, break_info, last_slots)` correspond to
+/// Compare-inserted records in `entries` whose revision key is in `allowed_revs`.
+///
+/// Preserves the association between each recorded carrier and its own inserted part (grouping
+/// shared carriers by `compare_before`): verifies exact recorded carriers first (enforcing native
+/// boundary and pairwise native-gap constraints), and reconciles shifted ordinals only when there
+/// is a unique unambiguous order-preserving assignment so coincidental native twins are never
+/// stripped.
+pub(crate) fn resolve_compare_inserted_pids_for_breaks(
+    doc: &wordcraft_doc::Document,
+    break_info: &[(bool, [Option<u32>; 6])],
+    last_slots: [Option<u32>; 6],
+    entries: &[InsertedHfSlot],
+    allowed_revs: &std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)>,
+    only_staged_deleted: bool,
+    fp_cache: &mut std::collections::HashMap<u32, Option<u64>>,
+) -> [std::collections::HashSet<u32>; 6] {
+    let mut verified: [std::collections::HashSet<u32>; 6] = std::array::from_fn(|_| std::collections::HashSet::new());
+    if entries.is_empty() || allowed_revs.is_empty() {
+        return verified;
+    }
+
+    type EntryKey = (u8, std::sync::Arc<str>, std::sync::Arc<str>, u64);
+    let mut active_slots = [false; 6];
+    let mut groups: std::collections::HashMap<EntryKey, Vec<&InsertedHfSlot>> = std::collections::HashMap::new();
+    for entry in entries {
+        let slot = entry.slot as usize;
+        if slot >= 6 {
+            continue;
+        }
+        let rev_key = (std::sync::Arc::clone(&entry.author), std::sync::Arc::clone(&entry.date));
+        if !allowed_revs.contains(&rev_key) {
+            continue;
+        }
+        if let Some(flag) = active_slots.get_mut(slot) {
+            *flag = true;
+        }
+        groups.entry((entry.slot, rev_key.0, rev_key.1, entry.fingerprint)).or_default().push(entry);
+    }
+    if groups.is_empty() {
+        return verified;
+    }
+
+    // Scan ALL document carriers once (including live breaks even when `only_staged_deleted` is
+    // true so `key_pids` matches Compare-time document order and native counts), caching per-part
+    // revision and fingerprint checks so each distinct part ID is traversed at most once.
+    let mut rev_cache: std::collections::HashMap<u32, Option<(std::sync::Arc<str>, std::sync::Arc<str>)>> = std::collections::HashMap::new();
+    let mut key_pids: std::collections::HashMap<EntryKey, Vec<u32>> = std::collections::HashMap::new();
+    let mut key_pid_seen: std::collections::HashSet<(EntryKey, u32)> = std::collections::HashSet::new();
+    let mut pid_on_deleted_break: std::collections::HashSet<(u8, u32)> = std::collections::HashSet::new();
+
+    let mut visit_carrier = |is_del_break: bool, slots: [Option<u32>; 6]| {
+        for (slot, active) in active_slots.iter().enumerate() {
+            if !*active {
+                continue;
+            }
+            let Some(pid) = slots.get(slot).copied().flatten() else { continue };
+            let rev_opt = rev_cache.entry(pid).or_insert_with(|| doc.parts.get(&pid).and_then(|part| wholly_inserted_single_rev(doc, part))).clone();
+            let Some(rev_key) = rev_opt else { continue };
+            if !allowed_revs.contains(&rev_key) {
+                continue;
+            }
+            let Some(fp) = *fp_cache.entry(pid).or_insert_with(|| hf_part_fingerprint(doc, pid)) else {
+                continue;
+            };
+            let key: EntryKey = (slot as u8, rev_key.0, rev_key.1, fp);
+            if !groups.contains_key(&key) {
+                continue;
+            }
+            if is_del_break {
+                pid_on_deleted_break.insert((slot as u8, pid));
+            }
+            if key_pid_seen.insert((key.clone(), pid)) {
+                key_pids.entry(key).or_default().push(pid);
+            }
+        }
+    };
+
+    for &(is_del, slots) in break_info {
+        visit_carrier(is_del, slots);
+    }
+    visit_carrier(false, last_slots);
+
+    let carrier_pid = |sec: Option<usize>, slot: usize| -> Option<u32> {
+        match sec {
+            None => last_slots.get(slot).copied().flatten(),
+            Some(ord) => break_info.get(ord).and_then(|(_, slots)| slots.get(slot).copied().flatten()),
+        }
+    };
+
+    struct ComparePartGroup {
+        carriers: Vec<Option<usize>>,
+        compare_before: usize,
+        compare_after: usize,
+        native_before: usize,
+        native_after: usize,
+        has_staged_deleted: bool,
+        consistent: bool,
+    }
+
+    for (key, group_entries) in groups {
+        let slot = key.0 as usize;
+        let Some(pids) = key_pids.get(&key) else { continue };
+        let m = pids.len();
+        if m == 0 {
+            continue;
+        }
+        let mut by_part: std::collections::BTreeMap<usize, ComparePartGroup> = std::collections::BTreeMap::new();
+        for entry in group_entries {
+            let entry_staged = entry.staged_on_deleted_break || entry.sec.and_then(|ord| break_info.get(ord)).is_some_and(|(is_del, _)| *is_del);
+            by_part
+                .entry(entry.compare_before)
+                .and_modify(|g| {
+                    g.carriers.push(entry.sec);
+                    g.has_staged_deleted |= entry_staged;
+                    if g.compare_after != entry.compare_after || g.native_before != entry.native_before || g.native_after != entry.native_after {
+                        g.consistent = false;
+                    }
+                })
+                .or_insert_with(|| ComparePartGroup {
+                    carriers: vec![entry.sec],
+                    compare_before: entry.compare_before,
+                    compare_after: entry.compare_after,
+                    native_before: entry.native_before,
+                    native_after: entry.native_after,
+                    has_staged_deleted: entry_staged,
+                    consistent: true,
+                });
+        }
+        let parts: Vec<ComparePartGroup> = by_part.into_values().collect();
+        let k = parts.len();
+        if k == 0 {
+            continue;
+        }
+        if only_staged_deleted && !parts.iter().any(|g| g.has_staged_deleted) {
+            continue;
+        }
+
+        let has_native_twins = parts.iter().any(|g| g.native_before > 0 || g.native_after > 0);
+        let expected_total: Option<usize> = (|| {
+            let first = parts.first()?;
+            let total_native = first.native_before.checked_add(first.native_after)?;
+            let mut prev_nb = 0usize;
+            for (idx, g) in parts.iter().enumerate() {
+                if !g.consistent
+                    || g.compare_before != idx
+                    || g.compare_before.checked_add(1)?.checked_add(g.compare_after)? != k
+                    || g.native_before.checked_add(g.native_after)? != total_native
+                    || g.native_before < prev_nb
+                {
+                    return None;
+                }
+                prev_nb = g.native_before;
+            }
+            k.checked_add(total_native)
+        })();
+
+        let pid_idx: std::collections::HashMap<u32, usize> = pids.iter().enumerate().map(|(i, &pid)| (pid, i)).collect();
+
+        // Step 1: Verify exact recorded carriers first, enforcing native boundary and pairwise
+        // native-gap constraints so an ordinal shift that lands a native twin on a Compare
+        // carrier's old ordinal is immediately detected as a collision.
+        let mut exact: Vec<Option<usize>> = vec![None; k];
+        let mut exact_collision = false;
+        for (gi, g) in parts.iter().enumerate() {
+            let mut matched_idx: Option<usize> = None;
+            for &sec in &g.carriers {
+                if let Some(pid) = carrier_pid(sec, slot)
+                    && let Some(&idx) = pid_idx.get(&pid)
+                {
+                    match matched_idx {
+                        None => matched_idx = Some(idx),
+                        Some(prev) if prev == idx => {}
+                        Some(_) => {
+                            exact_collision = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if exact_collision {
+                break;
+            }
+            if let Some(idx) = matched_idx {
+                if idx < g.native_before || m.saturating_sub(1).saturating_sub(idx) < g.native_after {
+                    exact_collision = true;
+                    break;
+                }
+                exact[gi] = Some(idx);
+            }
+        }
+        if !exact_collision {
+            let mut prev: Option<(usize, usize)> = None;
+            for (gi, &opt_idx) in exact.iter().enumerate() {
+                let Some(idx) = opt_idx else { continue };
+                if let Some((prev_gi, prev_idx)) = prev {
+                    let required_native_gap = parts[gi].native_before.saturating_sub(parts[prev_gi].native_before);
+                    if idx <= prev_idx || idx - prev_idx - 1 < required_native_gap {
+                        exact_collision = true;
+                        break;
+                    }
+                }
+                prev = Some((gi, idx));
+            }
+        }
+
+        let mut emit = |pid: u32, staged_ok: bool| {
+            if only_staged_deleted && !(staged_ok && pid_on_deleted_break.contains(&(key.0, pid))) {
+                return;
+            }
+            if let Some(dst) = verified.get_mut(slot) {
+                dst.insert(pid);
+            }
+        };
+
+        if !exact_collision && exact.iter().all(Option::is_some) {
+            for (g, opt_idx) in parts.iter().zip(exact.into_iter()) {
+                if let Some(idx) = opt_idx
+                    && let Some(&pid) = pids.get(idx)
+                {
+                    emit(pid, g.has_staged_deleted);
+                }
+            }
+        } else if expected_total == Some(m) {
+            // Exact total distinct part count preserved (e.g. after `layout.break` splits):
+            // the pigeonhole order-preserving assignment `compare_before + native_before` is unique.
+            for g in &parts {
+                if let Some(&pid) = pids.get(g.compare_before.saturating_add(g.native_before)) {
+                    emit(pid, g.has_staged_deleted);
+                }
+            }
+        } else if !has_native_twins && m <= k {
+            if !only_staged_deleted || parts.iter().all(|g| g.has_staged_deleted) {
+                for &pid in pids {
+                    emit(pid, true);
+                }
+            } else if !exact_collision {
+                for (g, opt_idx) in parts.iter().zip(exact.into_iter()) {
+                    if let Some(idx) = opt_idx
+                        && let Some(&pid) = pids.get(idx)
+                    {
+                        emit(pid, g.has_staged_deleted);
+                    }
+                }
+            }
+        } else if !exact_collision {
+            // Unshifted partial survival (e.g. one Compare part edited, or an extra post-Compare
+            // native twin added without moving ordinals): clear only verified exact carriers.
+            for (g, opt_idx) in parts.iter().zip(exact.into_iter()) {
+                if let Some(idx) = opt_idx
+                    && let Some(&pid) = pids.get(idx)
+                {
+                    emit(pid, g.has_staged_deleted);
+                }
+            }
+        }
+        // Otherwise: ordinals moved AND the distinct part count changed while native twins exist —
+        // ambiguous, so refuse to guess and leave native headers untouched.
+    }
+
+    verified
 }
 
 /// Invalidates Compare slot evidence targeting `part_id` (e.g. after a user edits or replaces a
