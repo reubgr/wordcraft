@@ -138,7 +138,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         };
         let mut body_trace = BodySectionTrace::default();
         let mut out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0, Some(&mut body_trace));
-        reconcile_deleted_sections(&mut s.doc, (&old, &new), &revised, (&mut raw_media, &mut media_map), &body_trace, &mut out, &mut ctx);
+        reconcile_deleted_sections(&mut s.doc, (&old, &new), &revised, (&mut raw_media, &mut media_map), &body_trace, &mut out, &mut ctx)?;
         if compare_notes {
             diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
         }
@@ -2495,11 +2495,11 @@ fn adopt_gained_section_parts(
             break_ord = break_ord.saturating_add(1);
         }
     }
-    let (ins_author, ins_date) = doc
+    let (ins_author, ins_date): (Arc<str>, Arc<str>) = doc
         .revisions
         .get(ctx.ins as usize)
-        .map(|r| (r.author.clone(), r.date.clone()))
-        .unwrap_or_else(|| (ctx.author.to_string(), ctx.date.to_string()));
+        .map(|r| (Arc::from(r.author.as_str()), Arc::from(r.date.as_str())))
+        .unwrap_or_else(|| (Arc::from(ctx.author), Arc::from(ctx.date)));
     let mut adopted_parts: std::collections::HashMap<u32, (u32, u64)> = std::collections::HashMap::new();
     let mut created_part_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut inserted_records: Vec<crate::cmd::insert::InsertedHfSlot> = Vec::new();
@@ -2540,8 +2540,8 @@ fn adopt_gained_section_parts(
                         inserted_records.push(crate::cmd::insert::InsertedHfSlot {
                             sec: Some(ord),
                             slot: g.slot as u8,
-                            author: ins_author.clone(),
-                            date: ins_date.clone(),
+                            author: Arc::clone(&ins_author),
+                            date: Arc::clone(&ins_date),
                             fingerprint,
                             staged_on_deleted_break,
                             native_before: 0,
@@ -2557,8 +2557,8 @@ fn adopt_gained_section_parts(
                     inserted_records.push(crate::cmd::insert::InsertedHfSlot {
                         sec: None,
                         slot: g.slot as u8,
-                        author: ins_author.clone(),
-                        date: ins_date.clone(),
+                        author: Arc::clone(&ins_author),
+                        date: Arc::clone(&ins_date),
                         fingerprint,
                         staged_on_deleted_break: false,
                         native_before: 0,
@@ -2572,18 +2572,21 @@ fn adopt_gained_section_parts(
 }
 
 /// Stable `(author, date)` revision key in `doc` for preserving or pruning Compare HF evidence.
-fn compare_rev_key(doc: &Document, rev_id: u32) -> (String, String) {
-    doc.revisions.get(rev_id as usize).map(|r| (r.author.clone(), r.date.clone())).unwrap_or_else(|| (String::new(), rev_id.to_string()))
+fn compare_rev_key(doc: &Document, rev_id: u32) -> (Arc<str>, Arc<str>) {
+    doc.revisions
+        .get(rev_id as usize)
+        .map(|r| (Arc::from(r.author.as_str()), Arc::from(r.date.as_str())))
+        .unwrap_or_else(|| (Arc::from(""), Arc::from(rev_id.to_string())))
 }
 
 /// Returns `Some((author, date))` when `part` is a header/footer whose entire content is marked
 /// inserted by a single `(author, date)` revision key (and carries no deletions); `None`
 /// otherwise (short-circuiting on the first live or deleted paragraph).
-fn wholly_inserted_single_rev_key(doc: &Document, part: &wordcraft_doc::Part) -> Option<(String, String)> {
+fn wholly_inserted_single_rev_key(doc: &Document, part: &wordcraft_doc::Part) -> Option<(Arc<str>, Arc<str>)> {
     if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) || part.blocks.is_empty() {
         return None;
     }
-    let mut rev_key: Option<(String, String)> = None;
+    let mut rev_key: Option<(Arc<str>, Arc<str>)> = None;
     let mut saw_para = false;
     let mut stack: Vec<&Block> = part.blocks.iter().map(|b| &**b).collect();
     while let Some(block) = stack.pop() {
@@ -2636,18 +2639,18 @@ fn populate_native_twin_counts(
         return;
     }
     let mut active_slots = [false; 6];
-    let mut target_keys: std::collections::HashSet<(u8, String, String, u64)> = std::collections::HashSet::new();
+    let mut target_keys: std::collections::HashSet<(u8, Arc<str>, Arc<str>, u64)> = std::collections::HashSet::new();
     for e in entries.iter() {
         if let Some(flag) = active_slots.get_mut(e.slot as usize) {
             *flag = true;
-            target_keys.insert((e.slot, e.author.clone(), e.date.clone(), e.fingerprint));
+            target_keys.insert((e.slot, Arc::clone(&e.author), Arc::clone(&e.date), e.fingerprint));
         }
     }
 
-    let mut rev_cache: std::collections::HashMap<u32, Option<(String, String)>> = std::collections::HashMap::new();
+    let mut rev_cache: std::collections::HashMap<u32, Option<(Arc<str>, Arc<str>)>> = std::collections::HashMap::new();
     let mut fp_cache: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
     // Map `(slot, author, date, fp)` -> first-seen document ordinal of each distinct native part.
-    let mut native_first_ord: std::collections::HashMap<(u8, String, String, u64), std::collections::HashMap<u32, usize>> =
+    let mut native_first_ord: std::collections::HashMap<(u8, Arc<str>, Arc<str>, u64), std::collections::HashMap<u32, usize>> =
         std::collections::HashMap::new();
 
     let mut visit_sec = |ord: usize, sec: &SectionProps| {
@@ -2702,7 +2705,7 @@ fn populate_native_twin_counts(
 /// Returns the set of `(author, date)` revision keys that have a Compare-shaped inline-section
 /// separator immediately before a table in `out`: `[prev_para(mark.del = rev), empty_sep(mark.ins =
 /// rev), Block::Table]` where either `prev_para` or `empty_sep` carries a section break.
-fn pre_table_inline_sep_revs(doc: &Document, out: &[Arc<Block>]) -> BTreeSet<(String, String)> {
+fn pre_table_inline_sep_revs(doc: &Document, out: &[Arc<Block>]) -> BTreeSet<(Arc<str>, Arc<str>)> {
     let mut revs = BTreeSet::new();
     for win in out.windows(3) {
         let [prev, sep, next] = win else { continue };
@@ -2739,7 +2742,7 @@ fn prune_compare_hf_state(
         return prior;
     }
 
-    let mut out_trailing_revs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut out_trailing_revs: BTreeSet<(Arc<str>, Arc<str>)> = BTreeSet::new();
     for b in out.iter().rev() {
         let Block::Para(p) = &**b else { continue };
         if p.section.is_none() {
@@ -2766,7 +2769,7 @@ fn prune_compare_hf_state(
 
     let mut inserted = Vec::new();
     if !prior.inserted.is_empty() {
-        let mut out_section_revs: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut out_section_revs: BTreeSet<(Arc<str>, Arc<str>)> = BTreeSet::new();
         let mut out_break_secs: Vec<&SectionProps> = Vec::new();
         let mut out_idx_to_ord: BTreeMap<usize, usize> = BTreeMap::new();
         for (idx, b) in out.iter().enumerate() {
@@ -2804,7 +2807,7 @@ fn prune_compare_hf_state(
 
         // Lazily indexed map from `(slot, author, date, fp)` -> unambiguous old break ordinals
         // (only populated once if any prior entry's ordinal shifted before this Compare).
-        type ShiftedKey = (u8, String, String, u64);
+        type ShiftedKey = (u8, Arc<str>, Arc<str>, u64);
         let mut shifted_index: Option<std::collections::HashMap<ShiftedKey, Vec<usize>>> = None;
 
         let mut seen_out_slots: std::collections::HashSet<(Option<usize>, u8)> = std::collections::HashSet::new();
@@ -2831,7 +2834,7 @@ fn prune_compare_hf_state(
                         // Ordinal shifted by an earlier structural edit (e.g. `layout.break`):
                         // lazily index old breaks once per operation, caching per-part checks.
                         let idx_map = shifted_index.get_or_insert_with(|| {
-                            let mut rev_cache: std::collections::HashMap<u32, Option<(String, String)>> = std::collections::HashMap::new();
+                            let mut rev_cache: std::collections::HashMap<u32, Option<(Arc<str>, Arc<str>)>> = std::collections::HashMap::new();
                             let mut by_key: std::collections::HashMap<ShiftedKey, (Option<u32>, bool, Vec<usize>)> = std::collections::HashMap::new();
                             for (cand_ord, sec) in old_break_secs.iter().enumerate() {
                                 for cand_slot in 0..6usize {
@@ -2922,7 +2925,7 @@ fn reconcile_deleted_sections(
     trace: &BodySectionTrace,
     out: &mut [Arc<Block>],
     ctx: &mut DiffCtx<'_>,
-) {
+) -> Result<(), CmdError> {
     let prior_state = crate::cmd::insert::compare_hf_state(doc).unwrap_or_default();
     let new_sep_rev = if trace.emitted_inline_break_sep {
         let ins_key = compare_rev_key(doc, ctx.ins);
@@ -2941,8 +2944,8 @@ fn reconcile_deleted_sections(
         {
             state.sep_revs.push(rev);
         }
-        crate::cmd::insert::set_compare_hf_state(doc, &state);
-        return;
+        crate::cmd::insert::try_set_compare_hf_state(doc, &state).map_err(CmdError::Failed)?;
+        return Ok(());
     }
 
     let (orig_secs, rev_secs) = {
@@ -2977,11 +2980,11 @@ fn reconcile_deleted_sections(
         ctx.del,
         ctx.plain_revised,
     );
-    let (del_author, del_date) = doc
+    let (del_author, del_date): (Arc<str>, Arc<str>) = doc
         .revisions
         .get(ctx.del as usize)
-        .map(|r| (r.author.clone(), r.date.clone()))
-        .unwrap_or_else(|| (ctx.author.to_string(), ctx.date.to_string()));
+        .map(|r| (Arc::from(r.author.as_str()), Arc::from(r.date.as_str())))
+        .unwrap_or_else(|| (Arc::from(ctx.author), Arc::from(ctx.date)));
     let mut last_fp_cache: std::collections::HashMap<u32, Option<u64>> = std::collections::HashMap::new();
     let new_removed_final: Vec<crate::cmd::insert::RemovedFinalHfSlot> = removed_final_slots
         .into_iter()
@@ -2992,7 +2995,12 @@ fn reconcile_deleted_sections(
             }
             let pid = section_slot(&doc.last_section, slot)?;
             let fingerprint = (*last_fp_cache.entry(pid).or_insert_with(|| crate::cmd::insert::hf_part_fingerprint(doc, pid)))?;
-            Some(crate::cmd::insert::RemovedFinalHfSlot { slot: slot as u8, author: del_author.clone(), date: del_date.clone(), fingerprint })
+            Some(crate::cmd::insert::RemovedFinalHfSlot {
+                slot: slot as u8,
+                author: Arc::clone(&del_author),
+                date: Arc::clone(&del_date),
+                fingerprint,
+            })
         })
         .collect();
     let (mut new_inserted, mut compare_pids) =
@@ -3034,7 +3042,7 @@ fn reconcile_deleted_sections(
     {
         state.sep_revs.push(rev);
     }
-    crate::cmd::insert::set_compare_hf_state(doc, &state);
+    crate::cmd::insert::try_set_compare_hf_state(doc, &state).map_err(CmdError::Failed)?;
 
     // When the original final section itself was deleted, `doc.last_section` will become the
     // surviving final section after Accept All removes the preceding break(s). Track any
@@ -3061,6 +3069,7 @@ fn reconcile_deleted_sections(
             doc.last_section = SectionProps { headers, footers, fmt_change, ..new_last_stripped };
         }
     }
+    Ok(())
 }
 
 /// Collects the IDs of footnote or endnote parts in reading order: first walking all inline note

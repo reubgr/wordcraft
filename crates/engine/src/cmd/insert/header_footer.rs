@@ -301,18 +301,18 @@ const COMPARE_HF_PART: &str = "customxml/wordcraft_compare_final_hf.xml";
 const COMPARE_HF_EMBEDDED: &str = "wordcraft:embedded.parts";
 const COMPARE_HF_ROOTS: &str = "wordcraft:customXml.roots";
 const COMPARE_HF_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml";
-const COMPARE_HF_KIND: &str = "wordcraft-compare-hf-v2";
+const COMPARE_HF_KIND: &str = "wordcraft-compare-hf-v3";
 const COMPARE_HF_TAG: &str = "wordcraftCompareFinalHf";
 const COMPARE_HF_OPEN: &str =
-    r#"<?xml version="1.0" encoding="UTF-8"?><wordcraftCompareFinalHf xmlns="urn:wordcraft:compare" kind="wordcraft-compare-hf-v2">"#;
+    r#"<?xml version="1.0" encoding="UTF-8"?><wordcraftCompareFinalHf xmlns="urn:wordcraft:compare" kind="wordcraft-compare-hf-v3">"#;
 const COMPARE_HF_CLOSE: &str = "</wordcraftCompareFinalHf>";
 
 /// One `doc.last_section` header/footer slot (`0..6`) Compare marked for removal on Accept All.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RemovedFinalHfSlot {
     pub slot: u8,
-    pub author: String,
-    pub date: String,
+    pub author: std::sync::Arc<str>,
+    pub date: std::sync::Arc<str>,
     pub fingerprint: u64,
 }
 
@@ -322,46 +322,78 @@ fn is_zero_usize(v: &usize) -> bool {
 
 /// One section header/footer slot (`sec`: `Some(break_ordinal)` or `None` for `doc.last_section`,
 /// `slot`: `0..6`) explicitly populated by Compare with a wholly-inserted part.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InsertedHfSlot {
     pub sec: Option<usize>,
     pub slot: u8,
-    pub author: String,
-    pub date: String,
+    pub author: std::sync::Arc<str>,
+    pub date: std::sync::Arc<str>,
     pub fingerprint: u64,
     /// `true` when Compare staged this gained final slot on a trailing deleted break because
     /// `doc.last_section` still held an obsolete deleted reference.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub staged_on_deleted_break: bool,
     /// Count of distinct non-Compare parts earlier in document order at Compare time carrying the
     /// same `(slot, author, date, fingerprint)` — protects coincidental native twins if break
     /// ordinals shift after structural edits.
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub native_before: usize,
     /// Count of distinct non-Compare parts later in document order at Compare time carrying the
     /// same `(slot, author, date, fingerprint)`.
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub native_after: usize,
 }
 
 /// Revision key `(author, date)` of a Compare run that emitted a synthetic empty inline-section
 /// separator paragraph immediately before a table, so Reject All cleans up only Compare-produced
 /// separators without changing native revision resolution.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompareSepRev {
-    pub author: String,
-    pub date: String,
+    pub author: std::sync::Arc<str>,
+    pub date: std::sync::Arc<str>,
 }
 
 /// Persisted Compare header/footer slot-evidence state.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CompareHfState {
-    #[serde(default)]
     pub removed_final: Vec<RemovedFinalHfSlot>,
-    #[serde(default)]
     pub inserted: Vec<InsertedHfSlot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sep_revs: Vec<CompareSepRev>,
+}
+
+/// Compact wire format for [`CompareHfState`]: interns `(author, date)` revision keys and
+/// content fingerprints so multi-thousand-section comparisons never repeat author labels per entry.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WireCompareHfState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    revs: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fps: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed_final: Vec<WireRemovedFinalHfSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inserted: Vec<WireInsertedHfSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sep_revs: Vec<usize>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WireRemovedFinalHfSlot {
+    l: u8,
+    r: usize,
+    f: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WireInsertedHfSlot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    s: Option<usize>,
+    l: u8,
+    r: usize,
+    f: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    d: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    nb: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    na: usize,
 }
 
 impl CompareHfState {
@@ -805,25 +837,121 @@ pub(crate) fn clear_compare_hf_state(doc: &mut wordcraft_doc::Document) {
     remove_manifest_lines(doc, COMPARE_HF_ROOTS);
 }
 
-/// Writes Compare header/footer slot-evidence state into `doc.passthrough`, clearing it when empty.
-pub(crate) fn set_compare_hf_state(doc: &mut wordcraft_doc::Document, state: &CompareHfState) {
-    clear_compare_hf_state(doc);
+/// Maximum raw XML payload size read/written for Compare header/footer slot-evidence state (hostile DOCX guard).
+const MAX_COMPARE_HF_XML_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum deduplicated `InsertedHfSlot` entries retained/accepted for Compare evidence.
+const MAX_COMPARE_HF_INSERTED: usize = 65_536;
+/// Maximum deduplicated `CompareSepRev` entries retained/accepted for Compare evidence.
+const MAX_COMPARE_HF_SEP_REVS: usize = 1_024;
+/// Maximum distinct interned revision keys retained/accepted for Compare evidence.
+const MAX_COMPARE_HF_REVS: usize = 65_536;
+/// Maximum distinct interned fingerprints retained/accepted for Compare evidence.
+const MAX_COMPARE_HF_FPS: usize = 65_536;
+
+/// Writes Compare header/footer slot-evidence state into `doc.passthrough` in compact interned
+/// form, clearing it when empty. Fails explicitly if the serialized evidence exceeds any reader
+/// bound so Compare never returns a document whose evidence would be silently discarded.
+pub(crate) fn try_set_compare_hf_state(doc: &mut wordcraft_doc::Document, state: &CompareHfState) -> Result<(), String> {
     if state.is_empty() {
-        return;
+        clear_compare_hf_state(doc);
+        return Ok(());
     }
-    let Ok(json) = serde_json::to_string(state) else { return };
+
+    let mut revs: Vec<(String, String)> = Vec::new();
+    let mut rev_map: std::collections::HashMap<(std::sync::Arc<str>, std::sync::Arc<str>), usize> = std::collections::HashMap::new();
+    let mut fps: Vec<u64> = Vec::new();
+    let mut fp_map: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+
+    let mut get_rev = |author: &std::sync::Arc<str>, date: &std::sync::Arc<str>| -> Result<usize, String> {
+        let key = (std::sync::Arc::clone(author), std::sync::Arc::clone(date));
+        if let Some(&idx) = rev_map.get(&key) {
+            return Ok(idx);
+        }
+        if revs.len() >= MAX_COMPARE_HF_REVS {
+            return Err(format!("compare header/footer evidence exceeded maximum revision key table size ({MAX_COMPARE_HF_REVS})"));
+        }
+        let idx = revs.len();
+        revs.push((author.to_string(), date.to_string()));
+        rev_map.insert(key, idx);
+        Ok(idx)
+    };
+    let mut get_fp = |fp: u64| -> Result<usize, String> {
+        if let Some(&idx) = fp_map.get(&fp) {
+            return Ok(idx);
+        }
+        if fps.len() >= MAX_COMPARE_HF_FPS {
+            return Err(format!("compare header/footer evidence exceeded maximum fingerprint table size ({MAX_COMPARE_HF_FPS})"));
+        }
+        let idx = fps.len();
+        fps.push(fp);
+        fp_map.insert(fp, idx);
+        Ok(idx)
+    };
+
+    let mut seen_removed = [false; 6];
+    let mut removed_final = Vec::with_capacity(state.removed_final.len().min(6));
+    for entry in &state.removed_final {
+        let slot = entry.slot as usize;
+        if let Some(seen) = seen_removed.get_mut(slot)
+            && !*seen
+        {
+            *seen = true;
+            let r = get_rev(&entry.author, &entry.date)?;
+            let f = get_fp(entry.fingerprint)?;
+            removed_final.push(WireRemovedFinalHfSlot { l: entry.slot, r, f });
+        }
+    }
+
+    let mut seen_inserted: std::collections::HashSet<(Option<usize>, u8)> = std::collections::HashSet::new();
+    let mut inserted = Vec::with_capacity(state.inserted.len().min(MAX_COMPARE_HF_INSERTED));
+    for entry in &state.inserted {
+        if entry.slot < 6 && seen_inserted.insert((entry.sec, entry.slot)) {
+            if inserted.len() >= MAX_COMPARE_HF_INSERTED {
+                return Err(format!("compare header/footer evidence exceeded maximum inserted slot record limit ({MAX_COMPARE_HF_INSERTED})"));
+            }
+            let r = get_rev(&entry.author, &entry.date)?;
+            let f = get_fp(entry.fingerprint)?;
+            inserted.push(WireInsertedHfSlot {
+                s: entry.sec,
+                l: entry.slot,
+                r,
+                f,
+                d: entry.staged_on_deleted_break,
+                nb: entry.native_before,
+                na: entry.native_after,
+            });
+        }
+    }
+
+    let mut seen_sep: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut sep_revs = Vec::with_capacity(state.sep_revs.len().min(MAX_COMPARE_HF_SEP_REVS));
+    for entry in &state.sep_revs {
+        let r = get_rev(&entry.author, &entry.date)?;
+        if seen_sep.insert(r) {
+            if sep_revs.len() >= MAX_COMPARE_HF_SEP_REVS {
+                return Err(format!("compare header/footer evidence exceeded maximum separator record limit ({MAX_COMPARE_HF_SEP_REVS})"));
+            }
+            sep_revs.push(r);
+        }
+    }
+
+    if removed_final.is_empty() && inserted.is_empty() && sep_revs.is_empty() {
+        clear_compare_hf_state(doc);
+        return Ok(());
+    }
+
+    let wire = WireCompareHfState { revs, fps, removed_final, inserted, sep_revs };
+    let json = serde_json::to_string(&wire).map_err(|e| format!("failed to serialize compare header/footer evidence: {e}"))?;
     let xml = format!("{COMPARE_HF_OPEN}{}{COMPARE_HF_CLOSE}", xml_escape_text(&json));
+    if xml.len() > MAX_COMPARE_HF_XML_BYTES {
+        return Err(format!("compare header/footer evidence payload ({} bytes) exceeds maximum size ({MAX_COMPARE_HF_XML_BYTES} bytes)", xml.len()));
+    }
+    clear_compare_hf_state(doc);
     doc.passthrough.insert(COMPARE_HF_PART.into(), std::sync::Arc::new(xml.into_bytes()));
     append_manifest_line(doc, COMPARE_HF_EMBEDDED, &format!("P\t{COMPARE_HF_PART}\tapplication/xml\n"));
     append_manifest_line(doc, COMPARE_HF_ROOTS, &format!("D\t{COMPARE_HF_REL}\t{COMPARE_HF_PART}\n"));
+    Ok(())
 }
-
-/// Maximum raw XML payload size read for Compare header/footer slot-evidence state (hostile DOCX guard).
-const MAX_COMPARE_HF_XML_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum deduplicated `InsertedHfSlot` entries accepted from a DOCX.
-const MAX_COMPARE_HF_INSERTED: usize = 65_536;
-/// Maximum deduplicated `CompareSepRev` entries accepted from a DOCX.
-const MAX_COMPARE_HF_SEP_REVS: usize = 1_024;
 
 /// Reads, bounds, and deduplicates the Compare header/footer slot-evidence state from
 /// `doc.passthrough`, if present and well-formed.
@@ -843,37 +971,66 @@ pub(crate) fn compare_hf_state(doc: &wordcraft_doc::Document) -> Option<CompareH
     let body = after_open.get(open_end + 1..)?;
     let close_start = body.find(COMPARE_HF_CLOSE)?;
     let json = xml_unescape_text(body.get(..close_start)?);
-    let raw: CompareHfState = serde_json::from_str(&json).ok()?;
+    let raw: WireCompareHfState = serde_json::from_str(&json).ok()?;
+    if raw.revs.len() > MAX_COMPARE_HF_REVS || raw.fps.len() > MAX_COMPARE_HF_FPS {
+        return None;
+    }
+
+    let revs: Vec<(std::sync::Arc<str>, std::sync::Arc<str>)> =
+        raw.revs.into_iter().map(|(a, d)| (std::sync::Arc::from(a), std::sync::Arc::from(d))).collect();
+    let fps = raw.fps;
 
     // Deduplicate and bound records before any downstream resolution or fingerprinting work.
     let mut seen_removed = [false; 6];
     let mut removed_final = Vec::with_capacity(raw.removed_final.len().min(6));
     for entry in raw.removed_final {
-        let slot = entry.slot as usize;
+        let slot = entry.l as usize;
         if let Some(seen) = seen_removed.get_mut(slot)
             && !*seen
+            && let Some((author, date)) = revs.get(entry.r)
+            && let Some(&fingerprint) = fps.get(entry.f)
         {
             *seen = true;
-            removed_final.push(entry);
+            removed_final.push(RemovedFinalHfSlot {
+                slot: entry.l,
+                author: std::sync::Arc::clone(author),
+                date: std::sync::Arc::clone(date),
+                fingerprint,
+            });
         }
     }
 
     let mut seen_inserted: std::collections::HashSet<(Option<usize>, u8)> = std::collections::HashSet::new();
     let mut inserted = Vec::with_capacity(raw.inserted.len().min(MAX_COMPARE_HF_INSERTED));
     for entry in raw.inserted {
-        if entry.slot < 6 && seen_inserted.insert((entry.sec, entry.slot)) {
-            inserted.push(entry);
+        if entry.l < 6
+            && let Some((author, date)) = revs.get(entry.r)
+            && let Some(&fingerprint) = fps.get(entry.f)
+            && seen_inserted.insert((entry.s, entry.l))
+        {
+            inserted.push(InsertedHfSlot {
+                sec: entry.s,
+                slot: entry.l,
+                author: std::sync::Arc::clone(author),
+                date: std::sync::Arc::clone(date),
+                fingerprint,
+                staged_on_deleted_break: entry.d,
+                native_before: entry.nb,
+                native_after: entry.na,
+            });
             if inserted.len() >= MAX_COMPARE_HF_INSERTED {
                 break;
             }
         }
     }
 
-    let mut seen_sep: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut seen_sep: std::collections::HashSet<(std::sync::Arc<str>, std::sync::Arc<str>)> = std::collections::HashSet::new();
     let mut sep_revs = Vec::with_capacity(raw.sep_revs.len().min(MAX_COMPARE_HF_SEP_REVS));
-    for entry in raw.sep_revs {
-        if seen_sep.insert((entry.author.clone(), entry.date.clone())) {
-            sep_revs.push(entry);
+    for r in raw.sep_revs {
+        if let Some((author, date)) = revs.get(r)
+            && seen_sep.insert((std::sync::Arc::clone(author), std::sync::Arc::clone(date)))
+        {
+            sep_revs.push(CompareSepRev { author: std::sync::Arc::clone(author), date: std::sync::Arc::clone(date) });
             if sep_revs.len() >= MAX_COMPARE_HF_SEP_REVS {
                 break;
             }
@@ -911,7 +1068,7 @@ pub(crate) fn invalidate_compare_hf_for_part(doc: &mut wordcraft_doc::Document, 
         cur != Some(part_id)
     });
     if (state.removed_final.len(), state.inserted.len()) != before {
-        set_compare_hf_state(doc, &state);
+        let _ = try_set_compare_hf_state(doc, &state);
     }
 }
 
@@ -924,7 +1081,7 @@ pub(crate) fn invalidate_compare_hf_slot(doc: &mut wordcraft_doc::Document, sec:
     }
     state.inserted.retain(|entry| !(entry.sec == sec && entry.slot == slot));
     if (state.removed_final.len(), state.inserted.len()) != before {
-        set_compare_hf_state(doc, &state);
+        let _ = try_set_compare_hf_state(doc, &state);
     }
 }
 
@@ -936,7 +1093,7 @@ pub(crate) fn invalidate_compare_hf_kind(doc: &mut wordcraft_doc::Document, head
     state.removed_final.retain(|entry| !matches_kind(entry.slot));
     state.inserted.retain(|entry| !(matches_kind(entry.slot) && (all_sections || entry.sec.is_none())));
     if (state.removed_final.len(), state.inserted.len()) != before {
-        set_compare_hf_state(doc, &state);
+        let _ = try_set_compare_hf_state(doc, &state);
     }
 }
 

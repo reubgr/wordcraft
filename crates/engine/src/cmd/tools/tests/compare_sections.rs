@@ -4615,8 +4615,8 @@ fn shared_large_header_across_200_sections_is_fingerprinted_once_per_operation()
     let dup_entry = crate::cmd::insert::InsertedHfSlot {
         sec: Some(0),
         slot: 0,
-        author: "Compare".into(),
-        date: String::new(),
+        author: Arc::from("Compare"),
+        date: Arc::from(""),
         fingerprint: 42,
         staged_on_deleted_break: false,
         native_before: 0,
@@ -4624,19 +4624,164 @@ fn shared_large_header_across_200_sections_is_fingerprinted_once_per_operation()
     };
     let dup_state = crate::cmd::insert::CompareHfState {
         removed_final: vec![
-            crate::cmd::insert::RemovedFinalHfSlot { slot: 0, author: "Compare".into(), date: String::new(), fingerprint: 7 },
-            crate::cmd::insert::RemovedFinalHfSlot { slot: 0, author: "Compare".into(), date: String::new(), fingerprint: 8 },
-            crate::cmd::insert::RemovedFinalHfSlot { slot: 9, author: "Compare".into(), date: String::new(), fingerprint: 9 },
+            crate::cmd::insert::RemovedFinalHfSlot { slot: 0, author: Arc::from("Compare"), date: Arc::from(""), fingerprint: 7 },
+            crate::cmd::insert::RemovedFinalHfSlot { slot: 0, author: Arc::from("Compare"), date: Arc::from(""), fingerprint: 8 },
+            crate::cmd::insert::RemovedFinalHfSlot { slot: 9, author: Arc::from("Compare"), date: Arc::from(""), fingerprint: 9 },
         ],
         inserted: vec![dup_entry.clone(); 50],
         sep_revs: vec![
-            crate::cmd::insert::CompareSepRev { author: "Compare".into(), date: String::new() },
-            crate::cmd::insert::CompareSepRev { author: "Compare".into(), date: String::new() },
+            crate::cmd::insert::CompareSepRev { author: Arc::from("Compare"), date: Arc::from("") },
+            crate::cmd::insert::CompareSepRev { author: Arc::from("Compare"), date: Arc::from("") },
         ],
     };
-    crate::cmd::insert::set_compare_hf_state(&mut dup_doc, &dup_state);
+    crate::cmd::insert::try_set_compare_hf_state(&mut dup_doc, &dup_state).unwrap();
     let parsed = crate::cmd::insert::compare_hf_state(&dup_doc).expect("valid deduplicated state");
     assert_eq!(parsed.removed_final.len(), 1, "invalid slots dropped and duplicates collapsed");
     assert_eq!(parsed.inserted.len(), 1, "50 duplicate inserted entries collapsed to 1");
     assert_eq!(parsed.sep_revs.len(), 1, "duplicate sep_revs collapsed to 1");
+}
+
+/// #6276 Astra round-2 finding 1: interned revision keys keep Compare HF evidence well below the
+/// 4 MiB reader cap even for 1,000 sections × 6 slots with a 160-character 4-byte UTF-8 author
+/// label (6,000 entries, ~640-byte author), so Reject All restores 1 direct slot instead of
+/// fabricating 6,001 explicit empty overrides; and evidence that still cannot fit fails Compare
+/// explicitly instead of returning an unresolvable comparison.
+#[test]
+fn interned_hf_evidence_survives_1000_sections_long_author_and_fails_explicitly_on_overflow() {
+    let tmp = TempTestDir::new("wc-cmp-6276-interned-1000");
+    const SECTIONS: usize = 1_000;
+
+    // Original: Cover with 1 default header + 1,000 sections with distinct body paragraphs and no direct slots.
+    let mut base = Document::new();
+    base.settings.even_odd_headers = true;
+    let h_cover = add_hf(&mut base, false, "Cover Header");
+    base.body = Vec::with_capacity(SECTIONS * 2 + 2);
+    base.body.push(text_para("Cover Section Body."));
+    base.body.push(break_para(SectionProps {
+        title_page: true,
+        headers: HeaderSet { default: Some(h_cover), ..Default::default() },
+        ..Default::default()
+    }));
+    for i in 0..SECTIONS {
+        base.body.push(text_para(&format!("Follower section paragraph {i}.")));
+        if i + 1 < SECTIONS {
+            base.body.push(break_para(SectionProps { title_page: true, ..Default::default() }));
+        }
+    }
+    base.last_section.title_page = true;
+
+    // Revised: Cover deleted; all 1,000 surviving sections share the same 6 header/footer parts.
+    let mut rev = Document::new();
+    rev.settings.even_odd_headers = true;
+    let hd = add_hf(&mut rev, false, "Shared Default Header");
+    let hf = add_hf(&mut rev, false, "Shared First Header");
+    let he = add_hf(&mut rev, false, "Shared Even Header");
+    let fd = add_hf(&mut rev, true, "Shared Default Footer");
+    let ff = add_hf(&mut rev, true, "Shared First Footer");
+    let fe = add_hf(&mut rev, true, "Shared Even Footer");
+    let six_slots = SectionProps {
+        title_page: true,
+        headers: HeaderSet { default: Some(hd), first: Some(hf), even: Some(he) },
+        footers: HeaderSet { default: Some(fd), first: Some(ff), even: Some(fe) },
+        ..Default::default()
+    };
+    rev.body = Vec::with_capacity(SECTIONS * 2);
+    for i in 0..SECTIONS {
+        rev.body.push(text_para(&format!("Follower section paragraph {i}.")));
+        if i + 1 < SECTIONS {
+            rev.body.push(break_para(six_slots.clone()));
+        }
+    }
+    rev.last_section = six_slots;
+
+    let rev_path = tmp.path("interned1000-rev.docx");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+
+    // 160 copies of U+10400 (640 UTF-8 bytes): previously expanded to 4.43 MiB > 4 MiB cap.
+    let long_author: String = "\u{10400}".repeat(160);
+    let mut s = Session::new(base.clone());
+    s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "author": long_author, "showIn": "new"})).unwrap();
+
+    let st = crate::cmd::insert::compare_hf_state(&s.doc).expect("interned evidence readable in memory");
+    assert_eq!(st.inserted.len(), SECTIONS * 6, "all 6,000 inserted slot entries retained");
+
+    let count_direct_slots = |doc: &Document| -> usize {
+        doc.sections()
+            .into_iter()
+            .map(|(_, sec)| {
+                [sec.headers.default, sec.headers.first, sec.headers.even, sec.footers.default, sec.footers.first, sec.footers.even]
+                    .into_iter()
+                    .flatten()
+                    .count()
+            })
+            .sum()
+    };
+
+    // Reject All in memory: restores Cover (1 direct slot) with zero fabricated follower overrides.
+    let mut s_rej_mem = Session::new(s.doc.clone());
+    s_rej_mem.run("review.rejectAll", &json!({})).unwrap();
+    assert_no_dangling_or_orphaned_hf(&s_rej_mem.doc, "interned1000-rej-mem");
+    assert_eq!(s_rej_mem.doc.sections().len(), SECTIONS + 1);
+    assert_eq!(count_direct_slots(&s_rej_mem.doc), 1, "in-memory Reject All must not fabricate follower overrides");
+    assert_part_live(&s_rej_mem.doc, s_rej_mem.doc.sections()[0].1.headers.default.unwrap(), "Cover Header", "interned1000-rej-mem-cover");
+
+    // Reject All after DOCX round-trip: agrees with in-memory resolution.
+    let cmp_path = tmp.path("interned1000-cmp.docx");
+    crate::io::save_path(&cmp_path, &s.doc).unwrap();
+    let reopened = crate::io::open_path(&cmp_path).unwrap();
+    let st_rt = crate::cmd::insert::compare_hf_state(&reopened).expect("interned evidence readable after DOCX round-trip");
+    assert_eq!(st_rt.inserted.len(), SECTIONS * 6);
+    let mut s_rej_rt = Session::new(reopened);
+    s_rej_rt.run("review.rejectAll", &json!({})).unwrap();
+    assert_no_dangling_or_orphaned_hf(&s_rej_rt.doc, "interned1000-rej-rt");
+    assert_eq!(s_rej_rt.doc.sections().len(), SECTIONS + 1);
+    assert_eq!(count_direct_slots(&s_rej_rt.doc), 1, "reopened Reject All must not fabricate follower overrides");
+    assert_part_live(&s_rej_rt.doc, s_rej_rt.doc.sections()[0].1.headers.default.unwrap(), "Cover Header", "interned1000-rej-rt-cover");
+
+    // Explicit failure when evidence still cannot fit within the reader's 4 MiB bound:
+    // Compare must return an error and roll back rather than producing an unresolvable result.
+    let mut small_base = Document::new();
+    let sh_cover = add_hf(&mut small_base, false, "Cover H");
+    small_base.body = vec![
+        text_para("Cover."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(sh_cover), ..Default::default() }, ..Default::default() }),
+        text_para("Keep."),
+    ];
+    let mut small_rev = Document::new();
+    let sh_gain = add_hf(&mut small_rev, false, "Gain H");
+    small_rev.body = vec![text_para("Keep.")];
+    small_rev.last_section.headers.default = Some(sh_gain);
+    let small_rev_path = tmp.path("overflow-rev.docx");
+    crate::io::save_path(&small_rev_path, &small_rev).unwrap();
+
+    let huge_author = "A".repeat(4 * 1024 * 1024 + 128);
+    let mut s_fail = Session::new(small_base.clone());
+    let err = s_fail.run("review.compare", &json!({"path": small_rev_path.to_string_lossy(), "author": huge_author, "showIn": "new"}));
+    assert!(err.is_err(), "oversized HF evidence must fail review.compare explicitly instead of silently dropping evidence");
+    assert_eq!(s_fail.doc.sections().len(), 2, "failed review.compare leaves session document rolled back");
+    assert!(crate::cmd::insert::compare_hf_state(&s_fail.doc).is_none());
+
+    // Bounded reader check: raw XML larger than 4 MiB in passthrough is rejected, and writer
+    // rejects states exceeding MAX_COMPARE_HF_INSERTED (65,536) entries explicitly.
+    let mut over_doc = Document::new();
+    let mut too_many = crate::cmd::insert::CompareHfState::default();
+    let auth: Arc<str> = Arc::from("Compare");
+    let dt: Arc<str> = Arc::from("");
+    for sec in 0..=65_536usize {
+        too_many.inserted.push(crate::cmd::insert::InsertedHfSlot {
+            sec: Some(sec),
+            slot: 0,
+            author: Arc::clone(&auth),
+            date: Arc::clone(&dt),
+            fingerprint: 1,
+            staged_on_deleted_break: false,
+            native_before: 0,
+            native_after: 0,
+        });
+    }
+    assert!(
+        crate::cmd::insert::try_set_compare_hf_state(&mut over_doc, &too_many).is_err(),
+        "writer refuses >65,536 inserted entries instead of silently truncating on read"
+    );
+    assert!(crate::cmd::insert::compare_hf_state(&over_doc).is_none());
 }

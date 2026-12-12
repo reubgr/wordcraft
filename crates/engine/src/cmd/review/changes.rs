@@ -39,7 +39,7 @@ fn remove_trailing_or_compare_pre_table_para(
     story: StoryRef,
     path: &wordcraft_doc::Path,
     accept: bool,
-    compare_pre_table: Option<(&std::collections::BTreeSet<(String, String)>, Option<u32>, bool)>,
+    compare_pre_table: Option<(&std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)>, Option<u32>, bool)>,
 ) -> Result<bool, CmdError> {
     if !s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none()) {
         return Ok(false);
@@ -98,7 +98,7 @@ fn resolve_para(
     (from, to): (usize, usize),
     (mark, props): (bool, bool),
     accept: bool,
-    compare_sep_revs: Option<&std::collections::BTreeSet<(String, String)>>,
+    compare_sep_revs: Option<&std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)>>,
 ) -> Result<ParaResolution, CmdError> {
     let para = s.doc.para_mut(story, path)?;
     resolve_runs(para, from, to, props, accept)?;
@@ -317,8 +317,11 @@ fn resolve_loose_blocks(blocks: &mut wordcraft_doc::Blocks, accept: bool) -> Res
 
 /// Stable identity of a deletion revision across DOCX round-trip (where per-element `w:id`
 /// values are renumbered while author and date remain intact).
-fn del_rev_key(doc: &wordcraft_doc::Document, rev_id: u32) -> (String, String) {
-    doc.revisions.get(rev_id as usize).map(|r| (r.author.clone(), r.date.clone())).unwrap_or_else(|| (String::new(), rev_id.to_string()))
+fn del_rev_key(doc: &wordcraft_doc::Document, rev_id: u32) -> (std::sync::Arc<str>, std::sync::Arc<str>) {
+    doc.revisions
+        .get(rev_id as usize)
+        .map(|r| (std::sync::Arc::from(r.author.as_str()), std::sync::Arc::from(r.date.as_str())))
+        .unwrap_or_else(|| (std::sync::Arc::from(""), std::sync::Arc::from(rev_id.to_string())))
 }
 
 /// Every header/footer part ID explicitly referenced by `sec`.
@@ -368,7 +371,7 @@ fn remove_unreferenced_hf_parts(doc: &mut wordcraft_doc::Document, candidates: &
 fn active_removed_final_hf_slots(
     doc: &wordcraft_doc::Document,
     state: Option<&crate::cmd::insert::CompareHfState>,
-    group_revs: &std::collections::BTreeSet<(String, String)>,
+    group_revs: &std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)>,
 ) -> [bool; 6] {
     let mut out = [false; 6];
     let Some(state) = state else { return out };
@@ -393,11 +396,14 @@ fn active_removed_final_hf_slots(
 /// paragraph's runs and paragraph mark, including inside any tables) is marked deleted, collecting
 /// the set of deletion `(author, date)` keys once per part so multi-group membership checks never
 /// re-walk `part`. Returns `None` on the first live/unmarked paragraph or run.
-fn wholly_deleted_hf_revs(doc: &wordcraft_doc::Document, part: &wordcraft_doc::Part) -> Option<std::collections::BTreeSet<(String, String)>> {
+fn wholly_deleted_hf_revs(
+    doc: &wordcraft_doc::Document,
+    part: &wordcraft_doc::Part,
+) -> Option<std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)>> {
     if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) || part.blocks.is_empty() {
         return None;
     }
-    let mut revs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut revs: std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)> = std::collections::BTreeSet::new();
     let mut saw_para = false;
     let mut stack: Vec<&wordcraft_doc::Block> = part.blocks.iter().map(|b| &**b).collect();
     while let Some(block) = stack.pop() {
@@ -455,7 +461,7 @@ fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document, state: Option<&
 
     let total = sections.len();
     let mut protected: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-    let mut group_rev_sets: Vec<std::collections::BTreeSet<(String, String)>> = Vec::new();
+    let mut group_rev_sets: Vec<std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)>> = Vec::new();
     let mut candidate_groups: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
     let mut trailing_removed_final = [false; 6];
 
@@ -471,7 +477,7 @@ fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document, state: Option<&
                 protected.extend(section_hf_ids(sec).into_iter().flatten());
             }
         } else {
-            let group_revs: std::collections::BTreeSet<(String, String)> =
+            let group_revs: std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)> =
                 sections.get(start..end).unwrap_or_default().iter().filter_map(|(_, del)| del.map(|id| del_rev_key(doc, id))).collect();
             let last_deleted_idx = if end + 1 < total {
                 // Non-final merge group: `end` carries a live break, so `end` survives.
@@ -538,11 +544,11 @@ fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document, state: Option<&
 /// paragraph's runs and paragraph mark, including inside any tables) is marked inserted by a
 /// single `(author, date)` revision key and carries no deletions; `None` otherwise (short-circuiting
 /// on the first live or deleted paragraph).
-fn wholly_inserted_single_rev(doc: &wordcraft_doc::Document, part: &wordcraft_doc::Part) -> Option<(String, String)> {
+fn wholly_inserted_single_rev(doc: &wordcraft_doc::Document, part: &wordcraft_doc::Part) -> Option<(std::sync::Arc<str>, std::sync::Arc<str>)> {
     if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) || part.blocks.is_empty() {
         return None;
     }
-    let mut rev_key: Option<(String, String)> = None;
+    let mut rev_key: Option<(std::sync::Arc<str>, std::sync::Arc<str>)> = None;
     let mut saw_para = false;
     let mut stack: Vec<&wordcraft_doc::Block> = part.blocks.iter().map(|b| &**b).collect();
     while let Some(block) = stack.pop() {
@@ -592,7 +598,7 @@ fn wholly_inserted_single_rev(doc: &wordcraft_doc::Document, part: &wordcraft_do
 fn resolve_compare_inserted_pids(
     doc: &wordcraft_doc::Document,
     entries: &[crate::cmd::insert::InsertedHfSlot],
-    allowed_revs: &std::collections::BTreeSet<(String, String)>,
+    allowed_revs: &std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)>,
     only_staged_deleted: bool,
 ) -> [std::collections::HashSet<u32>; 6] {
     let mut verified: [std::collections::HashSet<u32>; 6] = std::array::from_fn(|_| std::collections::HashSet::new());
@@ -611,7 +617,7 @@ fn resolve_compare_inserted_pids(
     }
     let last_slots = section_hf_ids(&doc.last_section);
 
-    type EntryKey = (u8, String, String, u64);
+    type EntryKey = (u8, std::sync::Arc<str>, std::sync::Arc<str>, u64);
     let mut active_slots = [false; 6];
     let mut groups: std::collections::HashMap<EntryKey, Vec<&crate::cmd::insert::InsertedHfSlot>> = std::collections::HashMap::new();
     for entry in entries {
@@ -638,7 +644,7 @@ fn resolve_compare_inserted_pids(
 
     // Scan document carriers once, caching per-part revision and fingerprint checks so each
     // distinct part ID is traversed at most once.
-    let mut rev_cache: std::collections::HashMap<u32, Option<(String, String)>> = std::collections::HashMap::new();
+    let mut rev_cache: std::collections::HashMap<u32, Option<(std::sync::Arc<str>, std::sync::Arc<str>)>> = std::collections::HashMap::new();
     let mut fp_cache: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
     // Per key: distinct matching part IDs in document order of first appearance.
     let mut key_pids: std::collections::HashMap<EntryKey, Vec<u32>> = std::collections::HashMap::new();
@@ -790,7 +796,7 @@ fn resolve_inserted_hf_slots(doc: &mut wordcraft_doc::Document, state: Option<&c
     if state.inserted.is_empty() {
         return;
     }
-    let mut section_revs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut section_revs: std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)> = std::collections::BTreeSet::new();
     for b in &doc.body {
         if let wordcraft_doc::Block::Para(p) = &**b
             && p.section.is_some()
@@ -889,7 +895,7 @@ fn resolve_removed_final_hf_slots(doc: &mut wordcraft_doc::Document, state: Opti
         }
     }
     let mut trailing_secs: Vec<(usize, usize, [Option<u32>; 6])> = Vec::new();
-    let mut group_revs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut group_revs: std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)> = std::collections::BTreeSet::new();
     for &(body_idx, ord) in break_indices.iter().rev() {
         let Some(wordcraft_doc::Block::Para(p)) = doc.body.get(body_idx).map(|b| &**b) else { continue };
         let Some(sec) = p.section.as_deref() else { continue };
@@ -1039,8 +1045,10 @@ fn remap_after_removed_para(s: &mut Session, story: StoryRef, path: &wordcraft_d
 
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let compare_state = crate::cmd::insert::compare_hf_state(&s.doc);
-    let compare_sep_revs: std::collections::BTreeSet<(String, String)> =
-        compare_state.as_ref().map(|st| st.sep_revs.iter().map(|r| (r.author.clone(), r.date.clone())).collect()).unwrap_or_default();
+    let compare_sep_revs: std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)> = compare_state
+        .as_ref()
+        .map(|st| st.sep_revs.iter().map(|r| (std::sync::Arc::clone(&r.author), std::sync::Arc::clone(&r.date))).collect())
+        .unwrap_or_default();
     if accept {
         let (strip_hf, active_removed) = deleted_section_hf_parts(&s.doc, compare_state.as_ref());
         crate::cmd::insert::strip_headers(&mut s.doc, &strip_hf);
