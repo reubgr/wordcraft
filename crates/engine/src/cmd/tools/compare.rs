@@ -547,9 +547,9 @@ fn diff_blocks(
                     if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
-                        let (p, retained) = word_diff(doc, pa, pb, ctx);
+                        let p = word_diff(doc, pa, pb, ctx);
                         if let Some(trace) = body_trace.as_deref_mut()
-                            && (retained || (pa.section.is_some() && pb.section.is_some()))
+                            && (paragraphs_share_body_content(&doc.parts, ctx.opts, pa, pb) || (pa.section.is_some() && pb.section.is_some()))
                         {
                             trace.block_matches.push((i, j));
                         }
@@ -596,9 +596,9 @@ fn diff_blocks(
                     let break_mismatch = track_sections && (is_empty_section_break(a_ref) != is_empty_section_break(b_ref));
                     match (a_ref, b_ref) {
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) if !break_mismatch => {
-                            let (p, retained) = word_diff(doc, pa, pb, ctx);
+                            let p = word_diff(doc, pa, pb, ctx);
                             if let Some(trace) = body_trace.as_deref_mut()
-                                && (retained || (pa.section.is_some() && pb.section.is_some()))
+                                && (paragraphs_share_body_content(&doc.parts, ctx.opts, pa, pb) || (pa.section.is_some() && pb.section.is_some()))
                             {
                                 trace.block_matches.push((i + x, j + x));
                             }
@@ -2168,7 +2168,7 @@ fn live_break_out_indices(out: &[Arc<Block>]) -> Vec<usize> {
 fn mark_deleted_section_parts(
     doc: &mut Document,
     (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
-    (surviving, is_surviving): (&[(usize, usize)], &[bool]),
+    (surviving, is_surviving, optional_rev): (&[(usize, usize)], &[bool], &[bool]),
     (orig_breaks, live_breaks): (&[Option<BreakPos>], &[usize]),
     del: u32,
     plain_revised: bool,
@@ -2178,7 +2178,7 @@ fn mark_deleted_section_parts(
     mark_deleted_section_parts_inner(
         doc,
         (orig_secs, rev_secs),
-        (surviving, is_surviving),
+        (surviving, is_surviving, optional_rev),
         (orig_breaks, live_breaks),
         del,
         plain_revised,
@@ -2204,7 +2204,7 @@ fn is_first_survivor_after_owner(survivor_prefix: &[usize], owner_u: usize, u: u
 fn mark_deleted_section_parts_inner(
     doc: &mut Document,
     (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
-    (surviving, is_surviving): (&[(usize, usize)], &[bool]),
+    (surviving, is_surviving, optional_rev): (&[(usize, usize)], &[bool], &[bool]),
     (orig_breaks, live_breaks): (&[Option<BreakPos>], &[usize]),
     del: u32,
     plain_revised: bool,
@@ -2224,6 +2224,7 @@ fn mark_deleted_section_parts_inner(
         survivor_prefix.push(survivor_count);
     }
     let mut surviving_parts: BTreeSet<u32> = BTreeSet::new();
+    let mut replaced_orig_parts: BTreeSet<u32> = BTreeSet::new();
     let mut gained_slots: Vec<GainedSlot> = Vec::new();
     let mut matched_rev = vec![false; rev_secs.len()];
     for &(u, v) in surviving {
@@ -2233,9 +2234,26 @@ fn mark_deleted_section_parts_inner(
         let (Some(o), Some(r)) = (orig_secs.get(u), rev_secs.get(v)) else { continue };
         let own = o.own_slots();
         let rev_own = r.own_slots();
+        // When `v` carries its own separate inserted break (`optional_rev[v]`), `u`'s original
+        // break is deleted and `v`'s inserted break starts with empty slots, so each slot can be
+        // decided independently: matching slots stay live and transfer on Accept All, while changed
+        // or removed slots mark the original part deleted and adopt the revised slot onto `v`.
+        let rev_has_own_inserted_break = optional_rev.get(v).copied().unwrap_or(false);
         for slot in 0..6 {
             if let Some(id) = own.get(slot).copied().flatten() {
-                surviving_parts.insert(id);
+                if !rev_has_own_inserted_break || plain_revised {
+                    surviving_parts.insert(id);
+                    continue;
+                }
+                let rev_slot_id = rev_own.get(slot).copied().flatten();
+                if rev_slot_id.is_some() && o.eff_sig.get(slot) == r.eff_sig.get(slot) {
+                    surviving_parts.insert(id);
+                } else {
+                    replaced_orig_parts.insert(id);
+                    if let Some(rev_part_id) = rev_slot_id {
+                        gained_slots.push(GainedSlot { orig_u: Some(u), rev_v: v, slot, rev_part_id });
+                    }
+                }
                 continue;
             }
             let inherited_from_deleted_owner = if let Some((owner_u, id)) = o.eff_slots.get(slot).copied().flatten() {
@@ -2312,6 +2330,11 @@ fn mark_deleted_section_parts_inner(
             }
         }
     }
+    for id in replaced_orig_parts {
+        if !surviving_parts.contains(&id) {
+            deleted_parts.insert(id);
+        }
+    }
 
     let mut removed_final_slots = [false; 6];
     let orig_last_u = orig_secs.len().saturating_sub(1);
@@ -2379,10 +2402,11 @@ pub(super) fn test_mark_deleted_section_parts_stats(
         surviving.iter().take(rev_secs.len().saturating_sub(1)).filter_map(|&(u, _)| orig_secs.get(u)?.break_block).collect();
     let mut doc = orig.clone();
     let mut flag_checks = 0usize;
+    let optional_rev = vec![false; rev_secs.len()];
     let (gained, _) = mark_deleted_section_parts_inner(
         &mut doc,
         (&orig_secs, &rev_secs),
-        (surviving, &is_surviving),
+        (surviving, &is_surviving, &optional_rev),
         (&orig_breaks, &live_breaks),
         0,
         plain_revised,
@@ -2861,10 +2885,11 @@ fn reconcile_deleted_sections(
 
     reconcile_mismatched_empty_breaks(doc, (&orig_secs, &rev_secs), &surv_to_rev, (&trace.out_breaks, &topo), out, ctx);
     let live_breaks = live_break_out_indices(out);
+    let optional_rev: Vec<bool> = (0..rev_secs.len()).map(|v| topo.is_optional_rev(v)).collect();
     let (gained_slots, removed_final_slots) = mark_deleted_section_parts(
         doc,
         (&orig_secs, &rev_secs),
-        (&surviving, &is_surviving),
+        (&surviving, &is_surviving, &optional_rev),
         (&topo.orig_breaks, &live_breaks),
         ctx.del,
         ctx.plain_revised,
@@ -4498,12 +4523,43 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
     }
 }
 
+/// Whether two changed paragraphs genuinely share body content for section-identity tracing,
+/// independent of word vs. character diff granularity (`opts.characters`).
+///
+/// Requires at least one shared whitespace-delimited word containing an alphanumeric character
+/// (respecting `opts.case`) or a matching non-text inline object, so coincidental punctuation or
+/// single-character suffix matches (such as `"Old."` vs. `"New."` in character mode) never count
+/// as shared section body.
+fn paragraphs_share_body_content(
+    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    opts: &CompareOptions,
+    a: &Paragraph,
+    b: &Paragraph,
+) -> bool {
+    let norm_word = |w: &str| -> Option<String> {
+        if !w.chars().any(char::is_alphanumeric) {
+            return None;
+        }
+        Some(if opts.case { w.to_string() } else { w.to_lowercase() })
+    };
+    let a_plain = a.plain_text();
+    let b_plain = b.plain_text();
+    let a_words: std::collections::HashSet<String> = a_plain.split_whitespace().filter_map(norm_word).collect();
+    if !a_words.is_empty() && b_plain.split_whitespace().filter_map(norm_word).any(|w| a_words.contains(&w)) {
+        return true;
+    }
+    let a_objs: Vec<Key> = a.objects.iter().filter(|o| o.plain_text().is_empty()).map(|o| obj_key(parts, o)).collect();
+    if !a_objs.is_empty() && b.objects.iter().filter(|o| o.plain_text().is_empty()).any(|o| a_objs.contains(&obj_key(parts, o))) {
+        return true;
+    }
+    false
+}
+
 /// Diffs two matched paragraphs either at word granularity or at character granularity according
-/// to `ctx.opts.characters`, returning the diffed paragraph and whether at least one non-whitespace
-/// text token or inline object was retained across the diff (`Op::Same`). When character-level diff
-/// is requested but either paragraph exceeds [`MAX_CHAR_DIFF`] characters, falls back to word-level
-/// diff and increments `ctx.char_fallbacks` so callers can discover the fallback.
-fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> (Paragraph, bool) {
+/// to `ctx.opts.characters`. When character-level diff is requested but either paragraph exceeds
+/// [`MAX_CHAR_DIFF`] characters, falls back to word-level diff and increments `ctx.char_fallbacks`
+/// so callers can discover the fallback.
+fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
     let chars = if ctx.opts.characters {
         if para_exceeds_char_limit(a, MAX_CHAR_DIFF) || para_exceeds_char_limit(b, MAX_CHAR_DIFF) {
             *ctx.char_fallbacks = ctx.char_fallbacks.saturating_add(1);
@@ -4550,13 +4606,9 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let (mut i, mut j) = (0, 0);
-    let mut retained_content = false;
     for op in ops {
         match op {
             Op::Same => {
-                if matches!(tb.get(j), Some(Tok::Obj(..))) || matches!(tb.get(j), Some(Tok::Text(t, _)) if !t.trim().is_empty()) {
-                    retained_content = true;
-                }
                 // Equal as compared (perhaps up to case or spacing): the revised text, but the
                 // formatting of the run it stands for. For a document revised side that is the
                 // revised run, as issue #3749 prescribes ("Copy unchanged tokens from the revised
@@ -4588,5 +4640,5 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             }
         }
     }
-    (p, retained_content)
+    p
 }

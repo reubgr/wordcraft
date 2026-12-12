@@ -4333,3 +4333,107 @@ fn post_compare_field_or_object_replacement_in_final_header_survives_accept_all(
     let kept_tb_story = tb_acc.parts[&kept_tb_hdr].blocks[0].as_para().unwrap().objects[0].text_box().unwrap();
     assert_eq!(live_part_text(&tb_acc, kept_tb_story), "New Live Box");
 }
+
+/// #6276 Astra finding 3 (residual of thread 4872740710): neither a trailing punctuation character
+/// in character-level diff (`"Old."` -> `"New."`) nor an unrelated matching explicit footer on both
+/// sides may suppress a replacement header on an inserted break; section identity and individual
+/// slot decisions stay separate, while genuinely shared text + unchanged header continues to pass.
+#[test]
+fn terminal_punctuation_or_common_footer_does_not_suppress_replacement_header() {
+    let tmp = TempTestDir::new("wc-cmp-6276-punct-footer");
+
+    let run_case = |tag: &str, orig_text: &str, rev_text: &str, orig_hdr: &str, rev_hdr: &str, common_footer: bool, level: &str| {
+        let mut base = Document::new();
+        let h_old = add_hf(&mut base, false, orig_hdr);
+        let h_end = add_hf(&mut base, false, "End Header");
+        let f_common = common_footer.then(|| add_hf(&mut base, true, "Common Footer"));
+        let mut p_old = Paragraph::with_text(orig_text, CharProps::default());
+        p_old.section = Some(Box::new(SectionProps {
+            headers: HeaderSet { default: Some(h_old), ..Default::default() },
+            footers: HeaderSet { default: f_common, ..Default::default() },
+            ..Default::default()
+        }));
+        base.body = vec![Arc::new(Block::Para(p_old)), text_para("Keep End")];
+        base.last_section.headers.default = Some(h_end);
+
+        let mut rev = Document::new();
+        let rh_new = add_hf(&mut rev, false, rev_hdr);
+        let rh_end = add_hf(&mut rev, false, "End Header");
+        let rf_common = common_footer.then(|| add_hf(&mut rev, true, "Common Footer"));
+        rev.body = vec![
+            text_para(rev_text),
+            break_para(SectionProps {
+                headers: HeaderSet { default: Some(rh_new), ..Default::default() },
+                footers: HeaderSet { default: rf_common, ..Default::default() },
+                ..Default::default()
+            }),
+            text_para("Keep End"),
+        ];
+        rev.last_section.headers.default = Some(rh_end);
+
+        let rev_path = tmp.path(&format!("{tag}-rev.docx"));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+        let mut s = Session::new(base.clone());
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "level": level, "showIn": "new"})).unwrap();
+        let cmp_path = tmp.path(&format!("{tag}-cmp.docx"));
+        crate::io::save_path(&cmp_path, &s.doc).unwrap();
+        let reopened = crate::io::open_path(&cmp_path).unwrap();
+        assert_no_dangling_or_orphaned_hf(&reopened, &format!("{tag}-rt"));
+
+        let acc = resolve_and_roundtrip(&tmp, &format!("{tag}-acc"), reopened.clone(), true);
+        assert_no_dangling_or_orphaned_hf(&acc, &format!("{tag}-acc"));
+        assert_eq!(acc.sections().len(), 2, "{tag}: 2 sections after Accept All");
+        assert_part_live(&acc, acc.sections()[0].1.headers.default.expect("surviving header"), rev_hdr, &format!("{tag}-acc-h"));
+        assert_part_live(&acc, acc.last_section.headers.default.expect("end header"), "End Header", &format!("{tag}-acc-end"));
+        if common_footer {
+            assert_part_live(
+                &acc,
+                acc.sections()[0].1.footers.default.expect("common footer survives Accept All"),
+                "Common Footer",
+                &format!("{tag}-acc-f"),
+            );
+        }
+        if orig_hdr != rev_hdr {
+            assert!(
+                !stored_hf_ids(&acc).iter().any(|&id| live_part_text(&acc, id).contains(orig_hdr)),
+                "{tag}: replaced original header must not survive Accept All"
+            );
+        }
+
+        let rej = resolve_and_roundtrip(&tmp, &format!("{tag}-rej"), reopened, false);
+        assert_no_dangling_or_orphaned_hf(&rej, &format!("{tag}-rej"));
+        assert_eq!(rej.sections().len(), 2, "{tag}: 2 sections after Reject All");
+        assert_part_live(&rej, rej.sections()[0].1.headers.default.expect("restored header"), orig_hdr, &format!("{tag}-rej-h"));
+        assert_part_live(&rej, rej.last_section.headers.default.expect("end header"), "End Header", &format!("{tag}-rej-end"));
+        if common_footer {
+            assert_part_live(
+                &rej,
+                rej.sections()[0].1.footers.default.expect("common footer survives Reject All"),
+                "Common Footer",
+                &format!("{tag}-rej-f"),
+            );
+        }
+        if orig_hdr != rev_hdr {
+            assert!(
+                !stored_hf_ids(&rej).iter().any(|&id| live_part_text(&rej, id).contains(rev_hdr)),
+                "{tag}: replacement header must not survive Reject All"
+            );
+        }
+    };
+
+    // Shape 1: terminal period in both word and character modes.
+    run_case("punct-word", "Old.", "New.", "Old Header", "New Header", false, "word");
+    run_case("punct-char", "Old.", "New.", "Old Header", "New Header", false, "character");
+
+    // Shape 2: common unchanged explicit footer on both sides in both word and character modes.
+    run_case("footer-word", "Old", "New", "Old Header", "New Header", true, "word");
+    run_case("footer-char", "Old", "New", "Old Header", "New Header", true, "character");
+
+    // Shared-text with replacement header + common footer also replaces only the header.
+    run_case("shared-replace-word", "Shared intro old", "Shared intro new", "Old Header", "New Header", true, "word");
+    run_case("shared-replace-char", "Shared intro old", "Shared intro new", "Old Header", "New Header", true, "character");
+
+    // Control: genuinely shared text with identical header stays preserved in both modes.
+    run_case("shared-ctrl-word", "Shared intro old", "Shared intro new", "Shared Header", "Shared Header", true, "word");
+    run_case("shared-ctrl-char", "Shared intro old", "Shared intro new", "Shared Header", "Shared Header", true, "character");
+}
