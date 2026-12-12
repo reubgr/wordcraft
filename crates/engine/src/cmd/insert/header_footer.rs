@@ -348,13 +348,18 @@ pub(crate) struct InsertedHfSlot {
     pub compare_after: usize,
 }
 
-/// Revision key `(author, date)` of a Compare run that emitted a synthetic empty inline-section
-/// separator paragraph immediately before a table, so Reject All cleans up only Compare-produced
-/// separators without changing native revision resolution.
+/// Exact Compare-emitted synthetic empty inline-section separator paragraph immediately before a
+/// table, identified by its top-level body block index, revision key, break placement, and
+/// surrounding block fingerprints so Reject All removes only Compare's specific synthetic carrier
+/// without colliding with native empty-paragraph groups sharing the same author and second.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CompareSepRev {
+pub(crate) struct CompareSepCarrier {
+    pub block_idx: usize,
     pub author: std::sync::Arc<str>,
     pub date: std::sync::Arc<str>,
+    pub sep_has_section: bool,
+    pub prev_fp: u64,
+    pub table_fp: u64,
 }
 
 /// Persisted Compare header/footer slot-evidence state.
@@ -362,7 +367,7 @@ pub(crate) struct CompareSepRev {
 pub(crate) struct CompareHfState {
     pub removed_final: Vec<RemovedFinalHfSlot>,
     pub inserted: Vec<InsertedHfSlot>,
-    pub sep_revs: Vec<CompareSepRev>,
+    pub sep_carriers: Vec<CompareSepCarrier>,
 }
 
 /// Compact wire format for [`CompareHfState`]: interns `(author, date)` revision keys and
@@ -378,7 +383,17 @@ struct WireCompareHfState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inserted: Vec<WireInsertedHfSlot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    sep_revs: Vec<usize>,
+    sep_carriers: Vec<WireCompareSepCarrier>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WireCompareSepCarrier {
+    b: usize,
+    r: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    s: bool,
+    pf: usize,
+    tf: usize,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -409,7 +424,7 @@ struct WireInsertedHfSlot {
 
 impl CompareHfState {
     pub(crate) fn is_empty(&self) -> bool {
-        self.removed_final.is_empty() && self.inserted.is_empty() && self.sep_revs.is_empty()
+        self.removed_final.is_empty() && self.inserted.is_empty() && self.sep_carriers.is_empty()
     }
 }
 
@@ -768,6 +783,38 @@ pub(crate) fn hf_part_fingerprint(doc: &wordcraft_doc::Document, part_id: u32) -
     Some(h)
 }
 
+/// Deterministic FNV-1a 64-bit fingerprint of a single body block (paragraph or table), invariant
+/// across DOCX save/reopen, used to verify exact Compare-emitted pre-table separator carriers.
+pub(crate) fn block_fingerprint(doc: &wordcraft_doc::Document, blk: &std::sync::Arc<Block>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut active_stories = Vec::new();
+    fnv1a_blocks(&mut h, doc, std::slice::from_ref(blk), 0, &mut active_stories);
+    h
+}
+
+/// Verifies that `body[entry.block_idx]` is still the exact Compare-emitted synthetic pre-table
+/// inline-section separator captured in `entry`.
+pub(crate) fn verify_compare_sep_carrier(doc: &wordcraft_doc::Document, body: &[std::sync::Arc<Block>], entry: &CompareSepCarrier) -> bool {
+    let Some(prev_idx) = entry.block_idx.checked_sub(1) else { return false };
+    let (Some(prev), Some(sep), Some(next)) = (body.get(prev_idx), body.get(entry.block_idx), body.get(entry.block_idx.saturating_add(1))) else {
+        return false;
+    };
+    let (Block::Para(prev_p), Block::Para(sep_p), Block::Table(_)) = (&**prev, &**sep, &**next) else {
+        return false;
+    };
+    if !sep_p.is_empty() || sep_p.section.is_some() != entry.sep_has_section || (sep_p.section.is_none() && prev_p.section.is_none()) {
+        return false;
+    }
+    let (Some(del_id), Some(ins_id)) = (prev_p.mark.del, sep_p.mark.ins) else {
+        return false;
+    };
+    let expected = (std::sync::Arc::clone(&entry.author), std::sync::Arc::clone(&entry.date));
+    compare_rev_key(doc, del_id) == expected
+        && compare_rev_key(doc, ins_id) == expected
+        && block_fingerprint(doc, prev) == entry.prev_fp
+        && block_fingerprint(doc, next) == entry.table_fp
+}
+
 fn xml_escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -860,8 +907,8 @@ pub(crate) fn clear_compare_hf_state(doc: &mut wordcraft_doc::Document) {
 const MAX_COMPARE_HF_XML_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum deduplicated `InsertedHfSlot` entries retained/accepted for Compare evidence.
 const MAX_COMPARE_HF_INSERTED: usize = 65_536;
-/// Maximum deduplicated `CompareSepRev` entries retained/accepted for Compare evidence.
-const MAX_COMPARE_HF_SEP_REVS: usize = 1_024;
+/// Maximum deduplicated `CompareSepCarrier` entries retained/accepted for Compare evidence.
+const MAX_COMPARE_HF_SEP_CARRIERS: usize = 1_024;
 /// Maximum distinct interned revision keys retained/accepted for Compare evidence.
 const MAX_COMPARE_HF_REVS: usize = 65_536;
 /// Maximum distinct interned fingerprints retained/accepted for Compare evidence.
@@ -945,23 +992,25 @@ pub(crate) fn try_set_compare_hf_state(doc: &mut wordcraft_doc::Document, state:
     }
 
     let mut seen_sep: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let mut sep_revs = Vec::with_capacity(state.sep_revs.len().min(MAX_COMPARE_HF_SEP_REVS));
-    for entry in &state.sep_revs {
-        let r = get_rev(&entry.author, &entry.date)?;
-        if seen_sep.insert(r) {
-            if sep_revs.len() >= MAX_COMPARE_HF_SEP_REVS {
-                return Err(format!("compare header/footer evidence exceeded maximum separator record limit ({MAX_COMPARE_HF_SEP_REVS})"));
+    let mut sep_carriers = Vec::with_capacity(state.sep_carriers.len().min(MAX_COMPARE_HF_SEP_CARRIERS));
+    for entry in &state.sep_carriers {
+        if seen_sep.insert(entry.block_idx) {
+            if sep_carriers.len() >= MAX_COMPARE_HF_SEP_CARRIERS {
+                return Err(format!("compare header/footer evidence exceeded maximum separator record limit ({MAX_COMPARE_HF_SEP_CARRIERS})"));
             }
-            sep_revs.push(r);
+            let r = get_rev(&entry.author, &entry.date)?;
+            let pf = get_fp(entry.prev_fp)?;
+            let tf = get_fp(entry.table_fp)?;
+            sep_carriers.push(WireCompareSepCarrier { b: entry.block_idx, r, s: entry.sep_has_section, pf, tf });
         }
     }
 
-    if removed_final.is_empty() && inserted.is_empty() && sep_revs.is_empty() {
+    if removed_final.is_empty() && inserted.is_empty() && sep_carriers.is_empty() {
         clear_compare_hf_state(doc);
         return Ok(());
     }
 
-    let wire = WireCompareHfState { revs, fps, removed_final, inserted, sep_revs };
+    let wire = WireCompareHfState { revs, fps, removed_final, inserted, sep_carriers };
     let json = serde_json::to_string(&wire).map_err(|e| format!("failed to serialize compare header/footer evidence: {e}"))?;
     let xml = format!("{COMPARE_HF_OPEN}{}{COMPARE_HF_CLOSE}", xml_escape_text(&json));
     if xml.len() > MAX_COMPARE_HF_XML_BYTES {
@@ -1047,20 +1096,29 @@ pub(crate) fn compare_hf_state(doc: &wordcraft_doc::Document) -> Option<CompareH
         }
     }
 
-    let mut seen_sep: std::collections::HashSet<(std::sync::Arc<str>, std::sync::Arc<str>)> = std::collections::HashSet::new();
-    let mut sep_revs = Vec::with_capacity(raw.sep_revs.len().min(MAX_COMPARE_HF_SEP_REVS));
-    for r in raw.sep_revs {
-        if let Some((author, date)) = revs.get(r)
-            && seen_sep.insert((std::sync::Arc::clone(author), std::sync::Arc::clone(date)))
+    let mut seen_sep: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut sep_carriers = Vec::with_capacity(raw.sep_carriers.len().min(MAX_COMPARE_HF_SEP_CARRIERS));
+    for entry in raw.sep_carriers {
+        if let Some((author, date)) = revs.get(entry.r)
+            && let Some(&prev_fp) = fps.get(entry.pf)
+            && let Some(&table_fp) = fps.get(entry.tf)
+            && seen_sep.insert(entry.b)
         {
-            sep_revs.push(CompareSepRev { author: std::sync::Arc::clone(author), date: std::sync::Arc::clone(date) });
-            if sep_revs.len() >= MAX_COMPARE_HF_SEP_REVS {
+            sep_carriers.push(CompareSepCarrier {
+                block_idx: entry.b,
+                author: std::sync::Arc::clone(author),
+                date: std::sync::Arc::clone(date),
+                sep_has_section: entry.s,
+                prev_fp,
+                table_fp,
+            });
+            if sep_carriers.len() >= MAX_COMPARE_HF_SEP_CARRIERS {
                 break;
             }
         }
     }
 
-    let state = CompareHfState { removed_final, inserted, sep_revs };
+    let state = CompareHfState { removed_final, inserted, sep_carriers };
     (!state.is_empty()).then_some(state)
 }
 

@@ -29,9 +29,8 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
 /// - at the end of its container (`next` is `None`, avoiding a surviving trailing section break
 ///   whose final section would become empty), OR
 /// - immediately before a table (`next` is `Block::Table`) ONLY during Reject All (`!accept`) on a
-///   top-level body paragraph with explicit Compare separator provenance (`compare_sep_revs`):
-///   `ins_rev_key` is in `compare_sep_revs`, the preceding paragraph carries a matching deleted
-///   paragraph mark, and either the separator or the preceding paragraph carried a section break.
+///   verified Compare-emitted synthetic separator carrier (`compare_sep_blocks` contains
+///   `path.last()`), where the preceding paragraph carries a deleted paragraph mark.
 /// Never alters native (non-Compare) pre-table revision resolution, and never removes a paragraph
 /// separating two tables or a container's sole paragraph.
 fn remove_trailing_or_compare_pre_table_para(
@@ -39,7 +38,7 @@ fn remove_trailing_or_compare_pre_table_para(
     story: StoryRef,
     path: &wordcraft_doc::Path,
     accept: bool,
-    compare_pre_table: Option<(&std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)>, Option<u32>, bool)>,
+    compare_sep_blocks: Option<&std::collections::BTreeSet<usize>>,
 ) -> Result<bool, CmdError> {
     if !s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none()) {
         return Ok(false);
@@ -56,20 +55,11 @@ fn remove_trailing_or_compare_pre_table_para(
                     || (prev_p.mark.ins.is_some() && !accept)
         ),
         Some(wordcraft_doc::Block::Table(_)) => {
-            if !accept
+            !accept
                 && story == StoryRef::Body
                 && path.0.len() == 1
-                && let Some((sep_revs, Some(ins_id), dropped_section)) = compare_pre_table
-                && let Some(wordcraft_doc::Block::Para(prev_p)) = prev
-                && let Some(prev_del_id) = prev_p.mark.del
-                && (dropped_section || prev_p.section.is_some())
-            {
-                let ins_key = del_rev_key(&s.doc, ins_id);
-                let prev_del_key = del_rev_key(&s.doc, prev_del_id);
-                ins_key == prev_del_key && sep_revs.contains(&ins_key)
-            } else {
-                false
-            }
+                && compare_sep_blocks.is_some_and(|blocks| blocks.contains(&idx))
+                && matches!(prev, Some(wordcraft_doc::Block::Para(prev_p)) if prev_p.mark.del.is_some())
         }
         Some(wordcraft_doc::Block::Para(_)) => false,
     };
@@ -98,7 +88,7 @@ fn resolve_para(
     (from, to): (usize, usize),
     (mark, props): (bool, bool),
     accept: bool,
-    compare_sep_revs: Option<&std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)>>,
+    compare_sep_blocks: Option<&std::collections::BTreeSet<usize>>,
 ) -> Result<ParaResolution, CmdError> {
     let para = s.doc.para_mut(story, path)?;
     resolve_runs(para, from, to, props, accept)?;
@@ -138,8 +128,7 @@ fn resolve_para(
         if crate::cmd::join_next_para(s, story, path)? {
             return Ok(ParaResolution::Joined(prefix_len));
         }
-        let pre_table_ctx = compare_sep_revs.map(|revs| (revs, ins, drop_section));
-        if remove_trailing_or_compare_pre_table_para(s, story, path, accept, pre_table_ctx)? {
+        if remove_trailing_or_compare_pre_table_para(s, story, path, accept, compare_sep_blocks)? {
             return Ok(ParaResolution::RemovedEmpty);
         }
     }
@@ -832,10 +821,22 @@ fn remap_after_removed_para(s: &mut Session, story: StoryRef, path: &wordcraft_d
 
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let compare_state = crate::cmd::insert::compare_hf_state(&s.doc);
-    let compare_sep_revs: std::collections::BTreeSet<(std::sync::Arc<str>, std::sync::Arc<str>)> = compare_state
-        .as_ref()
-        .map(|st| st.sep_revs.iter().map(|r| (std::sync::Arc::clone(&r.author), std::sync::Arc::clone(&r.date))).collect())
-        .unwrap_or_default();
+    // Verify exact Compare-emitted pre-table synthetic separator carriers up front before the
+    // reverse resolution loop mutates trailing tables or paragraphs.
+    let compare_sep_blocks: std::collections::BTreeSet<usize> = if !accept {
+        compare_state
+            .as_ref()
+            .map(|st| {
+                st.sep_carriers
+                    .iter()
+                    .filter(|c| crate::cmd::insert::verify_compare_sep_carrier(&s.doc, &s.doc.body, c))
+                    .map(|c| c.block_idx)
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        std::collections::BTreeSet::new()
+    };
     if accept {
         let (strip_hf, active_removed) = deleted_section_hf_parts(&s.doc, compare_state.as_ref());
         crate::cmd::insert::strip_headers(&mut s.doc, &strip_hf);
@@ -848,11 +849,11 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
-    let sep_revs_ref = (!compare_sep_revs.is_empty()).then_some(&compare_sep_revs);
+    let sep_blocks_ref = (!compare_sep_blocks.is_empty()).then_some(&compare_sep_blocks);
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-            match resolve_para(s, st, &path, (0, len), (true, true), accept, sep_revs_ref)? {
+            match resolve_para(s, st, &path, (0, len), (true, true), accept, sep_blocks_ref)? {
                 ParaResolution::Joined(prefix_len) => {
                     remap_after_middle_paragraph(s, st, &path, prefix_len, &mut offsets);
                 }

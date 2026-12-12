@@ -401,9 +401,9 @@ struct BodySectionTrace {
     block_matches: Vec<(usize, usize)>,
     /// `(out_block_idx, old_block_idx)` for each section-break paragraph in `out` originating from `old`.
     out_breaks: Vec<(usize, usize)>,
-    /// `true` when `apply_matched_section` emitted at least one synthetic empty separator paragraph
-    /// for a mismatched inline section break.
-    emitted_inline_break_sep: bool,
+    /// Exact `out` block indices of synthetic empty separator paragraphs emitted by
+    /// `apply_matched_section` for mismatched inline section breaks.
+    emitted_inline_break_seps: Vec<usize>,
 }
 
 /// Strip revision bookkeeping and header/footer story references from section properties.
@@ -516,7 +516,7 @@ fn push_matched_para(
             trace.out_breaks.push((out.len(), old_idx));
         }
         if extra_sep.is_some() {
-            trace.emitted_inline_break_sep = true;
+            trace.emitted_inline_break_seps.push(out.len().saturating_add(1));
         }
     }
     out.push(para_block(p));
@@ -2700,29 +2700,52 @@ fn populate_compare_part_ranks(
     }
 }
 
-/// Returns the set of `(author, date)` revision keys that have a Compare-shaped inline-section
-/// separator immediately before a table in `out`: `[prev_para(mark.del = rev), empty_sep(mark.ins =
-/// rev), Block::Table]` where either `prev_para` or `empty_sep` carries a section break.
-fn pre_table_inline_sep_revs(doc: &Document, out: &[Arc<Block>]) -> BTreeSet<(Arc<str>, Arc<str>)> {
-    let mut revs = BTreeSet::new();
-    for win in out.windows(3) {
-        let [prev, sep, next] = win else { continue };
+/// Captures exact carrier records for Compare-emitted synthetic empty inline-section separator
+/// paragraphs in `emitted_seps` that actually sit immediately before a `Block::Table` in `out`.
+/// Native empty-paragraph groups elsewhere in `out` are never scanned or recorded.
+fn collect_emitted_pre_table_seps(
+    doc: &Document,
+    out: &[Arc<Block>],
+    emitted_seps: &[usize],
+    del_id: u32,
+    ins_id: u32,
+) -> Vec<crate::cmd::insert::CompareSepCarrier> {
+    if emitted_seps.is_empty() {
+        return Vec::new();
+    }
+    let del_key = compare_rev_key(doc, del_id);
+    let ins_key = compare_rev_key(doc, ins_id);
+    if del_key != ins_key {
+        return Vec::new();
+    }
+    let mut out_carriers = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for &sep_idx in emitted_seps {
+        let Some(prev_idx) = sep_idx.checked_sub(1) else { continue };
+        let (Some(prev), Some(sep), Some(next)) = (out.get(prev_idx), out.get(sep_idx), out.get(sep_idx.saturating_add(1))) else {
+            continue;
+        };
         let (Block::Para(prev_p), Block::Para(sep_p), Block::Table(_)) = (&**prev, &**sep, &**next) else {
             continue;
         };
         if !sep_p.is_empty() || (sep_p.section.is_none() && prev_p.section.is_none()) {
             continue;
         }
-        let (Some(del_id), Some(ins_id)) = (prev_p.mark.del, sep_p.mark.ins) else {
+        if prev_p.mark.del != Some(del_id) || sep_p.mark.ins != Some(ins_id) {
             continue;
-        };
-        let del_key = compare_rev_key(doc, del_id);
-        let ins_key = compare_rev_key(doc, ins_id);
-        if del_key == ins_key {
-            revs.insert(ins_key);
+        }
+        if seen.insert(sep_idx) {
+            out_carriers.push(crate::cmd::insert::CompareSepCarrier {
+                block_idx: sep_idx,
+                author: Arc::clone(&ins_key.0),
+                date: Arc::clone(&ins_key.1),
+                sep_has_section: sep_p.section.is_some(),
+                prev_fp: crate::cmd::insert::block_fingerprint(doc, prev),
+                table_fp: crate::cmd::insert::block_fingerprint(doc, next),
+            });
         }
     }
-    revs
+    out_carriers
 }
 
 /// Retains prior [`crate::cmd::insert::CompareHfState`] entries whose corresponding section breaks
@@ -2891,22 +2914,38 @@ fn prune_compare_hf_state(
         }
     }
 
-    let sep_revs: Vec<crate::cmd::insert::CompareSepRev> = if prior.sep_revs.is_empty() {
+    let sep_carriers: Vec<crate::cmd::insert::CompareSepCarrier> = if prior.sep_carriers.is_empty() {
         Vec::new()
     } else {
-        let live_sep_revs = pre_table_inline_sep_revs(doc, out);
+        let old_break_to_out_idx: BTreeMap<usize, usize> = trace.out_breaks.iter().map(|&(out_idx, old_idx)| (old_idx, out_idx)).collect();
         let mut seen = BTreeSet::new();
         prior
-            .sep_revs
+            .sep_carriers
             .into_iter()
-            .filter(|entry| {
-                let key = (entry.author.clone(), entry.date.clone());
-                live_sep_revs.contains(&key) && seen.insert(key)
+            .filter_map(|entry| {
+                if !crate::cmd::insert::verify_compare_sep_carrier(doc, old, &entry) {
+                    return None;
+                }
+                // Check exact block index first, then mapped break position if earlier blocks shifted.
+                let candidate_idx = if crate::cmd::insert::verify_compare_sep_carrier(doc, out, &entry) {
+                    Some(entry.block_idx)
+                } else {
+                    let mapped = if entry.sep_has_section {
+                        old_break_to_out_idx.get(&entry.block_idx).copied()
+                    } else {
+                        entry.block_idx.checked_sub(1).and_then(|prev_old| old_break_to_out_idx.get(&prev_old).map(|&o| o.saturating_add(1)))
+                    };
+                    mapped.filter(|&new_idx| {
+                        let shifted = crate::cmd::insert::CompareSepCarrier { block_idx: new_idx, ..entry.clone() };
+                        crate::cmd::insert::verify_compare_sep_carrier(doc, out, &shifted)
+                    })
+                }?;
+                seen.insert(candidate_idx).then(|| crate::cmd::insert::CompareSepCarrier { block_idx: candidate_idx, ..entry })
             })
             .collect()
     };
 
-    crate::cmd::insert::CompareHfState { removed_final, inserted, sep_revs }
+    crate::cmd::insert::CompareHfState { removed_final, inserted, sep_carriers }
 }
 
 /// Ensures deleted sections do not leave their header/footer parts live and referenced in the
@@ -2933,12 +2972,7 @@ fn reconcile_deleted_sections(
     ctx: &mut DiffCtx<'_>,
 ) -> Result<(), CmdError> {
     let prior_state = crate::cmd::insert::compare_hf_state(doc).unwrap_or_default();
-    let new_sep_rev = if trace.emitted_inline_break_sep {
-        let ins_key = compare_rev_key(doc, ctx.ins);
-        pre_table_inline_sep_revs(doc, out).contains(&ins_key).then_some(crate::cmd::insert::CompareSepRev { author: ins_key.0, date: ins_key.1 })
-    } else {
-        None
-    };
+    let new_sep_carriers = collect_emitted_pre_table_seps(doc, out, &trace.emitted_inline_break_seps, ctx.del, ctx.ins);
     // Fast path: when no original section break was marked deleted in the body trace, preserve
     // any still-valid pending Compare HF evidence (e.g. across a no-op Compare) and any newly
     // emitted pre-table inline-break separator provenance, skipping section metadata collection
@@ -2960,10 +2994,10 @@ fn reconcile_deleted_sections(
             }
             populate_compare_part_ranks(doc, out, &mut state.inserted, &compare_pids, &mut shared_fp_cache);
         }
-        if let Some(rev) = new_sep_rev
-            && !state.sep_revs.contains(&rev)
-        {
-            state.sep_revs.push(rev);
+        if !new_sep_carriers.is_empty() {
+            let new_blocks: std::collections::HashSet<usize> = new_sep_carriers.iter().map(|c| c.block_idx).collect();
+            state.sep_carriers.retain(|old_entry| !new_blocks.contains(&old_entry.block_idx));
+            state.sep_carriers.extend(new_sep_carriers);
         }
         crate::cmd::insert::try_set_compare_hf_state(doc, &state).map_err(CmdError::Failed)?;
         return Ok(());
@@ -3057,10 +3091,10 @@ fn reconcile_deleted_sections(
         }
         populate_compare_part_ranks(doc, out, &mut state.inserted, &compare_pids, &mut shared_fp_cache);
     }
-    if let Some(rev) = new_sep_rev
-        && !state.sep_revs.contains(&rev)
-    {
-        state.sep_revs.push(rev);
+    if !new_sep_carriers.is_empty() {
+        let new_blocks: std::collections::HashSet<usize> = new_sep_carriers.iter().map(|c| c.block_idx).collect();
+        state.sep_carriers.retain(|old_entry| !new_blocks.contains(&old_entry.block_idx));
+        state.sep_carriers.extend(new_sep_carriers);
     }
     crate::cmd::insert::try_set_compare_hf_state(doc, &state).map_err(CmdError::Failed)?;
 

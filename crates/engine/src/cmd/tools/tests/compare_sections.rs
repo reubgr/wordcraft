@@ -4648,16 +4648,30 @@ fn shared_large_header_across_200_sections_is_fingerprinted_once_per_operation()
             crate::cmd::insert::RemovedFinalHfSlot { slot: 9, author: Arc::from("Compare"), date: Arc::from(""), fingerprint: 9 },
         ],
         inserted: vec![dup_entry.clone(); 50],
-        sep_revs: vec![
-            crate::cmd::insert::CompareSepRev { author: Arc::from("Compare"), date: Arc::from("") },
-            crate::cmd::insert::CompareSepRev { author: Arc::from("Compare"), date: Arc::from("") },
+        sep_carriers: vec![
+            crate::cmd::insert::CompareSepCarrier {
+                block_idx: 1,
+                author: Arc::from("Compare"),
+                date: Arc::from(""),
+                sep_has_section: true,
+                prev_fp: 11,
+                table_fp: 22,
+            },
+            crate::cmd::insert::CompareSepCarrier {
+                block_idx: 1,
+                author: Arc::from("Compare"),
+                date: Arc::from(""),
+                sep_has_section: true,
+                prev_fp: 11,
+                table_fp: 22,
+            },
         ],
     };
     crate::cmd::insert::try_set_compare_hf_state(&mut dup_doc, &dup_state).unwrap();
     let parsed = crate::cmd::insert::compare_hf_state(&dup_doc).expect("valid deduplicated state");
     assert_eq!(parsed.removed_final.len(), 1, "invalid slots dropped and duplicates collapsed");
     assert_eq!(parsed.inserted.len(), 1, "50 duplicate inserted entries collapsed to 1");
-    assert_eq!(parsed.sep_revs.len(), 1, "duplicate sep_revs collapsed to 1");
+    assert_eq!(parsed.sep_carriers.len(), 1, "duplicate sep_carriers collapsed to 1");
 }
 
 /// #6276 Astra round-2 finding 1: interned revision keys keep Compare HF evidence well below the
@@ -5026,4 +5040,141 @@ fn post_compare_link_target_replacement_in_final_header_survives_accept_all() {
         Some("https://example.org/old"),
         "X retains original link target"
     );
+}
+
+/// #6276 Astra round-2 finding 4: Compare's synthetic pre-table separator cleanup must identify
+/// ONLY the specific synthetic paragraph carrier Compare emitted, so a native
+/// `[del-mark para, empty ins-mark section-break para, table]` group in the same document with the
+/// exact same author and second (both pre-existing before Compare and appended after Compare) is
+/// preserved intact on Reject All while Compare's own synthetic separator is removed.
+#[test]
+fn native_pre_table_separator_with_same_author_and_second_survives_compare_reject_all() {
+    struct PinNowGuard;
+    impl Drop for PinNowGuard {
+        fn drop(&mut self) {
+            crate::cmd::TEST_NOW.with(|c| c.set(None));
+        }
+    }
+    crate::cmd::TEST_NOW.with(|c| c.set(Some(1_765_000_456)));
+    let _pin_now = PinNowGuard;
+
+    let tmp = TempTestDir::new("wc-cmp-6276-sep-collision");
+    let make_table = |cell_text: &str| -> Arc<Block> {
+        let mut t = wordcraft_doc::Table::new(1, 1, 200.0);
+        t.rows[0].cells[0].blocks = vec![text_para(cell_text)];
+        Arc::new(Block::Table(t))
+    };
+
+    // Case 1: Mixed document where a native pre-table group with the exact same author and second
+    // coexists with a Compare-emitted synthetic pre-table separator elsewhere in the same body.
+    let mut base = Document::new();
+    let native_del = crate::cmd::made_revision(RevisionKind::Delete, "Compare".into(), crate::cmd::now_iso());
+    let native_ins = crate::cmd::made_revision(RevisionKind::Insert, "Compare".into(), crate::cmd::now_iso());
+    let pinned_date = native_ins.date.clone();
+    base.revisions.push(native_del);
+    base.revisions.push(native_ins);
+
+    let mut native_prev = Paragraph::with_text("Native before table", CharProps::default());
+    native_prev.mark.del = Some(0);
+    let mut native_sep = Paragraph::new();
+    native_sep.mark.ins = Some(1);
+    native_sep.section = Some(Box::new(SectionProps::default()));
+
+    base.body = vec![
+        Arc::new(Block::Para(native_prev.clone())),
+        Arc::new(Block::Para(native_sep.clone())),
+        make_table("Native Table"),
+        text_para("Compare target before table"),
+        make_table("Compare Table"),
+        text_para("Tail"),
+    ];
+
+    // Revised keeps the native group unchanged and adds an inline section break to "Compare target before table".
+    let mut rev = Document::new();
+    let mut rev_cmp_para = Paragraph::with_text("Compare target before table", CharProps::default());
+    rev_cmp_para.section = Some(Box::new(SectionProps::default()));
+    rev.body = vec![
+        text_para("Native before table"),
+        break_para(SectionProps::default()),
+        make_table("Native Table"),
+        Arc::new(Block::Para(rev_cmp_para)),
+        make_table("Compare Table"),
+        text_para("Tail"),
+    ];
+    let rev_path = tmp.path("mixed-sep-rev.docx");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+
+    let mut s = Session::new(base);
+    s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "author": "Compare", "showIn": "new"})).unwrap();
+    let st = crate::cmd::insert::compare_hf_state(&s.doc).expect("Compare recorded exact synthetic separator carrier");
+    assert_eq!(st.sep_carriers.len(), 1, "only Compare's emitted synthetic separator is recorded, not the native group");
+    assert_eq!(st.sep_carriers[0].author.as_ref(), "Compare");
+    assert_eq!(st.sep_carriers[0].date.as_ref(), pinned_date.as_str(), "Compare date collides with native revision date");
+    assert_eq!(st.sep_carriers[0].block_idx, 4, "Compare synthetic separator sits at block 4 (before Compare Table)");
+
+    let cmp_path = tmp.path("mixed-sep-cmp.docx");
+    crate::io::save_path(&cmp_path, &s.doc).unwrap();
+    let reopened = crate::io::open_path(&cmp_path).unwrap();
+
+    let mut s_rej = Session::new(reopened);
+    s_rej.run("review.rejectAll", &json!({})).unwrap();
+    let rej_path = tmp.path("mixed-sep-rej.docx");
+    crate::io::save_path(&rej_path, &s_rej.doc).unwrap();
+    let rej = crate::io::open_path(&rej_path).unwrap();
+
+    // Expected blocks: [Native before table, Native empty para (preserved!), Native Table,
+    //                   Compare target before table (no empty sep!), Compare Table, Tail] = 6 blocks.
+    assert_eq!(rej.body.len(), 6, "Compare synthetic separator removed while native empty paragraph before table is preserved");
+    assert_eq!(rej.body[0].as_para().unwrap().plain_text(), "Native before table");
+    assert!(rej.body[1].as_para().is_some_and(|p| p.is_empty()), "native empty paragraph before table preserved");
+    assert!(rej.body[2].as_table().is_some());
+    assert_eq!(rej.body[3].as_para().unwrap().plain_text(), "Compare target before table");
+    assert!(rej.body[4].as_table().is_some(), "Compare synthetic separator before Compare Table removed");
+    assert_eq!(rej.body[5].as_para().unwrap().plain_text(), "Tail");
+
+    // Case 2: Appending a native group with the exact same author and second to a pending
+    // comparison and reopening must also preserve the appended native empty paragraph on Reject All.
+    let mut base2 = Document::new();
+    base2.body = vec![text_para("Alpha"), make_table("T1"), text_para("Tail")];
+    let mut rev2 = Document::new();
+    let mut rev2_alpha = Paragraph::with_text("Alpha", CharProps::default());
+    rev2_alpha.section = Some(Box::new(SectionProps::default()));
+    rev2.body = vec![Arc::new(Block::Para(rev2_alpha)), make_table("T1"), text_para("Tail")];
+    let rev2_path = tmp.path("append-sep-rev.docx");
+    crate::io::save_path(&rev2_path, &rev2).unwrap();
+
+    let mut s2 = Session::new(base2);
+    s2.run("review.compare", &json!({"path": rev2_path.to_string_lossy(), "author": "Compare", "showIn": "new"})).unwrap();
+    let mut pending2 = s2.doc;
+    let d_id = pending2.revisions.len() as u32;
+    pending2.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, "Compare".into(), crate::cmd::now_iso()));
+    let i_id = pending2.revisions.len() as u32;
+    pending2.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, "Compare".into(), crate::cmd::now_iso()));
+    let mut app_prev = Paragraph::with_text("Appended native", CharProps::default());
+    app_prev.mark.del = Some(d_id);
+    let mut app_sep = Paragraph::new();
+    app_sep.mark.ins = Some(i_id);
+    app_sep.section = Some(Box::new(SectionProps::default()));
+    pending2.body.push(Arc::new(Block::Para(app_prev)));
+    pending2.body.push(Arc::new(Block::Para(app_sep)));
+    pending2.body.push(make_table("Appended Table"));
+    pending2.body.push(text_para("EndTail"));
+
+    let pending2_path = tmp.path("append-sep-cmp.docx");
+    crate::io::save_path(&pending2_path, &pending2).unwrap();
+    let mut s2_rej = Session::new(crate::io::open_path(&pending2_path).unwrap());
+    s2_rej.run("review.rejectAll", &json!({})).unwrap();
+    let rej2_path = tmp.path("append-sep-rej.docx");
+    crate::io::save_path(&rej2_path, &s2_rej.doc).unwrap();
+    let rej2 = crate::io::open_path(&rej2_path).unwrap();
+
+    // Expected: [Alpha, T1, Tail, Appended native, Appended empty para (preserved!), Appended Table, EndTail] = 7 blocks.
+    assert_eq!(rej2.body.len(), 7, "Compare synthetic separator removed while appended native empty paragraph is preserved");
+    assert_eq!(rej2.body[0].as_para().unwrap().plain_text(), "Alpha");
+    assert!(rej2.body[1].as_table().is_some(), "Compare synthetic separator before T1 removed");
+    assert_eq!(rej2.body[2].as_para().unwrap().plain_text(), "Tail");
+    assert_eq!(rej2.body[3].as_para().unwrap().plain_text(), "Appended native");
+    assert!(rej2.body[4].as_para().is_some_and(|p| p.is_empty()), "appended native empty paragraph before table preserved");
+    assert!(rej2.body[5].as_table().is_some());
+    assert_eq!(rej2.body[6].as_para().unwrap().plain_text(), "EndTail");
 }
