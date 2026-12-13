@@ -4,7 +4,6 @@
 //! settings and the comment-threading parts.
 
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -1191,7 +1190,6 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                 };
                 let was_suppressed = state.alt_depth > 0;
                 let decls = declarations(&attrs);
-                ignorable.on_decls_changed(!decls.is_empty());
                 state.declared.push(decls);
                 note_unresolved_element(&mut state, &mut id, &[]);
                 record_root_profile(&mut state, is_root, &id);
@@ -1237,7 +1235,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     &attrs,
                     reader.resolver(),
                     id.ns,
-                    qname_prefix(e.name()),
+                    qname_prefix_key(e.name()),
                     !scope.is_active() || was_suppressed || grammar.is_attlist_tainted(),
                     (&state.declared, complete_entities.as_ref().map(|_| &entity_decls)),
                 );
@@ -1328,7 +1326,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     &attrs,
                     reader.resolver(),
                     id.ns,
-                    qname_prefix(e.name()),
+                    qname_prefix_key(e.name()),
                     !scope.is_active() || was_suppressed || grammar.is_attlist_tainted(),
                     (&state.declared, &decls, complete_entities.as_ref().map(|_| &entity_decls)),
                 );
@@ -1352,8 +1350,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                 restore_branch(&mut state, branch_prev);
             }
             Ok(Event::End(_)) => {
-                ignorable.on_decls_changed(state.declared.pop().is_some_and(|d| !d.is_empty()));
-                ignorable.pop();
+                ignorable.pop(&state.declared.pop().unwrap_or_default());
                 grammar.close(part, acc);
                 if let Some(f) = state.frames.pop() {
                     if f.alt {
@@ -1497,47 +1494,157 @@ fn mc_attr(
     if suppressed { GrammarAttrValue::Missing } else { attr_ns_grammar(attrs, res, NS_MC, name, context) }
 }
 
-/// Shared interned namespace URI and live active-declaration reference count.
-type IgnorableEntry = (Rc<[u8]>, Rc<Cell<usize>>);
+/// Interned namespace URI identity with independent `mc:Ignorable` active count
+/// and namespace-binding lifetime refcount.
+struct UriEntry {
+    uri: Rc<[u8]>,
+    count: usize,
+    binding_refs: usize,
+}
+
+/// Per-depth namespace-binding frame for structural `xmlns:*` / `xmlns` tracking.
+struct BindingFrame {
+    depth: usize,
+    has_default: bool,
+    /// Shadowed ids in declaration order. The current ids live in prefix_cache.
+    previous: Vec<Option<u32>>,
+}
 
 /// Tracks namespace URIs currently declared in `mc:Ignorable` scope with exact
-/// element-stack scoping, URI interning (`Rc<[u8]>`), and O(1) membership lookup.
+/// element-stack scoping and stable integer URI identities keyed by namespace
+/// binding lifetime.
+///
+/// URI bytes are hashed only when a namespace binding is created or released,
+/// or at first resolution (including local bindings on empty elements).
+/// Element events, `mc:Ignorable` count transitions, and positive or
+/// negative membership probes of bound prefixes are O(1) in URI length via the
+/// integer identity.
 #[derive(Default)]
 struct IgnorableScope {
     /// Current element depth (incremented on every `Event::Start`, decremented
     /// on every `Event::End`, independent of suppression).
     depth: usize,
-    /// Sparse stack of `(depth, entries)` pushed only for elements whose own
+    /// Sum of active `mc:Ignorable` counts across all live URI identities;
+    /// zero means no `mc:Ignorable` URI is currently in scope.
+    active_total: usize,
+    /// Stable identity map from interned namespace URI bytes to integer id.
+    ids: HashMap<Rc<[u8]>, u32>,
+    /// Live URI identity table indexed by integer id; released slots are `None`.
+    entries: Vec<Option<UriEntry>>,
+    /// Recycled ids from released `entries` slots.
+    free_ids: Vec<u32>,
+    /// Sparse stack of `(depth, ids)` pushed only for start elements whose own
     /// `mc:Ignorable` attribute resolved at least one namespace URI.
-    frames: Vec<(usize, Vec<IgnorableEntry>)>,
-    /// Active `mc:Ignorable` reference count keyed by interned namespace URI.
-    counts: HashMap<Rc<[u8]>, Rc<Cell<usize>>>,
-    /// Prefix -> interned `(uri, count)` cache valid until the next non-empty
-    /// `xmlns:*` declaration push or pop on `state.declared`.
-    prefix_cache: HashMap<String, IgnorableEntry>,
+    frames: Vec<(usize, Vec<u32>)>,
+    /// Sparse stack of structural namespace-binding frames pushed only for
+    /// start elements that declare `xmlns:*` or default `xmlns`.
+    binding_frames: Vec<BindingFrame>,
+    /// Exact shadow map from active namespace prefix (and `""` for the active
+    /// default namespace) to its interned URI identity id.
+    prefix_cache: HashMap<String, u32>,
 }
 
 impl IgnorableScope {
-    /// Clear the prefix-to-URI interning cache whenever an `xmlns:*` scope is
-    /// pushed or popped so cached bindings always reflect the active declarations.
-    fn on_decls_changed(&mut self, changed: bool) {
+    /// Intern `ns` into the identity table (reusing any live identity shared by
+    /// an alias) and increment its namespace-binding refcount.
+    fn intern_binding(&mut self, ns: &[u8]) -> Option<u32> {
         observation_contract! {
             rules: "-";
-            collections: "field.prefix_cache*2";
-            scope: "prefix-to-URI interning cache for in-scope mc:Ignorable declarations";
-            loss: "none";
-            fallback: "clears cached prefix bindings whenever an xmlns:* scope is pushed or popped";
+            collections: "field.entries*4,field.free_ids*1,field.ids*2";
+            scope: "stable integer URI identities keyed by active namespace-binding lifetime";
+            loss: "u32 identity table overflow";
+            fallback: "reuses an existing URI identity without copying URI bytes and returns None on u32 overflow";
             package_loss: "independent";
         }
 
-        if changed && !self.prefix_cache.is_empty() {
-            self.prefix_cache.clear();
+        if let Some(&id) = self.ids.get(ns) {
+            self.entries.get_mut(id as usize)?.as_mut()?.binding_refs += 1;
+            return Some(id);
+        }
+        let uri: Rc<[u8]> = Rc::from(ns);
+        let entry = UriEntry { uri: Rc::clone(&uri), count: 0, binding_refs: 1 };
+        let id = if let Some(reused) = self.free_ids.pop() {
+            *self.entries.get_mut(reused as usize)? = Some(entry);
+            reused
+        } else {
+            let next = u32::try_from(self.entries.len()).ok()?;
+            self.entries.push(Some(entry));
+            next
+        };
+        self.ids.insert(uri, id);
+        Some(id)
+    }
+
+    /// Counts are popped before bindings. Each contribution was made through
+    /// a binding at the same depth or above, so the last binding outlives it.
+    fn release_binding(&mut self, id: u32) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.entries*1,field.free_ids*1,field.ids*1";
+            scope: "stable integer URI identities keyed by active namespace-binding lifetime";
+            loss: "none";
+            fallback: "recycles an identity only after the last binding and the last active count have gone";
+            package_loss: "independent";
+        }
+
+        let Some(slot) = self.entries.get_mut(id as usize) else { return };
+        let Some(entry) = slot.as_mut() else { return };
+        entry.binding_refs -= 1;
+        if entry.binding_refs == 0 && entry.count == 0 {
+            self.ids.remove(&entry.uri);
+            *slot = None;
+            self.free_ids.push(id);
         }
     }
 
-    /// Enter a start element, pushing its resolved `mc:Ignorable` URIs and
-    /// returning whether this element's own namespace is in active `mc:Ignorable`
-    /// scope.
+    /// Use the same keys on entry and exit, including resets. The resolver
+    /// treats unreadable or duplicate bindings as unknown (see XmlReader::push).
+    fn binding_keys(decls: &[String], has_default: bool) -> impl Iterator<Item = &str> {
+        decls.iter().map(String::as_str).filter(|p| !p.starts_with(UNRESOLVED_MARK) && !p.starts_with(RESET_MARK)).chain(has_default.then_some(""))
+    }
+
+    /// Record structural `xmlns:*` and default `xmlns` bindings opened on a start
+    /// element at the current `self.depth`, interning each resolved URI once for
+    /// its binding lifetime and updating `prefix_cache` with exact undo records.
+    fn enter_bindings(&mut self, attrs: &[Attribute], res: &NamespaceResolver, decls: &[String]) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.binding_frames*1,field.prefix_cache*2,type.Vec*1";
+            scope: "structural namespace-binding declarations opened on one start element";
+            loss: "unresolved, reset, or duplicate namespace declarations do not bind a URI and evict any shadowed prefix cache entry";
+            fallback: "no-op with zero allocation when the element declares no xmlns or xmlns:* attributes";
+            package_loss: "independent";
+        }
+
+        let has_default = attrs.iter().any(|a| a.key.as_ref() == b"xmlns");
+        if decls.is_empty() && !has_default {
+            return;
+        }
+        let mut previous = Vec::with_capacity(decls.len() + usize::from(has_default));
+        let mut qname = String::new();
+        for pfx in Self::binding_keys(decls, has_default) {
+            qname.clear();
+            if !pfx.is_empty() {
+                qname.push_str(pfx);
+                qname.push(':');
+            }
+            qname.push('_');
+            let binding = crate::xml::resolve_element(res, QName(qname.as_bytes())).0;
+            let id = match binding {
+                ResolveResult::Bound(Namespace(ns)) => self.intern_binding(ns),
+                _ => None,
+            };
+            previous.push(match id {
+                Some(id) => self.prefix_cache.insert(pfx.to_owned(), id),
+                None => self.prefix_cache.remove(pfx),
+            });
+        }
+        self.binding_frames.push(BindingFrame { depth: self.depth, has_default, previous });
+    }
+
+    /// Enter a start element, recording its structural namespace bindings, pushing
+    /// its resolved `mc:Ignorable` URI ids, and returning whether this element's
+    /// own namespace is in active `mc:Ignorable` scope.
     fn enter_start(
         &mut self,
         attrs: &[Attribute],
@@ -1549,22 +1656,25 @@ impl IgnorableScope {
     ) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "type.BTreeMap*1,type.Vec*1";
-            scope: "one start element's mc:Ignorable scope entry and self-membership check";
-            loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
-            fallback: "maintains exact depth balance on every start tag and returns false when suppressed or absent";
+            collections: "type.BTreeMap*1,type.Vec*2";
+            scope: "one start element's structural namespace bindings, mc:Ignorable scope entry, and self-membership check";
+            loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values, unavailable entity tables, and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
+            fallback: "maintains exact depth and binding-lifetime balance on every start tag and returns false when suppressed or absent";
             package_loss: "independent";
         }
 
+        self.depth += 1;
+        let decls = context.0.last().map(Vec::as_slice).unwrap_or(&[]);
+        self.enter_bindings(attrs, res, decls);
         self.push_from_element(attrs, res, suppressed, context);
-        !suppressed && elem_ns.is_some_and(|ns| self.is_active(ns, elem_prefix, true))
+        !suppressed && elem_ns.is_some_and(|ns| self.is_active(ns, elem_prefix))
     }
 
     /// Check whether an empty element's namespace is in active `mc:Ignorable`
     /// scope (inherited or declared on the empty element itself) without pushing
     /// onto the element stack or copying URI bytes.
     fn check_empty(
-        &self,
+        &mut self,
         attrs: &[Attribute],
         res: &NamespaceResolver,
         elem_ns: Option<&[u8]>,
@@ -1574,21 +1684,26 @@ impl IgnorableScope {
     ) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "type.BTreeMap*1,type.Vec*1";
+            collections: "field.prefix_cache*1,type.BTreeMap*1,type.Vec*1";
             scope: "one empty element's inherited or self-declared mc:Ignorable membership check";
-            loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
+            loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values, unavailable entity tables, and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
             fallback: "returns false with zero URI byte copying when suppressed, absent, or unmatched";
             package_loss: "independent";
         }
 
-        !suppressed
-            && elem_ns
-                .is_some_and(|ns| self.is_active(ns, elem_prefix, context.1.is_empty()) || empty_element_has_own_ignorable(attrs, res, ns, context))
+        if suppressed {
+            return false;
+        }
+        let Some(ns) = elem_ns else {
+            return false;
+        };
+        let cached_key = elem_prefix.and_then(|key| inherited_empty_key(key, attrs, context.1));
+        self.is_active(ns, cached_key) || empty_element_has_own_ignorable(attrs, res, ns, cached_key, &self.prefix_cache, context)
     }
 
-    /// Enter a start element, resolving and interning any `mc:Ignorable` URIs it
-    /// contributes at the new element depth without copying URI bytes that are
-    /// already active or cached in scope.
+    /// Resolve any `mc:Ignorable` prefix tokens contributed at the current start
+    /// element depth into their interned integer URI identities and increment
+    /// their active counts in O(1) in URI length per token.
     fn push_from_element(
         &mut self,
         attrs: &[Attribute],
@@ -1598,14 +1713,13 @@ impl IgnorableScope {
     ) {
         observation_contract! {
             rules: "-";
-            collections: "field.counts*4,field.frames*1,field.prefix_cache*3,type.BTreeMap*1,type.HashSet*4,type.Vec*3";
-            scope: "in-scope mc:Ignorable namespace URI refcounts across the active XML element stack";
-            loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
-            fallback: "sparse push only when at least one URI resolves; interns URIs via Rc<[u8]> with zero byte copying on redeclaration and exact structural depth balance on every start/end";
+            collections: "field.entries*1,field.frames*1,field.prefix_cache*1,type.BTreeMap*1,type.HashSet*4,type.Vec*3";
+            scope: "in-scope mc:Ignorable namespace URI active counts across the active XML element stack";
+            loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values, unavailable entity tables, and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
+            fallback: "pushes only distinct resolved ids, with O(1) count updates in URI length and no URI hashing or copying";
             package_loss: "independent";
         }
 
-        self.depth += 1;
         if suppressed {
             return;
         }
@@ -1617,47 +1731,23 @@ impl IgnorableScope {
             return;
         };
         let mut seen_prefixes: HashSet<&str> = HashSet::new();
-        let mut seen_entries: HashSet<usize> = HashSet::new();
-        let mut frame: Vec<IgnorableEntry> = Vec::new();
+        let mut seen_ids: HashSet<u32> = HashSet::new();
+        let mut frame: Vec<u32> = Vec::new();
         for pfx in v.split([' ', '\t', '\r', '\n']) {
             if pfx.is_empty() || pfx == "xml" || !is_xml_ncname(pfx) || !seen_prefixes.insert(pfx) {
                 continue;
             }
-            let cached = self.prefix_cache.get(pfx).map(|(u, c)| (Rc::clone(u), Rc::clone(c)));
-            let entry = if let Some((cached_uri, cached_count)) = cached {
-                if cached_count.get() > 0 {
-                    (cached_uri, cached_count)
-                } else if let Some((live_uri, live_count)) = self.counts.get_key_value(&*cached_uri) {
-                    let pair = (Rc::clone(live_uri), Rc::clone(live_count));
-                    self.prefix_cache.insert(pfx.to_string(), (Rc::clone(&pair.0), Rc::clone(&pair.1)));
-                    pair
-                } else {
-                    self.counts.insert(Rc::clone(&cached_uri), Rc::clone(&cached_count));
-                    (cached_uri, cached_count)
-                }
-            } else {
-                if nearest_binding(declared, &[], pfx) != Binding::Resolved {
-                    continue;
-                }
-                let qname = format!("{pfx}:_");
-                let ResolveResult::Bound(Namespace(ns)) = res.resolve_attribute(QName(qname.as_bytes())).0 else {
-                    continue;
-                };
-                let pair = if let Some((live_uri, live_count)) = self.counts.get_key_value(ns) {
-                    (Rc::clone(live_uri), Rc::clone(live_count))
-                } else {
-                    let uri: Rc<[u8]> = Rc::from(ns);
-                    let count = Rc::new(Cell::new(0));
-                    self.counts.insert(Rc::clone(&uri), Rc::clone(&count));
-                    (uri, count)
-                };
-                self.prefix_cache.insert(pfx.to_string(), (Rc::clone(&pair.0), Rc::clone(&pair.1)));
-                pair
+            // Every declared binding is cached on entry and restored on exit.
+            // A miss cannot resolve to an inherited binding hidden by a reset.
+            let Some(&id) = self.prefix_cache.get(pfx) else {
+                continue;
             };
-            let entry_id = Rc::as_ptr(&entry.1) as usize;
-            if seen_entries.insert(entry_id) {
-                entry.1.set(entry.1.get() + 1);
-                frame.push(entry);
+            if seen_ids.insert(id)
+                && let Some(entry) = self.entries.get_mut(id as usize).and_then(Option::as_mut)
+            {
+                entry.count += 1;
+                self.active_total += 1;
+                frame.push(id);
             }
         }
         if !frame.is_empty() {
@@ -1665,28 +1755,39 @@ impl IgnorableScope {
         }
     }
 
-    /// Leave the current start element, decrementing refcounts for any
-    /// `mc:Ignorable` URIs contributed at this depth.
-    fn pop(&mut self) {
+    /// Leave the current start element, decrementing `mc:Ignorable` active counts
+    /// in O(1) in URI length per id, then releasing any namespace
+    /// bindings closed at this depth and restoring shadowed `prefix_cache` entries.
+    fn pop(&mut self, decls: &[String]) {
         observation_contract! {
             rules: "-";
-            collections: "field.counts*1,field.frames*2";
-            scope: "in-scope mc:Ignorable namespace URI refcounts across the active XML element stack";
+            collections: "field.binding_frames*2,field.entries*1,field.frames*2,field.prefix_cache*2,field.previous*1";
+            scope: "in-scope mc:Ignorable active counts and namespace-binding lifetimes across the active XML element stack";
             loss: "none";
-            fallback: "exact structural depth balance on every end tag, removing URIs once refcount reaches zero";
+            fallback: "count drops are O(1) in URI length per id, hashing a URI only on final binding release when its active count is zero";
             package_loss: "independent";
         }
 
         if self.frames.last().is_some_and(|(d, _)| *d == self.depth)
-            && let Some((_, entries)) = self.frames.pop()
+            && let Some((_, ids)) = self.frames.pop()
         {
-            for (uri, count) in entries {
-                let prev = count.get();
-                if prev <= 1 {
-                    count.set(0);
-                    self.counts.remove(&uri);
-                } else {
-                    count.set(prev - 1);
+            for id in ids {
+                if let Some(entry) = self.entries.get_mut(id as usize).and_then(Option::as_mut) {
+                    entry.count -= 1;
+                    self.active_total -= 1;
+                }
+            }
+        }
+        if self.binding_frames.last().is_some_and(|f| f.depth == self.depth)
+            && let Some(frame) = self.binding_frames.pop()
+        {
+            for (key, previous) in Self::binding_keys(decls, frame.has_default).zip(frame.previous) {
+                let current = match previous {
+                    Some(id) => self.prefix_cache.insert(key.to_owned(), id),
+                    None => self.prefix_cache.remove(key),
+                };
+                if let Some(id) = current {
+                    self.release_binding(id);
                 }
             }
         }
@@ -1694,29 +1795,37 @@ impl IgnorableScope {
     }
 
     /// Whether `ns` currently has an active `mc:Ignorable` declaration in scope.
-    /// Skips map lookup when no `mc:Ignorable` URI is in scope, and short-circuits
-    /// through the current-epoch prefix cache when safe.
-    fn is_active(&self, ns: &[u8], prefix: Option<&str>, use_prefix_cache: bool) -> bool {
+    ///
+    /// Returns `false` immediately when no `mc:Ignorable` URI is active. For any
+    /// bound prefix (or default namespace `""`) present in `prefix_cache`, answers
+    /// both positive and negative checks in O(1) in URI length via its integer id.
+    /// Resolve the permanent implicit `xml` binding once on demand. Empty
+    /// elements with their own declaration only borrow the local URI.
+    fn is_active(&mut self, ns: &[u8], cached_prefix_key: Option<&str>) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.counts*2,field.prefix_cache*1";
-            scope: "in-scope mc:Ignorable namespace URI refcounts across the active XML element stack";
-            loss: "unreadable mc:Ignorable values or unresolved/undeclared prefix tokens are absent";
-            fallback: "O(1) non-allocating lookup returning false when absent or no ignorable URIs are in scope";
+            collections: "field.entries*1,field.ids*1,field.prefix_cache*2";
+            scope: "in-scope mc:Ignorable namespace URI active counts across the active XML element stack";
+            loss: "unreadable mc:Ignorable values, unavailable entity tables, or unresolved/undeclared prefix tokens are absent";
+            fallback: "positive and negative probes of bound prefixes are O(1) in URI length via integer ids, hashing only on first resolution or for an uncached local binding";
             package_loss: "independent";
         }
 
-        if self.counts.is_empty() {
+        if self.active_total == 0 {
             return false;
         }
-        if use_prefix_cache
-            && let Some(pfx) = prefix
-            && let Some((_, count)) = self.prefix_cache.get(pfx)
-            && count.get() > 0
-        {
-            return true;
-        }
-        self.counts.get(ns).is_some_and(|count| count.get() > 0)
+        let id = match cached_prefix_key {
+            Some(key) => self.prefix_cache.get(key).copied().or_else(|| {
+                if key != "xml" {
+                    return None;
+                }
+                let id = self.intern_binding(ns)?;
+                self.prefix_cache.insert(key.to_owned(), id);
+                Some(id)
+            }),
+            None => self.ids.get(ns).copied(),
+        };
+        id.and_then(|id| self.entries.get(id as usize)).and_then(Option::as_ref).is_some_and(|e| e.count > 0)
     }
 }
 
@@ -1857,47 +1966,65 @@ fn strict_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, String>
 }
 
 /// Read one `mc:Ignorable` attribute value for grammar subtree removal under
-/// strict XML 1.0 legality: uses operative [`crate::xml::attr_value`] bounded to
+/// strict XML 1.0 legality when the document's entity table is available
+/// (`entities` is `Some`): uses operative [`crate::xml::attr_value`] bounded to
 /// [`GRAMMAR_ATTR_MAX_LEN`] bytes, or strictly expands plain-text general
-/// entities from a resolved internal DOCTYPE subset when `entities` is `Some`.
+/// entities from the resolved internal DOCTYPE subset. Returns `None`
+/// unconditionally when `entities` is `None` (e.g. external DOCTYPE subset).
 fn strict_ignorable_value(attr: &Attribute, entities: Option<&BTreeMap<String, String>>) -> Option<String> {
     observation_contract! {
         rules: "-";
         collections: "type.BTreeMap*1";
-        scope: "one mc:Ignorable attribute value under strict XML 1.0 legality and optional resolved internal-subset entity expansion";
-        loss: "XML-1.0-illegal syntax/characters, unresolved or non-plain general entity, or >8192-byte UTF-8 output";
-        fallback: "returns None so the attribute contributes zero ignorable URIs";
+        scope: "one mc:Ignorable attribute value under strict XML 1.0 legality and resolved entity-table availability";
+        loss: "unavailable entity table (external/unresolvable DOCTYPE subset), XML-1.0-illegal syntax/characters, unresolved or non-plain general entity, or >8192-byte UTF-8 output";
+        fallback: "returns None unconditionally when entities is None or the attribute is unreadable/illegal so it contributes zero ignorable URIs";
         package_loss: "independent";
     }
 
+    let decls = entities?;
     let parsed = crate::xml::attr_value(attr)?;
     if let Some(operative) = parsed.into_operative() {
         return (operative.len() <= GRAMMAR_ATTR_MAX_LEN).then_some(operative);
     }
-    entities.and_then(|decls| strict_expand_ignorable_entities(&attr.value, decls))
+    strict_expand_ignorable_entities(&attr.value, decls)
 }
 
-/// Return the UTF-8 namespace prefix before `:` on a qualified XML name, if any.
-fn qname_prefix<'a>(name: QName<'a>) -> Option<&'a str> {
+/// Return the namespace prefix key for `prefix_cache`: `Some("")` for an
+/// unprefixed element name (default namespace), `Some(pfx)` for a valid UTF-8
+/// prefix before `:`, or `None` if a prefix before `:` is not valid UTF-8.
+fn qname_prefix_key<'a>(name: QName<'a>) -> Option<&'a str> {
     let raw = name.into_inner();
-    let colon = raw.iter().position(|&b| b == b':')?;
-    std::str::from_utf8(raw.get(..colon)?).ok()
+    match raw.iter().position(|&b| b == b':') {
+        None => Some(""),
+        Some(colon) => std::str::from_utf8(raw.get(..colon)?).ok(),
+    }
+}
+
+/// A local binding on an Empty shadows the inherited id for that key only.
+fn inherited_empty_key<'a>(key: &'a str, attrs: &[Attribute], extra: &[String]) -> Option<&'a str> {
+    match key {
+        "" if attrs.iter().any(|a| a.key.as_ref() == b"xmlns") => None,
+        _ if extra.iter().any(|d| d == key) => None,
+        _ => Some(key),
+    }
 }
 
 /// Check whether an `Event::Empty` element's own `mc:Ignorable` attribute
-/// resolves any prefix token to `target_ns`, comparing borrowed namespace slices
-/// with zero URI byte copying.
+/// resolves any prefix token to `target_ns`. Compare inherited ids directly,
+/// borrowing URI slices when a local declaration overrides either binding.
 fn empty_element_has_own_ignorable(
     attrs: &[Attribute],
     res: &NamespaceResolver,
     target_ns: &[u8],
+    cached_key: Option<&str>,
+    prefix_cache: &HashMap<String, u32>,
     context: (&[Vec<String>], &[String], Option<&BTreeMap<String, String>>),
 ) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "type.BTreeMap*1,type.HashSet*2,type.Vec*1";
-        scope: "one empty element's own mc:Ignorable attribute checked against its borrowed namespace URI";
-        loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
+        collections: "type.BTreeMap*1,type.HashMap*1,type.HashSet*2,type.Vec*1";
+        scope: "one empty element's own mc:Ignorable attribute checked by inherited identity or borrowed local namespace URI";
+        loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values, unavailable entity tables, and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
         fallback: "returns false with zero URI byte copying when absent, unreadable, or no prefix resolves to target_ns";
         package_loss: "independent";
     }
@@ -1909,9 +2036,19 @@ fn empty_element_has_own_ignorable(
     let Some(v) = strict_ignorable_value(attr, entities) else {
         return false;
     };
+    let target_id = cached_key.and_then(|key| prefix_cache.get(key));
     let mut seen_prefixes: HashSet<&str> = HashSet::new();
     for pfx in v.split([' ', '\t', '\r', '\n']) {
         if pfx.is_empty() || pfx == "xml" || !is_xml_ncname(pfx) || !seen_prefixes.insert(pfx) {
+            continue;
+        }
+        if let Some(id) = target_id
+            && let Some(key) = inherited_empty_key(pfx, attrs, extra)
+            && let Some(token_id) = prefix_cache.get(key)
+        {
+            if token_id == id {
+                return true;
+            }
             continue;
         }
         if nearest_binding(declared, extra, pfx) != Binding::Resolved {
