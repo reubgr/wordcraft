@@ -666,6 +666,25 @@ const MAX_GREEDY_GAP_WORK: usize = 10_000;
 /// chains cannot overflow the call stack.
 const MAX_HF_STORY_DEPTH: usize = 32;
 
+/// Maximum total signature work units (across construction, hashing, and equality) spent signing
+/// headers and footers for one Compare run, bounding cyclic or deeply branching story graphs.
+const MAX_HF_SIG_WORK: usize = 262_144;
+
+/// Sentinel error returned when [`HfSigInterner`] exhausts its signature work budget.
+struct HfSigBudgetExceeded;
+
+/// Charges `cost` (at least 1) against `budget`, returning [`HfSigBudgetExceeded`] if exhausted.
+fn charge_hf_work(budget: &mut usize, cost: usize) -> Result<(), HfSigBudgetExceeded> {
+    let cost = cost.max(1);
+    if let Some(rem) = budget.checked_sub(cost) {
+        *budget = rem;
+        Ok(())
+    } else {
+        *budget = 0;
+        Err(HfSigBudgetExceeded)
+    }
+}
+
 /// Structural and formatting-aware signature of a header or footer part so section alignment and
 /// inheritance checks distinguish formatting, paragraph properties, hyperlinks, objects,
 /// referenced text-box stories, and tables even when plain text matches.
@@ -682,6 +701,9 @@ enum HfStorySig {
     /// Back-edge to an active ancestor story at `rel_depth` frames up the stack (`0` = self-cycle).
     Cycle(usize),
     DepthLimit,
+    /// Interned acyclic text-box story signature ID shared across repeated DAG references and
+    /// compared/hashed in O(1).
+    Interned(u32),
     Part(HfPartSig),
 }
 
@@ -717,7 +739,13 @@ enum HfBlockSig {
 }
 
 /// Compact interned identifier for a deduplicated [`HfPartSig`].
-type HfSigId = u32;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HfSigId {
+    Interned(u32),
+    /// Assigned when the signature work budget is exhausted; each incomplete signature gets a
+    /// distinct ID so it can never be treated as proof that two headers or footers match.
+    Incomplete(u32),
+}
 
 /// Which side of a comparison an [`HfMediaLookup`] resolves source media keys against.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -822,57 +850,138 @@ impl HfMediaInterner {
     }
 }
 
-/// Deduplicates header/footer signatures across both sides of a comparison into compact
-/// [`HfSigId`] values so inherited or repeated parts are built once per part ID and section
-/// alignment compares integer IDs in O(1) instead of cloning and re-comparing full part trees.
-#[derive(Default)]
+/// Deduplicates header/footer signatures (and acyclic text-box story subgraphs) across both sides
+/// of a comparison into compact [`HfSigId`] values under one shared work budget covering
+/// construction, hashing, and equality.
 struct HfSigInterner {
     sigs: Vec<HfPartSig>,
-    buckets: std::collections::HashMap<u64, Vec<HfSigId>>,
+    buckets: std::collections::HashMap<u64, Vec<u32>>,
+    story_sigs: Vec<HfPartSig>,
+    story_buckets: std::collections::HashMap<u64, Vec<u32>>,
     media: HfMediaInterner,
+    work_budget: usize,
+    next_incomplete: u32,
     built_parts: usize,
     #[cfg(test)]
     eq_probes: usize,
+    #[cfg(test)]
+    story_expansions: usize,
+}
+
+impl Default for HfSigInterner {
+    fn default() -> Self {
+        Self::with_budget(MAX_HF_SIG_WORK)
+    }
 }
 
 impl HfSigInterner {
-    /// Returns the interned ID for `sig`, preserving exact [`PartialEq`] semantics.
-    fn intern(&mut self, sig: HfPartSig) -> HfSigId {
-        let hash = hf_sig_hash(&sig);
-        if let Some(ids) = self.buckets.get(&hash) {
+    fn with_budget(work_budget: usize) -> Self {
+        Self {
+            sigs: Vec::new(),
+            buckets: std::collections::HashMap::new(),
+            story_sigs: Vec::new(),
+            story_buckets: std::collections::HashMap::new(),
+            media: HfMediaInterner::default(),
+            work_budget,
+            next_incomplete: 0,
+            built_parts: 0,
+            #[cfg(test)]
+            eq_probes: 0,
+            #[cfg(test)]
+            story_expansions: 0,
+        }
+    }
+
+    fn alloc_incomplete(&mut self) -> HfSigId {
+        let id = self.next_incomplete;
+        self.next_incomplete = self.next_incomplete.saturating_add(1);
+        HfSigId::Incomplete(id)
+    }
+
+    fn intern_into(
+        sigs: &mut Vec<HfPartSig>,
+        buckets: &mut std::collections::HashMap<u64, Vec<u32>>,
+        work_budget: &mut usize,
+        #[cfg(test)] eq_probes: &mut usize,
+        sig: HfPartSig,
+    ) -> Result<u32, HfSigBudgetExceeded> {
+        let hash = hf_sig_hash(&sig, work_budget)?;
+        if let Some(ids) = buckets.get(&hash) {
             for &id in ids {
                 #[cfg(test)]
                 {
-                    self.eq_probes = self.eq_probes.saturating_add(1);
+                    *eq_probes = eq_probes.saturating_add(1);
                 }
-                if self.sigs.get(id as usize).is_some_and(|existing| existing == &sig) {
-                    return id;
+                if let Some(existing) = sigs.get(id as usize)
+                    && hf_blocks_eq(&existing.blocks, &sig.blocks, work_budget)?
+                {
+                    return Ok(id);
                 }
             }
         }
-        let id = u32::try_from(self.sigs.len()).unwrap_or(u32::MAX);
-        self.sigs.push(sig);
-        self.buckets.entry(hash).or_default().push(id);
-        id
+        let id = u32::try_from(sigs.len()).unwrap_or(u32::MAX);
+        sigs.push(sig);
+        buckets.entry(hash).or_default().push(id);
+        Ok(id)
+    }
+
+    /// Returns the interned ID for a top-level header/footer `sig` under `self.work_budget`.
+    fn intern(&mut self, sig: HfPartSig) -> Result<u32, HfSigBudgetExceeded> {
+        Self::intern_into(
+            &mut self.sigs,
+            &mut self.buckets,
+            &mut self.work_budget,
+            #[cfg(test)]
+            &mut self.eq_probes,
+            sig,
+        )
+    }
+
+    /// Returns the interned ID for an acyclic text-box story `sig` under `self.work_budget`.
+    fn intern_story(&mut self, sig: HfPartSig) -> Result<u32, HfSigBudgetExceeded> {
+        Self::intern_into(
+            &mut self.story_sigs,
+            &mut self.story_buckets,
+            &mut self.work_budget,
+            #[cfg(test)]
+            &mut self.eq_probes,
+            sig,
+        )
     }
 
     /// Resolves and caches a single part's interned signature ID in `part_cache`, building its
-    /// [`HfPartSig`] at most once per unique part ID in that document.
+    /// [`HfPartSig`] at most once per unique part ID in that document. If the work budget is
+    /// exhausted during construction, hashing, or equality, returns a unique
+    /// [`HfSigId::Incomplete`] so the part never proves a match.
     fn intern_part(
         &mut self,
         parts: &BTreeMap<u32, wordcraft_doc::Part>,
         media_lookup: HfMediaLookup<'_>,
         part_cache: &mut BTreeMap<u32, Option<HfSigId>>,
+        story_cache: &mut std::collections::HashMap<u32, (u32, usize)>,
         id: u32,
         opts: &CompareOptions,
     ) -> Option<HfSigId> {
         if let Some(&cached) = part_cache.get(&id) {
             return cached;
         }
-        let sig = hf_part_signature(parts, id, opts, &mut self.media, media_lookup).map(|s| {
-            self.built_parts = self.built_parts.saturating_add(1);
-            self.intern(s)
-        });
+        let part = parts.get(&id)?;
+        let mut active_stories = vec![id];
+        let mut context_dep = false;
+        let built = {
+            let mut build_ctx = HfSigBuildCtx { parts, opts, media_lookup, interner: self, story_cache };
+            hf_blocks_signature(&mut build_ctx, &part.blocks, 0, &mut active_stories, &mut context_dep)
+        };
+        let sig = match built {
+            Ok((blocks, _)) => {
+                self.built_parts = self.built_parts.saturating_add(1);
+                match self.intern(HfPartSig { blocks }) {
+                    Ok(sig_id) => Some(HfSigId::Interned(sig_id)),
+                    Err(HfSigBudgetExceeded) => Some(self.alloc_incomplete()),
+                }
+            }
+            Err(HfSigBudgetExceeded) => Some(self.alloc_incomplete()),
+        };
         part_cache.insert(id, sig);
         sig
     }
@@ -922,11 +1031,12 @@ fn hash_char_props<H: std::hash::Hasher>(h: &mut H, fmt: &CharProps) {
 }
 
 /// Hashes structural and formatting fields of header/footer block signatures so `a == b` always
-/// implies `hash(a) == hash(b)`.
-fn hash_hf_blocks<H: std::hash::Hasher>(h: &mut H, blocks: &[HfBlockSig]) {
+/// implies `hash(a) == hash(b)`, charging every visited node against `budget`.
+fn hash_hf_blocks<H: std::hash::Hasher>(h: &mut H, blocks: &[HfBlockSig], budget: &mut usize) -> Result<(), HfSigBudgetExceeded> {
     use std::hash::Hash;
     blocks.len().hash(h);
     for blk in blocks {
+        charge_hf_work(budget, 1)?;
         match blk {
             HfBlockSig::Para(p) => {
                 0u8.hash(h);
@@ -941,17 +1051,20 @@ fn hash_hf_blocks<H: std::hash::Hasher>(h: &mut H, blocks: &[HfBlockSig]) {
                 hash_char_props(h, &p.mark);
                 p.runs.len().hash(h);
                 for (text, fmt) in &p.runs {
+                    charge_hf_work(budget, 1 + text.len() / 256)?;
                     text.hash(h);
                     hash_char_props(h, fmt);
                 }
                 p.objects.len().hash(h);
                 let mut media_keys = Vec::new();
                 for obj_sig in &p.objects {
+                    charge_hf_work(budget, 1)?;
                     media_keys.clear();
                     collect_object_media(&obj_sig.obj, &mut media_keys);
                     media_keys.hash(h);
                     obj_sig.stories.len().hash(h);
                     for (shape_idx, story) in &obj_sig.stories {
+                        charge_hf_work(budget, 1)?;
                         shape_idx.hash(h);
                         match story {
                             HfStorySig::Missing => 0u8.hash(h),
@@ -960,9 +1073,13 @@ fn hash_hf_blocks<H: std::hash::Hasher>(h: &mut H, blocks: &[HfBlockSig]) {
                                 depth.hash(h);
                             }
                             HfStorySig::DepthLimit => 2u8.hash(h),
+                            HfStorySig::Interned(id) => {
+                                4u8.hash(h);
+                                id.hash(h);
+                            }
                             HfStorySig::Part(part_sig) => {
                                 3u8.hash(h);
-                                hash_hf_blocks(h, &part_sig.blocks);
+                                hash_hf_blocks(h, &part_sig.blocks, budget)?;
                             }
                         }
                     }
@@ -976,25 +1093,92 @@ fn hash_hf_blocks<H: std::hash::Hasher>(h: &mut H, blocks: &[HfBlockSig]) {
                 }
                 t.rows.len().hash(h);
                 for (_, cells) in &t.rows {
+                    charge_hf_work(budget, 1)?;
                     cells.len().hash(h);
                     for (cell_props, cell_blocks) in cells {
+                        charge_hf_work(budget, 1)?;
                         if let Some(pic) = &cell_props.picture {
                             pic.media.hash(h);
                         }
-                        hash_hf_blocks(h, cell_blocks);
+                        hash_hf_blocks(h, cell_blocks, budget)?;
                     }
                 }
             }
         }
     }
+    Ok(())
 }
 
-/// Computes a fast bucket hash for [`HfPartSig`] consistent with [`PartialEq`].
-fn hf_sig_hash(sig: &HfPartSig) -> u64 {
+/// Budgeted structural equality over [`HfBlockSig`] slices matching [`PartialEq`].
+fn hf_blocks_eq(a: &[HfBlockSig], b: &[HfBlockSig], budget: &mut usize) -> Result<bool, HfSigBudgetExceeded> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (ba, bb) in a.iter().zip(b) {
+        charge_hf_work(budget, 1)?;
+        match (ba, bb) {
+            (HfBlockSig::Para(pa), HfBlockSig::Para(pb)) => {
+                if pa.props != pb.props || pa.mark != pb.mark || pa.runs.len() != pb.runs.len() || pa.objects.len() != pb.objects.len() {
+                    return Ok(false);
+                }
+                for ((ta, fa), (tb, fb)) in pa.runs.iter().zip(&pb.runs) {
+                    charge_hf_work(budget, 1 + ta.len() / 256)?;
+                    if ta != tb || fa != fb {
+                        return Ok(false);
+                    }
+                }
+                for (oa, ob) in pa.objects.iter().zip(&pb.objects) {
+                    charge_hf_work(budget, 1)?;
+                    if oa.obj != ob.obj || oa.stories.len() != ob.stories.len() {
+                        return Ok(false);
+                    }
+                    for ((ia, sa), (ib, sb)) in oa.stories.iter().zip(&ob.stories) {
+                        charge_hf_work(budget, 1)?;
+                        if ia != ib {
+                            return Ok(false);
+                        }
+                        let same = match (sa, sb) {
+                            (HfStorySig::Missing, HfStorySig::Missing) | (HfStorySig::DepthLimit, HfStorySig::DepthLimit) => true,
+                            (HfStorySig::Cycle(x), HfStorySig::Cycle(y)) => x == y,
+                            (HfStorySig::Interned(x), HfStorySig::Interned(y)) => x == y,
+                            (HfStorySig::Part(x), HfStorySig::Part(y)) => hf_blocks_eq(&x.blocks, &y.blocks, budget)?,
+                            _ => false,
+                        };
+                        if !same {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            (HfBlockSig::Table(ta), HfBlockSig::Table(tb)) => {
+                if ta.props != tb.props || ta.grid != tb.grid || ta.rows.len() != tb.rows.len() {
+                    return Ok(false);
+                }
+                for ((rpa, ca), (rpb, cb)) in ta.rows.iter().zip(&tb.rows) {
+                    charge_hf_work(budget, 1)?;
+                    if rpa != rpb || ca.len() != cb.len() {
+                        return Ok(false);
+                    }
+                    for ((cpa, cba), (cpb, cbb)) in ca.iter().zip(cb) {
+                        charge_hf_work(budget, 1)?;
+                        if cpa != cpb || !hf_blocks_eq(cba, cbb, budget)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Computes a fast bucket hash for [`HfPartSig`] consistent with [`PartialEq`], charging `budget`.
+fn hf_sig_hash(sig: &HfPartSig, budget: &mut usize) -> Result<u64, HfSigBudgetExceeded> {
     use std::hash::Hasher;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    hash_hf_blocks(&mut h, &sig.blocks);
-    h.finish()
+    hash_hf_blocks(&mut h, &sig.blocks, budget)?;
+    Ok(h.finish())
 }
 
 /// Metadata for one section extracted from a document's body blocks and `last_section`.
@@ -1134,107 +1318,227 @@ fn take_object_story_ids(root: &mut InlineObject) -> Vec<(usize, u32)> {
     ids
 }
 
+/// Context shared across recursive header/footer signature construction for one document side.
+struct HfSigBuildCtx<'a> {
+    parts: &'a BTreeMap<u32, wordcraft_doc::Part>,
+    opts: &'a CompareOptions,
+    media_lookup: HfMediaLookup<'a>,
+    interner: &'a mut HfSigInterner,
+    /// Per-document memoization of acyclic text-box stories: `story_id -> (interned_sig_id, subtree_depth)`.
+    story_cache: &'a mut std::collections::HashMap<u32, (u32, usize)>,
+}
+
 /// Builds a structural and content-keyed media signature for a referenced text-box story,
-/// guarding against cyclic story links and excessive nesting depth.
+/// memoizing acyclic subgraphs into [`HfStorySig::Interned`] and guarding against cyclic story
+/// links, excessive nesting depth, and total work-budget exhaustion.
 fn hf_story_signature(
-    parts: &BTreeMap<u32, wordcraft_doc::Part>,
+    ctx: &mut HfSigBuildCtx<'_>,
     story_id: u32,
-    opts: &CompareOptions,
-    media_interner: &mut HfMediaInterner,
-    media_lookup: HfMediaLookup<'_>,
     active_stories: &mut Vec<u32>,
-) -> HfStorySig {
+    context_dep: &mut bool,
+) -> Result<(HfStorySig, usize), HfSigBudgetExceeded> {
+    charge_hf_work(&mut ctx.interner.work_budget, 1)?;
     if let Some(rel_depth) = active_stories.iter().rev().position(|&id| id == story_id) {
-        return HfStorySig::Cycle(rel_depth);
+        *context_dep = true;
+        return Ok((HfStorySig::Cycle(rel_depth), 0));
     }
     if active_stories.len() >= MAX_HF_STORY_DEPTH {
-        return HfStorySig::DepthLimit;
+        *context_dep = true;
+        return Ok((HfStorySig::DepthLimit, 0));
     }
-    let Some(part) = parts.get(&story_id) else {
-        return HfStorySig::Missing;
+    if let Some(&(cached_id, subtree_depth)) = ctx.story_cache.get(&story_id)
+        && active_stories.len().saturating_add(subtree_depth) <= MAX_HF_STORY_DEPTH
+    {
+        return Ok((HfStorySig::Interned(cached_id), subtree_depth));
+    }
+    let Some(part) = ctx.parts.get(&story_id) else {
+        return Ok((HfStorySig::Missing, 0));
     };
+    #[cfg(test)]
+    {
+        ctx.interner.story_expansions = ctx.interner.story_expansions.saturating_add(1);
+    }
     active_stories.push(story_id);
-    let blocks = hf_blocks_signature(parts, &part.blocks, opts, media_interner, media_lookup, 0, active_stories);
+    let mut child_context_dep = false;
+    let built = hf_blocks_signature(ctx, &part.blocks, 0, active_stories, &mut child_context_dep);
     active_stories.pop();
-    HfStorySig::Part(HfPartSig { blocks })
+    let (blocks, max_child_depth) = built?;
+    let subtree_depth = max_child_depth.saturating_add(1);
+    if !child_context_dep {
+        let interned_id = ctx.interner.intern_story(HfPartSig { blocks })?;
+        ctx.story_cache.insert(story_id, (interned_id, subtree_depth));
+        Ok((HfStorySig::Interned(interned_id), subtree_depth))
+    } else {
+        *context_dep = true;
+        Ok((HfStorySig::Part(HfPartSig { blocks }), subtree_depth))
+    }
 }
 
 /// Computes a header/footer signature for an inline object with referenced media keys
 /// canonicalized by exact byte content and referenced text-box stories signed structurally.
 fn hf_obj_sig(
-    parts: &BTreeMap<u32, wordcraft_doc::Part>,
+    ctx: &mut HfSigBuildCtx<'_>,
     o: &InlineObject,
-    opts: &CompareOptions,
-    media_interner: &mut HfMediaInterner,
-    media_lookup: HfMediaLookup<'_>,
     active_stories: &mut Vec<u32>,
-) -> HfObjSig {
+    context_dep: &mut bool,
+) -> Result<(HfObjSig, usize), HfSigBudgetExceeded> {
+    charge_hf_work(&mut ctx.interner.work_budget, 1)?;
     let mut obj = o.clone();
     let story_ids = take_object_story_ids(&mut obj);
-    remap_object_media(&mut obj, &mut |k| Some(media_interner.canonical_key(k, media_lookup)));
-    let stories = story_ids
-        .into_iter()
-        .map(|(shape_idx, id)| (shape_idx, hf_story_signature(parts, id, opts, media_interner, media_lookup, active_stories)))
-        .collect();
-    HfObjSig { obj: Box::new(obj), stories }
+    let lookup = ctx.media_lookup;
+    remap_object_media(&mut obj, &mut |k| Some(ctx.interner.media.canonical_key(k, lookup)));
+    let mut stories = Vec::with_capacity(story_ids.len());
+    let mut max_depth = 0usize;
+    for (shape_idx, id) in story_ids {
+        let (story_sig, depth) = hf_story_signature(ctx, id, active_stories, context_dep)?;
+        max_depth = max_depth.max(depth);
+        stories.push((shape_idx, story_sig));
+    }
+    Ok((HfObjSig { obj: Box::new(obj), stories }, max_depth))
 }
 
 /// Builds a structural and formatting-aware signature for a slice of blocks in a header/footer.
 fn hf_blocks_signature(
-    parts: &BTreeMap<u32, wordcraft_doc::Part>,
+    ctx: &mut HfSigBuildCtx<'_>,
     blocks: &[Arc<Block>],
-    opts: &CompareOptions,
-    media_interner: &mut HfMediaInterner,
-    media_lookup: HfMediaLookup<'_>,
     depth: usize,
     active_stories: &mut Vec<u32>,
-) -> Vec<HfBlockSig> {
+    context_dep: &mut bool,
+) -> Result<(Vec<HfBlockSig>, usize), HfSigBudgetExceeded> {
     let mut out = Vec::with_capacity(blocks.len());
+    let mut max_depth = 0usize;
     for b in blocks {
+        charge_hf_work(&mut ctx.interner.work_budget, 1)?;
         match &**b {
             Block::Para(p) => {
-                let runs = hf_para_runs_signature(p, opts);
-                let objects = p.objects.iter().map(|o| hf_obj_sig(parts, o, opts, media_interner, media_lookup, active_stories)).collect();
+                charge_hf_work(&mut ctx.interner.work_budget, 1 + p.text.len() / 256)?;
+                let runs = hf_para_runs_signature(p, ctx.opts);
+                let mut objects = Vec::with_capacity(p.objects.len());
+                for o in &p.objects {
+                    let (obj_sig, obj_depth) = hf_obj_sig(ctx, o, active_stories, context_dep)?;
+                    max_depth = max_depth.max(obj_depth);
+                    objects.push(obj_sig);
+                }
                 out.push(HfBlockSig::Para(Box::new(HfParaSig { props: p.props.formatting(), mark: strip_char_revisions(&p.mark), runs, objects })));
             }
             Block::Table(t) if depth < wordcraft_doc::table::MAX_TABLE_DEPTH => {
-                let rows = t
-                    .rows
-                    .iter()
-                    .map(|r| {
-                        let cells = r
-                            .cells
-                            .iter()
-                            .map(|c| {
-                                let mut cell_props = wordcraft_doc::props::CellProps { fmt_change: None, ..c.props.clone() };
-                                if let Some(pic) = &mut cell_props.picture {
-                                    pic.media = media_interner.canonical_key(&pic.media, media_lookup);
-                                }
-                                (cell_props, hf_blocks_signature(parts, &c.blocks, opts, media_interner, media_lookup, depth + 1, active_stories))
-                            })
-                            .collect();
-                        (strip_row_props(&r.props), cells)
-                    })
-                    .collect();
+                let mut rows = Vec::with_capacity(t.rows.len());
+                for r in &t.rows {
+                    charge_hf_work(&mut ctx.interner.work_budget, 1)?;
+                    let mut cells = Vec::with_capacity(r.cells.len());
+                    for c in &r.cells {
+                        charge_hf_work(&mut ctx.interner.work_budget, 1)?;
+                        let mut cell_props = wordcraft_doc::props::CellProps { fmt_change: None, ..c.props.clone() };
+                        if let Some(pic) = &mut cell_props.picture {
+                            pic.media = ctx.interner.media.canonical_key(&pic.media, ctx.media_lookup);
+                        }
+                        let (cell_blocks, cell_depth) = hf_blocks_signature(ctx, &c.blocks, depth + 1, active_stories, context_dep)?;
+                        max_depth = max_depth.max(cell_depth);
+                        cells.push((cell_props, cell_blocks));
+                    }
+                    rows.push((strip_row_props(&r.props), cells));
+                }
                 out.push(HfBlockSig::Table(Box::new(HfTableSig { props: strip_table_props(&t.props), grid: t.grid.clone(), rows })));
             }
             Block::Table(_) => {}
         }
     }
-    out
+    Ok((out, max_depth))
 }
 
-/// Structural and formatting-aware signature for a header or footer part.
-fn hf_part_signature(
+/// Unmemoized structural signature builder used only by tests to cross-check interned equality.
+#[cfg(test)]
+fn hf_part_signature_direct(
     parts: &BTreeMap<u32, wordcraft_doc::Part>,
     id: u32,
     opts: &CompareOptions,
     media_interner: &mut HfMediaInterner,
     media_lookup: HfMediaLookup<'_>,
 ) -> Option<HfPartSig> {
+    fn direct_story(
+        parts: &BTreeMap<u32, wordcraft_doc::Part>,
+        story_id: u32,
+        opts: &CompareOptions,
+        media: &mut HfMediaInterner,
+        lookup: HfMediaLookup<'_>,
+        active: &mut Vec<u32>,
+    ) -> HfStorySig {
+        if let Some(rel) = active.iter().rev().position(|&x| x == story_id) {
+            return HfStorySig::Cycle(rel);
+        }
+        if active.len() >= MAX_HF_STORY_DEPTH {
+            return HfStorySig::DepthLimit;
+        }
+        let Some(part) = parts.get(&story_id) else {
+            return HfStorySig::Missing;
+        };
+        active.push(story_id);
+        let blocks = direct_blocks(parts, &part.blocks, opts, media, lookup, 0, active);
+        active.pop();
+        HfStorySig::Part(HfPartSig { blocks })
+    }
+    fn direct_blocks(
+        parts: &BTreeMap<u32, wordcraft_doc::Part>,
+        blocks: &[Arc<Block>],
+        opts: &CompareOptions,
+        media: &mut HfMediaInterner,
+        lookup: HfMediaLookup<'_>,
+        depth: usize,
+        active: &mut Vec<u32>,
+    ) -> Vec<HfBlockSig> {
+        let mut out = Vec::with_capacity(blocks.len());
+        for b in blocks {
+            match &**b {
+                Block::Para(p) => {
+                    let runs = hf_para_runs_signature(p, opts);
+                    let objects = p
+                        .objects
+                        .iter()
+                        .map(|o| {
+                            let mut obj = o.clone();
+                            let story_ids = take_object_story_ids(&mut obj);
+                            remap_object_media(&mut obj, &mut |k| Some(media.canonical_key(k, lookup)));
+                            let stories =
+                                story_ids.into_iter().map(|(si, sid)| (si, direct_story(parts, sid, opts, media, lookup, active))).collect();
+                            HfObjSig { obj: Box::new(obj), stories }
+                        })
+                        .collect();
+                    out.push(HfBlockSig::Para(Box::new(HfParaSig {
+                        props: p.props.formatting(),
+                        mark: strip_char_revisions(&p.mark),
+                        runs,
+                        objects,
+                    })));
+                }
+                Block::Table(t) if depth < wordcraft_doc::table::MAX_TABLE_DEPTH => {
+                    let rows = t
+                        .rows
+                        .iter()
+                        .map(|r| {
+                            let cells = r
+                                .cells
+                                .iter()
+                                .map(|c| {
+                                    let mut cp = wordcraft_doc::props::CellProps { fmt_change: None, ..c.props.clone() };
+                                    if let Some(pic) = &mut cp.picture {
+                                        pic.media = media.canonical_key(&pic.media, lookup);
+                                    }
+                                    (cp, direct_blocks(parts, &c.blocks, opts, media, lookup, depth + 1, active))
+                                })
+                                .collect();
+                            (strip_row_props(&r.props), cells)
+                        })
+                        .collect();
+                    out.push(HfBlockSig::Table(Box::new(HfTableSig { props: strip_table_props(&t.props), grid: t.grid.clone(), rows })));
+                }
+                Block::Table(_) => {}
+            }
+        }
+        out
+    }
     let part = parts.get(&id)?;
-    let mut active_stories = vec![id];
-    Some(HfPartSig { blocks: hf_blocks_signature(parts, &part.blocks, opts, media_interner, media_lookup, 0, &mut active_stories) })
+    let mut active = vec![id];
+    Some(HfPartSig { blocks: direct_blocks(parts, &part.blocks, opts, media_interner, media_lookup, 0, &mut active) })
 }
 
 /// Whether the body diff trace left any original section break marked deleted in `out`,
@@ -1271,6 +1575,7 @@ fn collect_section_info(
     raw.push((None, last_end, last_section.clone()));
 
     let mut part_cache: BTreeMap<u32, Option<HfSigId>> = BTreeMap::new();
+    let mut story_cache: std::collections::HashMap<u32, (u32, usize)> = std::collections::HashMap::new();
     let mut eff: [Option<(usize, u32)>; 6] = [None; 6];
     let mut eff_sig: [Option<HfSigId>; 6] = [None; 6];
     let mut out = Vec::with_capacity(raw.len());
@@ -1279,7 +1584,7 @@ fn collect_section_info(
         for ((slot, sig_slot), own_id) in eff.iter_mut().zip(eff_sig.iter_mut()).zip(own) {
             if let Some(id) = own_id {
                 *slot = Some((sec_idx, id));
-                *sig_slot = interner.as_deref_mut().and_then(|int| int.intern_part(parts, media_lookup, &mut part_cache, id, opts));
+                *sig_slot = interner.as_deref_mut().and_then(|int| int.intern_part(parts, media_lookup, &mut part_cache, &mut story_cache, id, opts));
             }
         }
         out.push(SectionInfo { break_block, end_block, props, eff_slots: eff, eff_sig });
@@ -1288,12 +1593,13 @@ fn collect_section_info(
 }
 
 /// Test-only stats for verifying signature interning cost and equivalence against direct
-/// [`hf_part_signature`] comparison.
+/// [`hf_part_signature_direct`] comparison.
 #[cfg(test)]
 pub(super) struct SectionSigStats {
     pub built_parts: usize,
     pub unique_sigs: usize,
     pub sig_eq_probes: usize,
+    pub story_expansions: usize,
     pub media_blob_hashes: usize,
     pub orig_eff_sigs: Vec<[Option<HfSigId>; 6]>,
     pub rev_eff_sigs: Vec<[Option<HfSigId>; 6]>,
@@ -1301,9 +1607,15 @@ pub(super) struct SectionSigStats {
 }
 
 #[cfg(test)]
-pub(super) fn test_section_sig_stats_with_ws(orig: &Document, rev: &Document, white_space: bool, verify_direct: bool) -> SectionSigStats {
+pub(super) fn test_section_sig_stats_with_budget(
+    orig: &Document,
+    rev: &Document,
+    white_space: bool,
+    verify_direct: bool,
+    work_budget: usize,
+) -> SectionSigStats {
     let opts = CompareOptions { case: true, white_space, formatting: true, characters: false };
-    let mut interner = HfSigInterner::default();
+    let mut interner = HfSigInterner::with_budget(work_budget);
     let orig_media = HfMediaLookup::orig(&orig.media);
     let rev_media = HfMediaLookup::rev(&rev.media, None, None);
     let orig_secs = collect_section_info(&orig.body, &orig.last_section, &orig.parts, orig_media, &opts, Some(&mut interner));
@@ -1311,15 +1623,17 @@ pub(super) fn test_section_sig_stats_with_ws(orig: &Document, rev: &Document, wh
     let built_parts = interner.built_parts;
     let unique_sigs = interner.sigs.len();
     let sig_eq_probes = interner.eq_probes;
+    let story_expansions = interner.story_expansions;
     let media_blob_hashes = interner.media.blob_hashes;
 
     let mut direct_ok = true;
     if verify_direct {
         let mut direct_media = HfMediaInterner::default();
         for o in &orig_secs {
-            let o_direct = o.eff_slots.map(|e| e.and_then(|(_, id)| hf_part_signature(&orig.parts, id, &opts, &mut direct_media, orig_media)));
+            let o_direct = o.eff_slots.map(|e| e.and_then(|(_, id)| hf_part_signature_direct(&orig.parts, id, &opts, &mut direct_media, orig_media)));
             for r in &rev_secs {
-                let r_direct = r.eff_slots.map(|e| e.and_then(|(_, id)| hf_part_signature(&rev.parts, id, &opts, &mut direct_media, rev_media)));
+                let r_direct =
+                    r.eff_slots.map(|e| e.and_then(|(_, id)| hf_part_signature_direct(&rev.parts, id, &opts, &mut direct_media, rev_media)));
                 if (o.eff_sig == r.eff_sig) != (o_direct == r_direct) {
                     direct_ok = false;
                 }
@@ -1336,11 +1650,17 @@ pub(super) fn test_section_sig_stats_with_ws(orig: &Document, rev: &Document, wh
         built_parts,
         unique_sigs,
         sig_eq_probes,
+        story_expansions,
         media_blob_hashes,
         orig_eff_sigs: orig_secs.into_iter().map(|s| s.eff_sig).collect(),
         rev_eff_sigs: rev_secs.into_iter().map(|s| s.eff_sig).collect(),
         direct_eq_matches_interned: direct_ok,
     }
+}
+
+#[cfg(test)]
+pub(super) fn test_section_sig_stats_with_ws(orig: &Document, rev: &Document, white_space: bool, verify_direct: bool) -> SectionSigStats {
+    test_section_sig_stats_with_budget(orig, rev, white_space, verify_direct, MAX_HF_SIG_WORK)
 }
 
 #[cfg(test)]

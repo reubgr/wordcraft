@@ -970,7 +970,7 @@ fn inherited_header_signatures_built_once_per_part_across_many_sections() {
     assert_eq!(stats.rev_eff_sigs.len(), 1_999);
     assert_eq!(stats.built_parts, 2, "must build at most one signature per referenced part ID per side");
     assert_eq!(stats.unique_sigs, 1, "identical large headers on both sides must deduplicate to one interned ID");
-    let expected = [Some(0), None, None, None, None, None];
+    let expected = [Some(super::super::compare::HfSigId::Interned(0)), None, None, None, None, None];
     assert!(stats.orig_eff_sigs.iter().all(|s| *s == expected));
     assert!(stats.rev_eff_sigs.iter().all(|s| *s == expected));
 
@@ -3717,4 +3717,62 @@ fn shared_body_evidence_handles_exact_text_punctuation_cjk_and_excludes_field_de
         let acc = resolve_and_roundtrip(&tmp, "img-evidence-acc", s.doc.clone(), true);
         assert_part_live(&acc, acc.last_section.headers.default.expect("kept header"), "Header A", "img-evidence-acc");
     }
+}
+
+/// #6276 verify3 (thread 4905369565): acyclic text-box story DAGs memoize into shared interned
+/// signatures so a 20-level binary DAG expands linearly instead of exponentially (2^20 nodes),
+/// while exhausting the shared work budget produces distinct incomplete signatures that never
+/// prove two headers match.
+#[test]
+fn header_textbox_story_dag_expands_linearly_and_bounds_budget() {
+    use wordcraft_doc::para::{Float, InlineObject, ShapeKind};
+
+    let shape_ref = |sid: u32| InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 10.0,
+        h: 10.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        story: Some(sid),
+        float: Float::default(),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+
+    let build_dag = |depth: usize, leaf_text: &str| {
+        let mut d = Document::new();
+        let mut next_story = d.add_part(PartKind::TextBox, vec![text_para(leaf_text)]);
+        for _ in 0..depth {
+            let mut p = Paragraph::new();
+            p.insert_object(p.len(), shape_ref(next_story), &CharProps::default()).unwrap();
+            p.insert_object(p.len(), shape_ref(next_story), &CharProps::default()).unwrap();
+            next_story = d.add_part(PartKind::TextBox, vec![Arc::new(Block::Para(p))]);
+        }
+        let mut hp = Paragraph::new();
+        hp.insert_object(0, shape_ref(next_story), &CharProps::default()).unwrap();
+        let h = d.add_part(PartKind::Header, vec![Arc::new(Block::Para(hp))]);
+        d.last_section.headers.default = Some(h);
+        d
+    };
+
+    // 1. 20-level binary DAG: identical sides match in linear expansions (21 stories per side).
+    let dag_a = build_dag(20, "leaf");
+    let dag_same = build_dag(20, "leaf");
+    let stats_same = super::super::compare::test_section_sig_stats(&dag_a, &dag_same, false);
+    assert_eq!(stats_same.story_expansions, 42, "20-level binary DAG must expand each of 21 stories once per side");
+    assert_eq!(stats_same.orig_eff_sigs[0][0], stats_same.rev_eff_sigs[0][0], "identical DAG headers match");
+
+    // 2. Modified leaf in 20-level DAG propagates up to distinct header signatures.
+    let dag_diff = build_dag(20, "leaf-changed");
+    let stats_diff = super::super::compare::test_section_sig_stats(&dag_a, &dag_diff, false);
+    assert_eq!(stats_diff.story_expansions, 42, "linear expansions even when leaf differs");
+    assert_ne!(stats_diff.orig_eff_sigs[0][0], stats_diff.rev_eff_sigs[0][0], "leaf change must produce distinct header signatures");
+
+    // 3. Budget exhaustion: even identical headers return distinct Incomplete signatures and never match.
+    let stats_exhausted = super::super::compare::test_section_sig_stats_with_budget(&dag_a, &dag_same, true, false, 8);
+    assert!(matches!(stats_exhausted.orig_eff_sigs[0][0], Some(super::super::compare::HfSigId::Incomplete(_))));
+    assert!(matches!(stats_exhausted.rev_eff_sigs[0][0], Some(super::super::compare::HfSigId::Incomplete(_))));
+    assert_ne!(stats_exhausted.orig_eff_sigs[0][0], stats_exhausted.rev_eff_sigs[0][0], "incomplete signatures must never prove two headers match");
 }
