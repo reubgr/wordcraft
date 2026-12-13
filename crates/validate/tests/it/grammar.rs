@@ -2538,6 +2538,45 @@ fn grammar_ignorable_empty_element_does_not_leak_to_sibling_alias() {
     );
 }
 
+fn assert_empty_alias_scope(payload: &str, expect_removal: bool) {
+    let mut d = Doc::minimal();
+    d.add_with_override(
+        "word/charts/chart1.xml",
+        CT_CHART,
+        format!(
+            concat!(
+                r#"<?xml version="1.0"?>"#,
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+                r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                r#" xmlns:x="urn:x" xmlns:z="urn:x">"#,
+                r#"<c:chart><c:plotArea><c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart>"#,
+                r#"<c:extLst><c:ext uri="{{00000000-0000-0000-0000-000000000001}}">{payload}</c:ext></c:extLst></c:chartSpace>"#,
+            ),
+            payload = payload,
+        ),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    // The single c:ext needs a surviving child even when the first sibling is removed.
+    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
+    assert_eq!(report.coverage_notes.iter().any(|n| n.contains("removed its subtree")), expect_removal, "{:?}", report.coverage_notes);
+}
+
+#[test]
+fn grammar_ignorable_empty_respects_rebound_element_prefix() {
+    assert_empty_alias_scope(r#"<x:empty xmlns:x="urn:other" mc:Ignorable="z"/>"#, false);
+}
+
+#[test]
+fn grammar_ignorable_empty_respects_rebound_token_prefix() {
+    assert_empty_alias_scope(r#"<x:empty xmlns:z="urn:other" mc:Ignorable="z"/>"#, false);
+}
+
+#[test]
+fn grammar_ignorable_empty_does_not_leak_to_inherited_alias() {
+    assert_empty_alias_scope(r#"<x:empty mc:Ignorable="x"/><z:kept/>"#, true);
+}
+
 #[test]
 fn grammar_ignorable_self_scoped_start_removes_self_and_descendants() {
     // Minor 1(ii): Event::Start carrying its own mc:Ignorable removes itself and
