@@ -1847,3 +1847,317 @@ fn grammar_classifies_standard_customxml_bibliography_parts_and_keeps_other_cust
     let r_conflict = validate(&conflict);
     assert!(grammar_findings(&r_conflict).is_empty(), "{:?}", r_conflict.findings);
 }
+
+#[test]
+fn grammar_ignorable_removes_foreign_subtree_and_suppresses_inner_warnings() {
+    // Test 1: foreign namespace declared mc:Ignorable removes the element and its
+    // entire subtree so modelled descendants (m:f missing m:num/m:den) emit no
+    // GRAMMAR warnings, and the removal disclosure note appears once per part.
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            concat!(
+                r#"<?xml version="1.0"?>"#,
+                r#"<w:document xmlns:w="{w}" xmlns:m="{m}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:unknown" mc:Ignorable="x">"#,
+                r#"<w:body><w:p><x:ignored><m:f/></x:ignored><x:ignored2><m:f/></x:ignored2></w:p></w:body></w:document>"#,
+            ),
+            w = W_NS,
+            m = M_NS,
+        ),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(grammar_findings(&report).is_empty(), "ignored subtree must not emit grammar warnings: {:?}", report.findings);
+    let expected_note = "word/document.xml contains a non-modelled element in an mc:Ignorable namespace; grammar checks removed its subtree";
+    let note_hits: Vec<_> = report.coverage_notes.iter().filter(|n| n.as_str() == expected_note).collect();
+    assert_eq!(note_hits.len(), 1, "expected removal note once per part: {:?}", report.coverage_notes);
+}
+
+#[test]
+fn grammar_ignorable_control_without_declaration_still_judges_descendants() {
+    // Test 2: identical document WITHOUT mc:Ignorable still judges the inner m:f
+    // and emits no removal note.
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            concat!(
+                r#"<?xml version="1.0"?>"#,
+                r#"<w:document xmlns:w="{w}" xmlns:m="{m}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:unknown">"#,
+                r#"<w:body><w:p><x:ignored><m:f/></x:ignored></w:p></w:body></w:document>"#,
+            ),
+            w = W_NS,
+            m = M_NS,
+        ),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(hits.len(), 2, "inner m:f must still warn for missing m:num and m:den: {hits:?}");
+    assert!(!report.coverage_notes.iter().any(|n| n.contains("mc:Ignorable")), "{:?}", report.coverage_notes);
+}
+
+#[test]
+fn grammar_ignorable_control_undeclared_foreign_namespace_still_judged() {
+    // Test 3: a foreign element whose namespace is NOT declared in mc:Ignorable
+    // (even when another foreign namespace IS declared ignorable) keeps its
+    // modelled descendants judged with no behavior change.
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            concat!(
+                r#"<?xml version="1.0"?>"#,
+                r#"<w:document xmlns:w="{w}" xmlns:m="{m}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:not-ignorable" xmlns:y="urn:other-ignorable" mc:Ignorable="y">"#,
+                r#"<w:body><w:p><x:ignored><m:f/></x:ignored></w:p></w:body></w:document>"#,
+            ),
+            w = W_NS,
+            m = M_NS,
+        ),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(hits.len(), 2, "undeclared foreign wrapper must still judge descendants: {hits:?}");
+    assert!(!report.coverage_notes.iter().any(|n| n.contains("mc:Ignorable")), "{:?}", report.coverage_notes);
+}
+
+#[test]
+fn grammar_ignorable_excludes_removed_child_from_ct_extension_any_count() {
+    // Test 4: c:CT_Extension requires <any minOccurs="1">. A foreign element
+    // declared mc:Ignorable is removed before counting, so c:ext reports missing
+    // required child; without mc:Ignorable it satisfies <any>; an Office
+    // understood payload (c15) declared mc:Ignorable is NOT removed and satisfies <any>.
+    let chart_ext = |root_extra: &str, payload: &str| {
+        let mut d = Doc::minimal();
+        d.add_with_override(
+            "word/charts/chart1.xml",
+            CT_CHART,
+            format!(
+                concat!(
+                    r#"<?xml version="1.0"?>"#,
+                    r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+                    r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                    r#" xmlns:x="urn:example:foreign""#,
+                    r#" xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart"{root_extra}>"#,
+                    r#"<c:chart><c:plotArea><c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart>"#,
+                    r#"<c:extLst><c:ext uri="{{00000000-0000-0000-0000-000000000001}}">{payload}</c:ext></c:extLst>"#,
+                    r#"</c:chartSpace>"#,
+                ),
+                root_extra = root_extra,
+                payload = payload,
+            ),
+        );
+        d
+    };
+
+    // Ignorable foreign empty child is removed -> GRAMMAR-REQUIRED-CHILD fires for missing <any>.
+    let removed = validate(&chart_ext(r#" mc:Ignorable="x""#, "<x:empty/>"));
+    assert_eq!(removed.verdict, Verdict::Pass, "{removed:?}");
+    let hits = rule_findings(&removed, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(hits.len(), 1, "{:?}", removed.findings);
+    assert!(hits[0].message.contains("no child elements") && hits[0].message.contains("c:CT_Extension"), "{:?}", hits[0]);
+    assert!(
+        removed
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/charts/chart1.xml contains a non-modelled element in an mc:Ignorable namespace; grammar checks removed its subtree"),
+        "{:?}",
+        removed.coverage_notes
+    );
+
+    // Control without mc:Ignorable -> <any> satisfied, no warning.
+    let without_decl = validate(&chart_ext("", "<x:empty/>"));
+    assert_eq!(without_decl.verdict, Verdict::Pass, "{without_decl:?}");
+    assert!(grammar_findings(&without_decl).is_empty(), "{:?}", without_decl.findings);
+    assert!(!without_decl.coverage_notes.iter().any(|n| n.contains("mc:Ignorable")), "{:?}", without_decl.coverage_notes);
+
+    // Control with Office-understood c15 payload declared mc:Ignorable -> NOT removed, <any> satisfied.
+    let understood_ext = validate(&chart_ext(r#" mc:Ignorable="c15""#, "<c15:datalabelsRange/>"));
+    assert_eq!(understood_ext.verdict, Verdict::Pass, "{understood_ext:?}");
+    assert!(grammar_findings(&understood_ext).is_empty(), "{:?}", understood_ext.findings);
+    assert!(!understood_ext.coverage_notes.iter().any(|n| n.contains("mc:Ignorable")), "{:?}", understood_ext.coverage_notes);
+}
+
+#[test]
+fn grammar_ignorable_protects_w14_elements_from_removal() {
+    // Test 5: root mc:Ignorable="w14" must never remove w14 elements in a WML part;
+    // their presence and children behave identically to a document without mc:Ignorable.
+    let build = |ignorable: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                concat!(
+                    r#"<?xml version="1.0"?>"#,
+                    r#"<w:document xmlns:w="{w}" xmlns:m="{m}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                    r#" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"{ignorable}>"#,
+                    r#"<w:body><w:p><w14:contentPart><m:f/></w14:contentPart></w:p></w:body></w:document>"#,
+                ),
+                w = W_NS,
+                m = M_NS,
+                ignorable = ignorable,
+            ),
+        );
+        d
+    };
+    let with_ign = validate(&build(r#" mc:Ignorable="w14""#));
+    let baseline = validate(&build(""));
+    assert_eq!(with_ign.verdict, Verdict::Pass, "{with_ign:?}");
+    assert_eq!(rule_findings(&with_ign, "GRAMMAR-REQUIRED-CHILD").len(), 2, "{:?}", with_ign.findings);
+    assert_eq!(with_ign.findings, baseline.findings);
+    assert_eq!(with_ign.coverage_notes, baseline.coverage_notes);
+    assert!(!with_ign.coverage_notes.iter().any(|n| n.contains("mc:Ignorable")), "{:?}", with_ign.coverage_notes);
+}
+
+#[test]
+fn grammar_ignorable_preserves_process_content_precedence() {
+    // Test 6: Round-3 shape — mc:Ignorable="x y" + mc:ProcessContent="y:*" in scope
+    // with <x:wrap><m:f/></x:wrap> remains governed by the existing ProcessContent
+    // arm (existing note text, child_set_incomplete withholding unchanged).
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            concat!(
+                r#"<?xml version="1.0"?>"#,
+                r#"<w:document xmlns:w="{w}" xmlns:m="{m}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                r#" xmlns:x="urn:unknown-x" xmlns:y="urn:unknown-y">"#,
+                r#"<w:body><w:p><m:oMath>"#,
+                r#"<m:f mc:Ignorable="x y" mc:ProcessContent="y:*"><x:wrap><m:f/></x:wrap><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f>"#,
+                r#"</m:oMath></w:p></w:body></w:document>"#,
+            ),
+            w = W_NS,
+            m = M_NS,
+        ),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    // Outer m:f missing m:num is withheld via child_set_incomplete, and inner m:f is skipped.
+    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
+    let pc_note = "word/document.xml contains a non-modelled element in mc:ProcessContent scope; grammar checks skipped its subtree and required-child checks on its parent are incomplete";
+    assert!(report.coverage_notes.iter().any(|n| n == pc_note), "{:?}", report.coverage_notes);
+    assert!(!report.coverage_notes.iter().any(|n| n.contains("mc:Ignorable")), "{:?}", report.coverage_notes);
+}
+
+#[test]
+fn grammar_ignorable_scoping_applies_only_to_declaring_subtree() {
+    // Test 7: mc:Ignorable declared on a mid-tree element removes elements inside
+    // its subtree only; a same-namespace element after the declaring element closes
+    // is NOT removed.
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            concat!(
+                r#"<?xml version="1.0"?>"#,
+                r#"<w:document xmlns:w="{w}" xmlns:m="{m}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:scoped">"#,
+                r#"<w:body>"#,
+                r#"<w:p mc:Ignorable="x"><x:inside><m:f/></x:inside></w:p>"#,
+                r#"<w:p><x:outside><m:f/></x:outside></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            w = W_NS,
+            m = M_NS,
+        ),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(hits.len(), 2, "only the m:f outside the declaring subtree should warn: {hits:?}");
+    assert!(hits.iter().all(|f| f.message.contains("w:p[2]")), "warnings must come from w:p[2], not w:p[1]: {hits:?}");
+    assert!(hits.iter().all(|f| !f.message.contains("w:p[1]")), "{hits:?}");
+}
+
+#[test]
+fn grammar_ignorable_nested_and_redeclared_follows_refcount_discipline() {
+    // Test 8: outer declares x, inner redeclares x and adds y. Inside inner, both
+    // x and y are removed; after inner closes, x remains removed (refcount 2 -> 1)
+    // while y is no longer removed (refcount 1 -> 0).
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            concat!(
+                r#"<?xml version="1.0"?>"#,
+                r#"<w:document xmlns:w="{w}" xmlns:m="{m}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                r#" xmlns:x="urn:outer-x" xmlns:y="urn:inner-y" mc:Ignorable="x">"#,
+                r#"<w:body>"#,
+                r#"<w:p mc:Ignorable="x y"><x:in><m:f/></x:in><y:in><m:f/></y:in></w:p>"#,
+                r#"<w:p><x:still><m:f/></x:still><y:after><m:f/></y:after></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            w = W_NS,
+            m = M_NS,
+        ),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(hits.len(), 2, "only y:after/m:f in w:p[2] should warn: {hits:?}");
+    assert!(hits.iter().all(|f| f.message.contains("w:p[2]") && f.message.contains("{urn:inner-y}after")), "{hits:?}");
+}
+
+#[test]
+fn grammar_ignorable_respects_ooxml_ecosystem_uri_boundary() {
+    // Test 9: unmodelled namespaces under http://schemas.microsoft.com/office/ or
+    // http://schemas.openxmlformats.org/ are Word-understood and NOT removed;
+    // lookalike foreign URIs (different host suffix, https://, missing /office/ slash)
+    // ARE removed.
+    let run_uri = |uri: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                concat!(
+                    r#"<?xml version="1.0"?>"#,
+                    r#"<w:document xmlns:w="{w}" xmlns:m="{m}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                    r#" xmlns:ext="{uri}" mc:Ignorable="ext">"#,
+                    r#"<w:body><w:p><ext:elem><m:f/></ext:elem></w:p></w:body></w:document>"#,
+                ),
+                w = W_NS,
+                m = M_NS,
+                uri = uri,
+            ),
+        );
+        validate(&d)
+    };
+
+    for understood_uri in [
+        "http://schemas.microsoft.com/office/word/2010/wordml",
+        "http://schemas.microsoft.com/office/drawing/2099/fabricatedExt",
+        "http://schemas.openxmlformats.org/officeDocument/2006/customXml",
+        "http://schemas.openxmlformats.org/markup-compatibility/2006",
+    ] {
+        let report = run_uri(understood_uri);
+        assert_eq!(report.verdict, Verdict::Pass, "{understood_uri}: {report:?}");
+        assert_eq!(
+            rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").len(),
+            2,
+            "{understood_uri} is in an OOXML authority and must not be removed: {:?}",
+            report.findings
+        );
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("mc:Ignorable")), "{understood_uri}: {:?}", report.coverage_notes);
+    }
+
+    for foreign_uri in [
+        "http://schemas.openxmlformats.org.evil.example/x",
+        "https://schemas.openxmlformats.org/wordprocessingml/2006/main",
+        "http://schemas.microsoft.com.evil.example/office/word/2010/wordml",
+        "https://schemas.microsoft.com/office/word/2010/wordml",
+        "http://schemas.microsoft.com/office2/word/2010/wordml",
+    ] {
+        let report = run_uri(foreign_uri);
+        assert_eq!(report.verdict, Verdict::Pass, "{foreign_uri}: {report:?}");
+        assert!(grammar_findings(&report).is_empty(), "{foreign_uri} is a foreign lookalike URI and must be removed: {:?}", report.findings);
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n == "word/document.xml contains a non-modelled element in an mc:Ignorable namespace; grammar checks removed its subtree"),
+            "{foreign_uri}: {:?}",
+            report.coverage_notes
+        );
+    }
+}
