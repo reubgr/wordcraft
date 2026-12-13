@@ -1357,8 +1357,8 @@ impl FooterWalks {
             rules: "-";
             collections: "field.walked_footers*2";
             scope: "memo lookup and insert keyed by directory start and count, one insert per budget-charged walk";
-            loss: "a refused walk (budget spent), or a cached rejected walk, which is never reused";
-            fallback: "a refused charge reports the footer unanchored so the scan records incomplete coverage; a cached rejection is charged again and, when the charge succeeds, verified afresh under the new footer's upper bound, returning that result";
+            loss: "a refused walk whose cost exceeds the remaining budget (scan marked spent without deducting), or a cached rejected walk, which is never reused";
+            fallback: "a refused charge leaves remaining budget available for smaller charges, marks the scan spent, and reports the footer unanchored; the caller records incomplete coverage only on normal exit if no candidate certifies; a cached rejection is charged again and, when the charge succeeds, verified afresh under the new footer's upper bound, returning that result";
             package_loss: "independent";
         }
 
@@ -1750,8 +1750,8 @@ fn standalone_trailing(bytes: &[u8], footer: usize, limits: crate::Limits, walks
     observation_contract! {
         rules: "-";
         collections: "-";
-        scope: "one whole-slice load of the trailing archive, charged to the scan's shared load allowance";
-        loss: "a trailing comment holding an EOCD signature start other than a lone record declaring the footer's own directory, a directory larger than the entry budget, or an exhausted load allowance";
+        scope: "one whole-slice load of the trailing archive after the caller's entry-budget filter, charged to the scan's shared load allowance; a zero-length comment leaves an empty span after an exact-end footer, so the EOCD-start scan finds nothing and proceeds directly to the load";
+        loss: "a trailing comment holding an EOCD signature start other than a lone record declaring the footer's own directory, or an exhausted shared load allowance";
         fallback: "withhold certification; the caller reports the candidate boundary unresolved";
         package_loss: "independent";
     }
