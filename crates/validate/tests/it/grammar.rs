@@ -1978,6 +1978,43 @@ fn grammar_ignorable_excludes_removed_child_from_ct_extension_any_count() {
     assert_eq!(understood_ext.verdict, Verdict::Pass, "{understood_ext:?}");
     assert!(grammar_findings(&understood_ext).is_empty(), "{:?}", understood_ext.findings);
     assert!(!understood_ext.coverage_notes.iter().any(|n| n.contains("mc:Ignorable")), "{:?}", understood_ext.coverage_notes);
+
+    // Strengthened c15 controls:
+    // (a) Sibling empty c:ext sentinel alongside c15 ext must still fire its own
+    //     GRAMMAR-REQUIRED-CHILD (catches withholding c:extLst/part on c15), while
+    //     c:ext[1] holding c15 does not fire.
+    let mut d_sentinel = Doc::minimal();
+    d_sentinel.add_with_override(
+        "word/charts/chart1.xml",
+        CT_CHART,
+        concat!(
+            r#"<?xml version="1.0"?>"#,
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+            r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+            r#" xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart" mc:Ignorable="c15">"#,
+            r#"<c:chart><c:plotArea><c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart>"#,
+            r#"<c:extLst>"#,
+            r#"<c:ext uri="{00000000-0000-0000-0000-000000000001}"><c15:datalabelsRange/></c:ext>"#,
+            r#"<c:ext uri="{00000000-0000-0000-0000-000000000002}"/>"#,
+            r#"</c:extLst>"#,
+            r#"</c:chartSpace>"#,
+        ),
+    );
+    let sentinel = validate(&d_sentinel);
+    assert_eq!(sentinel.verdict, Verdict::Pass, "{sentinel:?}");
+    let sentinel_hits = rule_findings(&sentinel, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(sentinel_hits.len(), 1, "only the empty sibling c:ext[2] must warn: {:?}", sentinel.findings);
+    assert!(sentinel_hits[0].message.contains("c:ext[2]"), "{:?}", sentinel_hits[0]);
+    assert!(!sentinel.coverage_notes.iter().any(|n| n.contains("mc:Ignorable")), "{:?}", sentinel.coverage_notes);
+
+    // (b) Modelled violation inside c15:datalabelsRange still fires (catches
+    //     suppressing descendants of c15:* in Chart scope).
+    let nested_c15 = validate(&chart_ext(r#" mc:Ignorable="c15""#, "<c15:datalabelsRange><c:ext/></c15:datalabelsRange>"));
+    assert_eq!(nested_c15.verdict, Verdict::Pass, "{nested_c15:?}");
+    let nested_hits = rule_findings(&nested_c15, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(nested_hits.len(), 1, "inner empty c:ext inside c15 must still warn: {:?}", nested_c15.findings);
+    assert!(nested_hits[0].message.contains("datalabelsRange[1]/c:ext[1]"), "{:?}", nested_hits[0]);
+    assert!(!nested_c15.coverage_notes.iter().any(|n| n.contains("mc:Ignorable")), "{:?}", nested_c15.coverage_notes);
 }
 
 #[test]
@@ -2160,4 +2197,327 @@ fn grammar_ignorable_respects_ooxml_ecosystem_uri_boundary() {
             report.coverage_notes
         );
     }
+}
+
+#[test]
+fn grammar_ignorable_protects_intrinsic_xml_namespace_with_and_without_decl() {
+    // Major 1: predeclared xml namespace (http://www.w3.org/XML/1998/namespace) is
+    // protected from mc:Ignorable removal and produces identical reports with and
+    // without an explicit xmlns:xml declaration (XML Namespaces 1.0 §3 invariance).
+    let chart_xml = |explicit_xmlns_xml: &str| {
+        let mut d = Doc::minimal();
+        d.add_with_override(
+            "word/charts/chart1.xml",
+            CT_CHART,
+            format!(
+                concat!(
+                    r#"<?xml version="1.0"?>"#,
+                    r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+                    r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                    r#"{explicit_xmlns_xml} mc:Ignorable="xml">"#,
+                    r#"<c:chart><c:plotArea><c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart>"#,
+                    r#"<c:extLst><c:ext uri="u"><xml:box/></c:ext></c:extLst>"#,
+                    r#"</c:chartSpace>"#,
+                ),
+                explicit_xmlns_xml = explicit_xmlns_xml,
+            ),
+        );
+        validate(&d)
+    };
+
+    let chart_implicit = chart_xml("");
+    let chart_explicit = chart_xml(r#" xmlns:xml="http://www.w3.org/XML/1998/namespace""#);
+    assert_eq!(chart_implicit.verdict, Verdict::Pass, "{chart_implicit:?}");
+    assert_eq!(chart_explicit.verdict, Verdict::Pass, "{chart_explicit:?}");
+    assert_eq!(chart_implicit.findings, chart_explicit.findings);
+    assert_eq!(chart_implicit.coverage_notes, chart_explicit.coverage_notes);
+    assert!(rule_findings(&chart_explicit, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", chart_explicit.findings);
+    assert!(!chart_explicit.coverage_notes.iter().any(|n| n.contains("removed its subtree")), "{:?}", chart_explicit.coverage_notes);
+
+    let doc_xml = |explicit_xmlns_xml: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                concat!(
+                    r#"<?xml version="1.0"?>"#,
+                    r#"<w:document xmlns:w="{w}" xmlns:m="{m}""#,
+                    r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                    r#"{explicit_xmlns_xml} mc:Ignorable="xml">"#,
+                    r#"<w:body><w:p><xml:box><m:f/></xml:box></w:p></w:body></w:document>"#,
+                ),
+                w = W_NS,
+                m = M_NS,
+                explicit_xmlns_xml = explicit_xmlns_xml,
+            ),
+        );
+        validate(&d)
+    };
+
+    let doc_implicit = doc_xml("");
+    let doc_explicit = doc_xml(r#" xmlns:xml="http://www.w3.org/XML/1998/namespace""#);
+    assert_eq!(doc_implicit.verdict, Verdict::Pass, "{doc_implicit:?}");
+    assert_eq!(doc_explicit.verdict, Verdict::Pass, "{doc_explicit:?}");
+    assert_eq!(doc_implicit.findings, doc_explicit.findings);
+    assert_eq!(doc_implicit.coverage_notes, doc_explicit.coverage_notes);
+    assert_eq!(rule_findings(&doc_implicit, "GRAMMAR-REQUIRED-CHILD").len(), 2, "{:?}", doc_implicit.findings);
+    assert_eq!(rule_findings(&doc_explicit, "GRAMMAR-REQUIRED-CHILD").len(), 2, "{:?}", doc_explicit.findings);
+    assert!(!doc_explicit.coverage_notes.iter().any(|n| n.contains("removed its subtree")), "{:?}", doc_explicit.coverage_notes);
+}
+
+#[test]
+fn grammar_ignorable_tokenizes_strictly_on_xml_whitespace() {
+    // Major 2A: non-XML Unicode whitespace (U+00A0 NBSP, U+2003 EM SPACE) is NOT a
+    // delimiter in mc:Ignorable; "x\u{00A0}y" is one non-NCName token and strips nothing.
+    let chart_nbsp = |ignorable_val: &str| {
+        let mut d = Doc::minimal();
+        d.add_with_override(
+            "word/charts/chart1.xml",
+            CT_CHART,
+            format!(
+                concat!(
+                    r#"<?xml version="1.0"?>"#,
+                    r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+                    r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                    r#" xmlns:x="urn:x" xmlns:y="urn:y" mc:Ignorable="{ignorable_val}">"#,
+                    r#"<c:chart><c:plotArea><c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart>"#,
+                    r#"<c:extLst><c:ext uri="u"><x:box/></c:ext></c:extLst>"#,
+                    r#"</c:chartSpace>"#,
+                ),
+                ignorable_val = ignorable_val,
+            ),
+        );
+        validate(&d)
+    };
+
+    for (label, val) in [("charref NBSP", "x&#xA0;y"), ("literal NBSP", "x\u{00A0}y"), ("literal EM SPACE", "x\u{2003}y")] {
+        let report = chart_nbsp(val);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{label}: {:?}", report.findings);
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("removed its subtree")), "{label}: {:?}", report.coverage_notes);
+    }
+
+    let doc_nbsp = |ignorable_val: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                concat!(
+                    r#"<?xml version="1.0"?>"#,
+                    r#"<w:document xmlns:w="{w}" xmlns:m="{m}""#,
+                    r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                    r#" xmlns:x="urn:x" xmlns:y="urn:y" mc:Ignorable="{ignorable_val}">"#,
+                    r#"<w:body><w:p><x:box><m:f/></x:box><y:box><m:f/></y:box></w:p></w:body></w:document>"#,
+                ),
+                w = W_NS,
+                m = M_NS,
+                ignorable_val = ignorable_val,
+            ),
+        );
+        validate(&d)
+    };
+
+    for (label, val) in [("charref NBSP", "x&#xA0;y"), ("literal NBSP", "x\u{00A0}y")] {
+        let report = doc_nbsp(val);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert_eq!(
+            rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").len(),
+            4,
+            "{label}: inner m:f warnings inside x:box and y:box must still fire: {:?}",
+            report.findings
+        );
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("removed its subtree")), "{label}: {:?}", report.coverage_notes);
+    }
+}
+
+#[test]
+fn grammar_ignorable_rejects_xml_illegal_and_unreadable_values() {
+    // Major 2B: XML-1.0-illegal or unreadable mc:Ignorable values contribute zero URIs
+    // and never strip subtrees or emit a removal note.
+    let mut d_ext_dtd = Doc::minimal();
+    d_ext_dtd.add_with_override(
+        "word/charts/chart1.xml",
+        CT_CHART,
+        concat!(
+            r#"<?xml version="1.0"?>"#,
+            r#"<!DOCTYPE c:chartSpace SYSTEM "ext.dtd">"#,
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+            r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+            r#" xmlns:x="urn:x" mc:Ignorable="x <">"#,
+            r#"<c:chart><c:plotArea><c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart>"#,
+            r#"<c:extLst><c:ext uri="u"><x:box/></c:ext></c:extLst>"#,
+            r#"</c:chartSpace>"#,
+        ),
+    );
+    let ext_dtd_report = validate(&d_ext_dtd);
+    assert!(
+        rule_findings(&ext_dtd_report, "GRAMMAR-REQUIRED-CHILD").is_empty(),
+        "illegal mc:Ignorable with external DOCTYPE must not strip x:box: {:?}",
+        ext_dtd_report.findings
+    );
+    assert!(!ext_dtd_report.coverage_notes.iter().any(|n| n.contains("removed its subtree")), "{:?}", ext_dtd_report.coverage_notes);
+
+    for (label, val) in [("illegal VT charref", "x&#xB;y"), ("illegal NUL charref", "x &#0;"), ("uppercase hex charref", "x&#X20;y")] {
+        let mut d = Doc::minimal();
+        d.add_with_override(
+            "word/charts/chart1.xml",
+            CT_CHART,
+            format!(
+                concat!(
+                    r#"<?xml version="1.0"?>"#,
+                    r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+                    r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                    r#" xmlns:x="urn:x" xmlns:y="urn:y" mc:Ignorable="{val}">"#,
+                    r#"<c:chart><c:plotArea><c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart>"#,
+                    r#"<c:extLst><c:ext uri="u"><x:box/></c:ext></c:extLst>"#,
+                    r#"</c:chartSpace>"#,
+                ),
+                val = val,
+            ),
+        );
+        let report = validate(&d);
+        assert!(
+            rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(),
+            "{label}: illegal mc:Ignorable must not strip x:box: {:?}",
+            report.findings
+        );
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("removed its subtree")), "{label}: {:?}", report.coverage_notes);
+    }
+
+    // Positive control: legal plain-text internal-subset entity expansion in mc:Ignorable
+    // still strips foreign subtrees.
+    let mut d_entity = Doc::minimal();
+    d_entity.set(
+        "word/document.xml",
+        format!(
+            concat!(
+                r#"<?xml version="1.0"?>"#,
+                r#"<!DOCTYPE w:document [<!ENTITY p "x">]>"#,
+                r#"<w:document xmlns:w="{w}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                r#" xmlns:x="urn:foreign" mc:Ignorable="&p;">"#,
+                r#"<w:body><w:p><x:ignored><w:r><w:p/></w:r></x:ignored></w:p></w:body></w:document>"#,
+            ),
+            w = W_NS,
+        ),
+    );
+    let entity_report = validate(&d_entity);
+    assert!(
+        rule_findings(&entity_report, "GRAMMAR-CHILD-NOT-ALLOWED").is_empty(),
+        "legal plain-text entity mc:Ignorable must still strip foreign subtree: {:?}",
+        entity_report.findings
+    );
+    assert!(
+        entity_report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/document.xml contains a non-modelled element in an mc:Ignorable namespace; grammar checks removed its subtree"),
+        "{:?}",
+        entity_report.coverage_notes
+    );
+}
+
+#[test]
+fn grammar_ignorable_empty_element_own_ignorable_removes_self() {
+    // Minor 1(i): Event::Empty carrying its own xmlns + mc:Ignorable removes itself
+    // without leaking into siblings, leaving c:ext with no children.
+    let mut d = Doc::minimal();
+    d.add_with_override(
+        "word/charts/chart1.xml",
+        CT_CHART,
+        concat!(
+            r#"<?xml version="1.0"?>"#,
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+            r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+            r#"<c:chart><c:plotArea><c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart>"#,
+            r#"<c:extLst><c:ext uri="{00000000-0000-0000-0000-000000000001}"><x:empty xmlns:x="urn:example:foreign" mc:Ignorable="x"/></c:ext></c:extLst>"#,
+            r#"</c:chartSpace>"#,
+        ),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(hits.len(), 1, "{:?}", report.findings);
+    assert!(hits[0].message.contains("no child elements") && hits[0].message.contains("c:CT_Extension"), "{:?}", hits[0]);
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/charts/chart1.xml contains a non-modelled element in an mc:Ignorable namespace; grammar checks removed its subtree"),
+        "{:?}",
+        report.coverage_notes
+    );
+}
+
+#[test]
+fn grammar_ignorable_self_scoped_start_removes_self_and_descendants() {
+    // Minor 1(ii): Event::Start carrying its own mc:Ignorable removes itself and
+    // suppresses modelled descendant warnings (both with root xmlns:x and own xmlns:x).
+    for (label, root_x, elem_x) in [("root xmlns:x", r#" xmlns:x="urn:example:self""#, ""), ("own xmlns:x", "", r#" xmlns:x="urn:example:self""#)] {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                concat!(
+                    r#"<?xml version="1.0"?>"#,
+                    r#"<w:document xmlns:w="{w}" xmlns:m="{m}""#,
+                    r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"{root_x}>"#,
+                    r#"<w:body><w:p><x:self{elem_x} mc:Ignorable="x"><m:f/></x:self></w:p></w:body></w:document>"#,
+                ),
+                w = W_NS,
+                m = M_NS,
+                root_x = root_x,
+                elem_x = elem_x,
+            ),
+        );
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(grammar_findings(&report).is_empty(), "{label}: {:?}", report.findings);
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n == "word/document.xml contains a non-modelled element in an mc:Ignorable namespace; grammar checks removed its subtree"),
+            "{label}: {:?}",
+            report.coverage_notes
+        );
+    }
+}
+
+#[test]
+fn grammar_ignorable_preserves_exact_sibling_ordinals() {
+    // Minor 1(iii): removing a foreign mc:Ignorable element between two modelled
+    // siblings leaves the later sibling with exact path ordinal m:f[2] (neither
+    // shifted to m:f[3] nor degraded to lower-bound m:f[>=2]).
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            concat!(
+                r#"<?xml version="1.0"?>"#,
+                r#"<w:document xmlns:w="{w}" xmlns:m="{m}""#,
+                r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                r#" xmlns:x="urn:example:foreign" mc:Ignorable="x">"#,
+                r#"<w:body><w:p><m:f/><x:removed/><m:f/></w:p></w:body></w:document>"#,
+            ),
+            w = W_NS,
+            m = M_NS,
+        ),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(hits.len(), 4, "{hits:?}");
+    let first_hits: Vec<_> = hits.iter().filter(|f| f.message.contains("w:p[1]/m:f[1]")).collect();
+    let second_hits: Vec<_> = hits.iter().filter(|f| f.message.contains("w:p[1]/m:f[2]")).collect();
+    assert_eq!(first_hits.len(), 2, "expected 2 warnings on m:f[1]: {hits:?}");
+    assert_eq!(second_hits.len(), 2, "expected 2 warnings on exact m:f[2]: {hits:?}");
+    assert!(hits.iter().all(|f| !f.message.contains("m:f[3]") && !f.message.contains("m:f[>=")), "{hits:?}");
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/document.xml contains a non-modelled element in an mc:Ignorable namespace; grammar checks removed its subtree"),
+        "{:?}",
+        report.coverage_notes
+    );
 }
