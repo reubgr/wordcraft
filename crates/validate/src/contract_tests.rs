@@ -460,109 +460,251 @@ fn withheld_seal_closed_shape_rejects_named_mutations() {
     let orig_authority = fs::read_to_string(&authority_path).unwrap();
     let orig_seal = fs::read_to_string(&seal_path).unwrap();
 
-    // Mutations of the seal file itself (critic AC-4 classes m1, m2, m6-m11, m13).
-    let seal_mutations: Vec<(&str, String)> = vec![
+    // Positive control: the canonical seal fixture and valid non-compound spacing pass.
+    fs::write(&seal_path, WITHHELD_SEAL_CANONICAL).unwrap();
+    audit_crate_boundary(&tmp.root).expect("canonical Withheld seal fixture must pass the audit");
+    let spaced_generics_seal = replace_once(WITHHELD_SEAL_CANONICAL, "Withheld<'scope>", "Withheld< 'scope >", "spaced generic positive control");
+    let tight_or_not_seal = replace_once(&spaced_generics_seal, "!deduplicate || !self", "!deduplicate||!self", "tight ||! positive control");
+    fs::write(&seal_path, &tight_or_not_seal).unwrap();
+    audit_crate_boundary(&tmp.root).expect("valid non-compound punctuation spacing in the seal file must pass");
+    fs::write(&seal_path, &orig_seal).unwrap();
+
+    // Run all negative mutation cases against the checked-in source.
+    assert_withheld_seal_mutations_fail(&tmp.root);
+
+    // Positive control (Finding 4 & 5): raw-identifier spellings of ordinary identifiers in both
+    // `withheld_seal.rs` and the `authority.rs` seal links must pass the audit, AND the negative
+    // mutation suite must still apply and reject every case when the checked-in source uses them.
+    let raw_seal = replace_once(
+        &replace_once(
+            &replace_once(
+                &replace_once(WITHHELD_SEAL_CANONICAL, "pub struct Withheld<'scope>", "pub struct r#Withheld<'scope>", "raw Withheld decl"),
+                "fn issue_withheld",
+                "fn r#issue_withheld",
+                "raw issue_withheld fn",
+            ),
+            "-> Withheld<'scope>",
+            "-> r#Withheld<'scope>",
+            "raw Withheld ret",
+        ),
+        "Withheld(self._brand)",
+        "r#Withheld(self._brand)",
+        "raw Withheld ctor",
+    );
+    let raw_authority = replace_authority_use_link(
+        &replace_authority_mod_link(&orig_authority, "mod r#withheld_seal;", "raw mod link"),
+        "pub use r#withheld_seal::r#Withheld;",
+        "raw use link",
+    );
+    fs::write(&seal_path, &raw_seal).unwrap();
+    fs::write(&authority_path, &raw_authority).unwrap();
+    audit_crate_boundary(&tmp.root).expect("raw-identifier spellings of ordinary seal identifiers must pass the Withheld seal audit");
+    assert_withheld_seal_mutations_fail(&tmp.root);
+
+    fs::write(&seal_path, &orig_seal).unwrap();
+    fs::write(&authority_path, &orig_authority).unwrap();
+    audit_crate_boundary(&tmp.root).expect("restored temporary copy must pass the Withheld seal audit");
+}
+
+fn replace_once(base: &str, needle: &str, replacement: &str, label: &str) -> String {
+    assert!(base.contains(needle), "mutation `{label}` target `{needle}` not found in fixture");
+    let mutated = base.replacen(needle, replacement, 1);
+    assert_ne!(mutated, base, "mutation `{label}` must change its input");
+    mutated
+}
+
+fn replace_authority_mod_link(src: &str, replacement: &str, label: &str) -> String {
+    let tokens = parse_tokens(src, "authority.rs");
+    let rep_tokens = parse_tokens(replacement, label);
+    let mut out = Vec::with_capacity(tokens.len() + rep_tokens.len());
+    let mut matches = 0usize;
+    let mut i = 0;
+    while i < tokens.len() {
+        if is_keyword(&tokens, i, "mod")
+            && is_ident(&tokens, i + 1, "withheld_seal")
+            && matches!(tokens.get(i + 2), Some(TokenTree::Punct(p)) if p.as_char() == ';')
+        {
+            matches += 1;
+            out.extend(rep_tokens.iter().cloned());
+            i += 3;
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    assert_eq!(matches, 1, "mutation `{label}` must match exactly one `mod withheld_seal;` link in authority.rs");
+    let mutated = out.into_iter().collect::<TokenStream>().to_string();
+    assert_ne!(mutated, src, "mutation `{label}` must change authority.rs");
+    mutated
+}
+
+fn replace_authority_use_link(src: &str, replacement: &str, label: &str) -> String {
+    let tokens = parse_tokens(src, "authority.rs");
+    let rep_tokens = parse_tokens(replacement, label);
+    let mut out = Vec::with_capacity(tokens.len() + rep_tokens.len());
+    let mut matches = 0usize;
+    let mut i = 0;
+    while i < tokens.len() {
+        if is_keyword(&tokens, i, "pub")
+            && is_keyword(&tokens, i + 1, "use")
+            && is_ident(&tokens, i + 2, "withheld_seal")
+            && is_path_colon_colon(&tokens, i + 3)
+            && is_ident(&tokens, i + 5, "Withheld")
+            && matches!(tokens.get(i + 6), Some(TokenTree::Punct(p)) if p.as_char() == ';')
+        {
+            matches += 1;
+            out.extend(rep_tokens.iter().cloned());
+            i += 7;
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    assert_eq!(matches, 1, "mutation `{label}` must match exactly one `pub use withheld_seal::Withheld;` link in authority.rs");
+    let mutated = out.into_iter().collect::<TokenStream>().to_string();
+    assert_ne!(mutated, src, "mutation `{label}` must change authority.rs");
+    mutated
+}
+
+fn build_seal_mutations() -> Vec<(&'static str, String)> {
+    let base = WITHHELD_SEAL_CANONICAL;
+    vec![
         // m1: visibility on the tuple field (plain and spaced-parenthesized spellings).
-        ("m1a pub tuple field", orig_seal.replacen("(InvariantBrand<'scope>);", "(pub InvariantBrand<'scope>);", 1)),
-        ("m1b pub(super) tuple field", orig_seal.replacen("(InvariantBrand<'scope>);", "(pub ( super ) InvariantBrand<'scope>);", 1)),
+        ("m1a pub tuple field", replace_once(base, "(InvariantBrand<'scope>);", "(pub InvariantBrand<'scope>);", "m1a")),
+        ("m1b pub(super) tuple field", replace_once(base, "(InvariantBrand<'scope>);", "(pub ( super ) InvariantBrand<'scope>);", "m1b")),
         // m2: wrong field type.
-        ("m2a PhantomData field", orig_seal.replacen("(InvariantBrand<'scope>);", "(PhantomData<InvariantBrand<'scope>>);", 1)),
-        ("m2b unit field", orig_seal.replacen("(InvariantBrand<'scope>);", "();", 1)),
+        ("m2a PhantomData field", replace_once(base, "(InvariantBrand<'scope>);", "(PhantomData<InvariantBrand<'scope>>);", "m2a")),
+        ("m2b unit field", replace_once(base, "(InvariantBrand<'scope>);", "();", "m2b")),
         // m6: nested module / macro_rules! inside the seal file.
-        ("m6a nested mod", format!("{orig_seal}\nmod nested {{}}\n")),
-        ("m6b macro_rules", format!("{orig_seal}\nmacro_rules! forge {{ () => {{}}; }}\n")),
+        ("m6a nested mod", format!("{base}\nmod nested {{}}\n")),
+        ("m6b macro_rules", format!("{base}\nmacro_rules! forge {{ () => {{}}; }}\n")),
         // m7: extra fn / impl inside the seal file.
-        ("m7a extra fn", format!("{orig_seal}\nfn silent_withheld() {{}}\n")),
-        ("m7b extra impl", format!("{orig_seal}\nimpl<'scope> Withheld<'scope> {{}}\n")),
+        ("m7a extra fn", format!("{base}\nfn silent_withheld() {{}}\n")),
+        ("m7b extra impl", format!("{base}\nimpl<'scope> Withheld<'scope> {{}}\n")),
         // m8: visibility, signature, or accounting tampering on `issue_withheld`.
-        ("m8a pub issue_withheld", orig_seal.replacen("pub(super) fn issue_withheld", "pub fn issue_withheld", 1)),
-        ("m8b signature change", orig_seal.replacen("message: String", "message: &str", 1)),
-        ("m8c set_incomplete removed", orig_seal.replacen("        self.acc.set_incomplete();\n", "", 1)),
-        ("m8d note call removed", orig_seal.replacen("self.acc.note(message);", "self.acc.set_incomplete();", 1)),
-        // m9: unauthorized attributes inside the seal file.
-        ("m9a allow attribute", orig_seal.replacen("#[must_use]", "#[allow(dead_code)]\n#[must_use]", 1)),
-        ("m9b cfg attribute", orig_seal.replacen("#[must_use]", "#[cfg(any())]\n#[must_use]", 1)),
+        ("m8a pub issue_withheld", replace_once(base, "pub(super) fn issue_withheld", "pub fn issue_withheld", "m8a")),
+        ("m8b signature change", replace_once(base, "message: String", "message: &str", "m8b")),
+        ("m8c set_incomplete removed", replace_once(base, "        self.acc.set_incomplete();\n", "", "m8c")),
+        ("m8d note call removed", replace_once(base, "self.acc.note(message);", "self.acc.set_incomplete();", "m8d")),
+        // m9: unauthorized attributes inside the seal file (including non-comment `doc` forms).
+        ("m9a allow attribute", replace_once(base, "#[must_use]", "#[allow(dead_code)]\n#[must_use]", "m9a")),
+        ("m9b cfg attribute", replace_once(base, "#[must_use]", "#[cfg(any())]\n#[must_use]", "m9b")),
+        ("m9d doc(hidden) above child struct", replace_once(base, "#[must_use]", "#[doc(hidden)]\n#[must_use]", "m9d")),
+        ("m9f doc = stringify!(Self) above child must_use", replace_once(base, "#[must_use]", "#[doc = stringify!(Self)]\n#[must_use]", "m9f")),
         // m10: use rename / glob / extra use.
-        ("m10a renamed import", orig_seal.replacen("use super::{CheckCtx, InvariantBrand};", "use super::{Forger as CheckCtx, InvariantBrand};", 1)),
-        ("m10b glob import", orig_seal.replacen("use super::{CheckCtx, InvariantBrand};", "use super::*;", 1)),
+        (
+            "m10a renamed import",
+            replace_once(base, "use super::{CheckCtx, InvariantBrand};", "use super::{Forger as CheckCtx, InvariantBrand};", "m10a"),
+        ),
+        ("m10b glob import", replace_once(base, "use super::{CheckCtx, InvariantBrand};", "use super::*;", "m10b")),
         (
             "m10c extra use",
-            orig_seal.replacen("use super::{CheckCtx, InvariantBrand};\n", "use super::{CheckCtx, InvariantBrand};\nuse super::SealedPackage;\n", 1),
+            replace_once(
+                base,
+                "use super::{CheckCtx, InvariantBrand};\n",
+                "use super::{CheckCtx, InvariantBrand};\nuse super::SealedPackage;\n",
+                "m10c",
+            ),
         ),
         // m11: alternative constructor spellings inside `issue_withheld`.
-        ("m11a turbofish ctor", orig_seal.replacen("        Withheld(self._brand)\n", "        Withheld::<'scope>(self._brand)\n", 1)),
-        ("m11b parenthesized ctor", orig_seal.replacen("        Withheld(self._brand)\n", "        (Withheld)(self._brand)\n", 1)),
-        ("m11c value-path ctor", orig_seal.replacen("        Withheld(self._brand)\n", "        let f = Withheld;\n        f(self._brand)\n", 1)),
+        ("m11a turbofish ctor", replace_once(base, "        Withheld(self._brand)\n", "        Withheld::<'scope>(self._brand)\n", "m11a")),
+        ("m11b parenthesized ctor", replace_once(base, "        Withheld(self._brand)\n", "        (Withheld)(self._brand)\n", "m11b")),
+        (
+            "m11c value-path ctor",
+            replace_once(base, "        Withheld(self._brand)\n", "        let f = Withheld;\n        f(self._brand)\n", "m11c"),
+        ),
         (
             "m11d struct-literal return",
-            orig_seal.replacen("        Withheld(self._brand)\n", "        return Withheld::<'scope> { 0: self._brand };\n", 1),
+            replace_once(base, "        Withheld(self._brand)\n", "        return Withheld::<'scope> { 0: self._brand };\n", "m11d"),
         ),
         // m13: ZIP-quarantine violations inside the seal file.
-        ("m13a raw signature", format!("{orig_seal}\nconst SIG: &[u8] = b\"PK\\x03\\x04\";\n")),
-        ("m13b forbidden ident", format!("{orig_seal}\nfn z(_e: SealedEntry) {{}}\n")),
-        ("m13c zip import", format!("{orig_seal}\nuse zip::ZipArchive;\n")),
-    ];
-    for (label, mutated) in &seal_mutations {
-        assert_ne!(*mutated, orig_seal, "mutation {label} must change the seal file");
-        fs::write(&seal_path, mutated).unwrap();
-        let err = audit_crate_boundary(&tmp.root).expect_err(&format!("mutation {label} must fail the Withheld seal audit"));
+        ("m13a raw signature", format!("{base}\nconst SIG: &[u8] = b\"PK\\x03\\x04\";\n")),
+        ("m13b forbidden ident", format!("{base}\nfn z(_e: SealedEntry) {{}}\n")),
+        ("m13c zip import", format!("{base}\nuse zip::ZipArchive;\n")),
+        // Lexical fidelity (Finding 5): raw keyword spelling and split compound operator.
+        ("f5a raw keyword r#if", replace_once(base, "if !deduplicate", "r#if !deduplicate", "f5a")),
+        ("f5b split || operator", replace_once(base, "||", "| |", "f5b")),
+    ]
+}
+
+fn build_authority_mutations(orig_authority: &str) -> Vec<(&'static str, String)> {
+    vec![
+        // m3: extra `Withheld` type declarations, including balanced and unbalanced `<` traps.
+        ("m3a struct decl", format!("{orig_authority}\nstruct Withheld;\n")),
+        ("m3b decl after truncation trap", format!("{orig_authority}\n#[cfg(test)] const TRUNC: bool = 1 < 2;\nstruct Withheld;\n")),
+        ("m3c type alias decl", format!("{orig_authority}\ntype Withheld = ();\n")),
+        (
+            "m3d decl after balanced comparison trap",
+            format!("{orig_authority}\n#[cfg(test)] const _: bool = 1 < 2;\nstruct Withheld;\nconst _: bool = 2 > 1;\n"),
+        ),
+        // m4: non-private or inline seal module link.
+        ("m4a pub mod", replace_authority_mod_link(orig_authority, "pub mod withheld_seal;", "m4a")),
+        ("m4b pub(crate) mod", replace_authority_mod_link(orig_authority, "pub(crate) mod withheld_seal;", "m4b")),
+        ("m4c inline mod", replace_authority_mod_link(orig_authority, "mod withheld_seal {}", "m4c")),
+        // m5: seal detachment (re-export removed, narrowed, or cfg-disabled).
+        ("m5a re-export removed", replace_authority_use_link(orig_authority, "", "m5a")),
+        ("m5b re-export narrowed", replace_authority_use_link(orig_authority, "pub(crate) use withheld_seal::Withheld;", "m5b")),
+        (
+            "m5c cfg-disabled re-export paired with pub(crate)",
+            replace_authority_use_link(
+                orig_authority,
+                "#[cfg(any())]\npub use withheld_seal::Withheld;\npub(crate) use withheld_seal::Withheld;",
+                "m5c",
+            ),
+        ),
+        ("m5d cfg(test) re-export", replace_authority_use_link(orig_authority, "#[cfg(test)]\npub use withheld_seal::Withheld;", "m5d")),
+        // m9: unauthorized attributes on the seal module link or re-export.
+        ("m9c attr on mod link", replace_authority_mod_link(orig_authority, "#[allow(dead_code)]\nmod withheld_seal;", "m9c")),
+        ("m9e doc(hidden) on mod link", replace_authority_mod_link(orig_authority, "#[doc(hidden)]\nmod withheld_seal;", "m9e")),
+        ("m9g doc(hidden) on re-export", replace_authority_use_link(orig_authority, "#[doc(hidden)]\npub use withheld_seal::Withheld;", "m9g")),
+        // m12 (authority half): extra module declarations, including hidden behind `<` traps and
+        // non-exempt `#[cfg(test)]` modules.
+        ("m12a second mod decl", format!("{orig_authority}\nmod other;\n")),
+        (
+            "m12c mod decl after balanced comparison trap",
+            format!("{orig_authority}\n#[cfg(test)] const _: bool = 1 < 2;\nmod other {{}}\nconst _: bool = 2 > 1;\n"),
+        ),
+        ("m12d mod decl after unbalanced comparison trap", format!("{orig_authority}\n#[cfg(test)] const _: bool = 1 < 2;\nmod other;\n")),
+        ("m12e cfg(test) non-exempt mod", format!("{orig_authority}\n#[cfg(test)]\nmod other {{}}\n")),
+        // Lexical fidelity (Finding 5): split `::` in parent re-export path.
+        ("f5c split path :: in re-export", replace_authority_use_link(orig_authority, "pub use withheld_seal: :Withheld;", "f5c")),
+    ]
+}
+
+fn assert_withheld_seal_mutations_fail(tmp_root: &Path) {
+    let authority_path = tmp_root.join("src/package/authority.rs");
+    let seal_path = tmp_root.join("src/package/authority/withheld_seal.rs");
+    let orig_authority = fs::read_to_string(&authority_path).unwrap();
+    let orig_seal = fs::read_to_string(&seal_path).unwrap();
+
+    for (label, mutated) in build_seal_mutations() {
+        assert_ne!(mutated, WITHHELD_SEAL_CANONICAL, "mutation {label} must change the canonical seal fixture");
+        fs::write(&seal_path, &mutated).unwrap();
+        let err = audit_crate_boundary(tmp_root).expect_err(&format!("mutation {label} must fail the Withheld seal audit"));
         assert!(err.contains("Withheld") || err.contains("withheld_seal"), "mutation {label}: error must name the seal, got: {err}");
         fs::write(&seal_path, &orig_seal).unwrap();
     }
 
-    // Mutations of the seal link in `authority.rs` (critic AC-4 classes m3, m4, m5, m9, m12).
-    let authority_mutations: Vec<(&str, String)> = vec![
-        // m3: extra `Withheld` type declarations, including one placed after a
-        // `#[cfg(test)] const ... = 1 < 2;` truncation trap for stripped-token scans.
-        ("m3a struct decl", format!("{orig_authority}\nstruct Withheld;\n")),
-        ("m3b decl after truncation trap", format!("{orig_authority}\n#[cfg(test)] const TRUNC: bool = 1 < 2;\nstruct Withheld;\n")),
-        ("m3c type alias decl", format!("{orig_authority}\ntype Withheld = ();\n")),
-        // m4: non-private or inline seal module link.
-        ("m4a pub mod", orig_authority.replacen("mod withheld_seal;", "pub mod withheld_seal;", 1)),
-        ("m4b pub(crate) mod", orig_authority.replacen("mod withheld_seal;", "pub(crate) mod withheld_seal;", 1)),
-        ("m4c inline mod", orig_authority.replacen("mod withheld_seal;", "mod withheld_seal {}", 1)),
-        // m5: seal detachment (re-export removed or narrowed).
-        ("m5a re-export removed", orig_authority.replacen("pub use withheld_seal::Withheld;\n", "", 1)),
-        ("m5b re-export narrowed", orig_authority.replacen("pub use withheld_seal::Withheld;", "pub(crate) use withheld_seal::Withheld;", 1)),
-        // m9: attribute on the seal module link.
-        ("m9c attr on mod link", orig_authority.replacen("mod withheld_seal;", "#[allow(dead_code)]\nmod withheld_seal;", 1)),
-        // m12 (authority half): a second production module declaration.
-        ("m12a second mod decl", format!("{orig_authority}\nmod other;\n")),
-    ];
-    for (label, mutated) in &authority_mutations {
-        assert_ne!(*mutated, orig_authority, "mutation {label} must change authority.rs");
-        fs::write(&authority_path, mutated).unwrap();
-        let err = audit_crate_boundary(&tmp.root).expect_err(&format!("mutation {label} must fail the Withheld seal audit"));
+    for (label, mutated) in build_authority_mutations(&orig_authority) {
+        assert_ne!(mutated, orig_authority, "mutation {label} must change authority.rs");
+        fs::write(&authority_path, &mutated).unwrap();
+        let err = audit_crate_boundary(tmp_root).expect_err(&format!("mutation {label} must fail the Withheld seal audit"));
         assert!(err.contains("Withheld") || err.contains("withheld_seal"), "mutation {label}: error must name the seal, got: {err}");
         fs::write(&authority_path, &orig_authority).unwrap();
     }
 
     // m12 (file half): an extra file under `src/package/`.
-    let other_path = tmp.root.join("src/package/other.rs");
+    let other_path = tmp_root.join("src/package/other.rs");
     fs::write(&other_path, "pub fn other() {}\n").unwrap();
-    let err = audit_crate_boundary(&tmp.root).expect_err("mutation m12b extra package file must fail the Withheld seal audit");
+    let err = audit_crate_boundary(tmp_root).expect_err("mutation m12b extra package file must fail the Withheld seal audit");
     assert!(err.contains("Withheld") || err.contains("withheld_seal"), "mutation m12b: error must name the seal, got: {err}");
     fs::remove_file(&other_path).unwrap();
 
     // m14: the seal file is missing.
     fs::remove_file(&seal_path).unwrap();
-    let err = audit_crate_boundary(&tmp.root).expect_err("mutation m14 missing seal file must fail the Withheld seal audit");
+    let err = audit_crate_boundary(tmp_root).expect_err("mutation m14 missing seal file must fail the Withheld seal audit");
     assert!(err.contains("Withheld") || err.contains("withheld_seal"), "mutation m14: error must name the seal, got: {err}");
     fs::write(&seal_path, &orig_seal).unwrap();
-
-    // Positive control: raw-identifier spellings of the seal's own names pass (identifiers are
-    // compared normalized); the `authority.rs` link keeps its plain spelling.
-    let raw_seal = orig_seal
-        .replacen("pub struct Withheld<'scope>", "pub struct r#Withheld<'scope>", 1)
-        .replacen("fn issue_withheld", "fn r#issue_withheld", 1)
-        .replacen("-> Withheld<'scope>", "-> r#Withheld<'scope>", 1)
-        .replacen("Withheld(self._brand)", "r#Withheld(self._brand)", 1);
-    assert_ne!(raw_seal, orig_seal);
-    fs::write(&seal_path, &raw_seal).unwrap();
-    audit_crate_boundary(&tmp.root).expect("raw-identifier spellings in the seal file must pass the Withheld seal audit");
-    fs::write(&seal_path, &orig_seal).unwrap();
-
-    audit_crate_boundary(&tmp.root).expect("restored temporary copy must pass the Withheld seal audit");
 }
 
 #[test]
@@ -815,7 +957,8 @@ fn audit_root_use_group(inner: &[TokenTree], out: &mut TokenAudit) {
 fn is_path_colon_colon(tokens: &[TokenTree], start: usize) -> bool {
     matches!(
         (tokens.get(start), tokens.get(start + 1)),
-        (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2))) if p1.as_char() == ':' && p2.as_char() == ':'
+        (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2)))
+            if p1.as_char() == ':' && p1.spacing() == proc_macro2::Spacing::Joint && p2.as_char() == ':'
     )
 }
 
@@ -996,20 +1139,9 @@ fn is_mod_body(tokens: &[TokenTree], brace_idx: usize) -> bool {
 /// Audit the `pub` / `pub(...)` surface of `src/package/authority.rs` directly from its tokenized
 /// production stream. Module visibility and type privacy are the capability boundary; this check
 /// verifies that private internals stay private and `SealedPackage` exposes zero `pub` fields.
-/// The `Withheld` choke point is sealed by `rustc` field privacy inside the `withheld_seal`
-/// child module and is audited separately (`check_withheld_seal`, `check_authority_seal_link`).
+/// Module declarations and the `Withheld` seal link are audited on the raw (unstripped) token
+/// stream by `check_authority_seal_link`, and the child seal file by `check_withheld_seal`.
 fn check_authority_pub_surface(prod: &[TokenTree]) -> Result<(), String> {
-    // The only production module `authority.rs` may declare is the `Withheld` seal link
-    // (`mod withheld_seal;`), whose exact form is pinned on raw tokens by
-    // `check_authority_seal_link`; `#[cfg(test)]` modules are stripped before this scan.
-    let mut mod_names = Vec::new();
-    collect_mod_decl_names(prod, &mut mod_names);
-    if mod_names != ["withheld_seal"] {
-        return Err(format!(
-            "package/authority.rs must declare exactly one production module (`mod withheld_seal;`, the Withheld seal link), found module declarations {mod_names:?}"
-        ));
-    }
-
     let forbidden_pub_types = ["RawZip", "SealedEntry", "RecordMeta", "RawDirectory", "RawDirectoryView", "UnconditionalArchiveFatalProof"];
     let forbidden_pub_fns =
         ["open", "seal", "part_bytes", "part_decoded", "part_decode_error", "complete_records_sorted", "raw_directory_view", "set_incomplete"];
@@ -1140,7 +1272,7 @@ fn check_withheld_seal(tokens: &[TokenTree]) -> Result<(), String> {
         return Err(format!("withheld_seal.rs violates the Withheld seal quarantine: forbidden authority tokens {extra_forbidden:?}"));
     }
 
-    let stripped = strip_doc_attrs(tokens);
+    let stripped = strip_doc_comment_attrs(tokens)?;
     let withheld_idents = count_ident_recursive(&stripped, "Withheld");
     if withheld_idents != 3 {
         return Err(format!(
@@ -1160,12 +1292,16 @@ fn check_withheld_seal(tokens: &[TokenTree]) -> Result<(), String> {
     Ok(())
 }
 
-/// Pin the exact seal link in `src/package/authority.rs` on RAW (unstripped) tokens, so a
-/// `#[cfg(test)]` item earlier in the file cannot truncate the scan (the failure mode of the
-/// `<`-depth heuristic in `find_item_end`): `authority.rs` must not declare or construct
-/// `Withheld` anywhere, must declare exactly one private, doc-attribute-only external
-/// `mod withheld_seal;`, and must re-export the type through exactly one top-level
-/// `pub use withheld_seal::Withheld;`.
+/// Closed exemption list for inline `#[cfg(test)]` modules in `src/package/authority.rs`.
+const AUTHORITY_EXEMPT_TEST_MODS: &[&str] = &["test_support", "tests"];
+
+/// Pin the exact seal link and module census in `src/package/authority.rs` on RAW (unstripped)
+/// tokens, so a `#[cfg(test)]` item earlier in the file cannot truncate the scan (the failure mode
+/// of the `<`-depth heuristic in `find_item_end`): `authority.rs` must not declare or construct
+/// `Withheld` anywhere, must declare no non-test module besides `mod withheld_seal;` (exempting
+/// only the closed inline `#[cfg(test)]` module list by attached test attribute), must keep
+/// `mod withheld_seal;` private and doc-comment-only, and must re-export `Withheld` through
+/// exactly one unconditional top-level `pub use withheld_seal::Withheld;`.
 fn check_authority_seal_link(raw: &[TokenTree]) -> Result<(), String> {
     let mut type_decls = 0usize;
     let mut ctor_sites = 0usize;
@@ -1178,6 +1314,15 @@ fn check_authority_seal_link(raw: &[TokenTree]) -> Result<(), String> {
     if ctor_sites != 0 {
         return Err(format!(
             "package/authority.rs must not construct `Withheld(...)` / `Withheld {{ ... }}` (found {ctor_sites} site(s)); the sole constructor is `CheckCtx::issue_withheld` in the withheld_seal seal file"
+        ));
+    }
+
+    let mut non_exempt_mods = Vec::new();
+    let mut seen_exempt_test_mods = BTreeSet::new();
+    collect_non_exempt_mod_decls(raw, true, &mut seen_exempt_test_mods, &mut non_exempt_mods);
+    if non_exempt_mods != ["withheld_seal"] {
+        return Err(format!(
+            "package/authority.rs must declare exactly one non-test module (`mod withheld_seal;`, the Withheld seal link), found non-exempt module declarations {non_exempt_mods:?}"
         ));
     }
 
@@ -1202,6 +1347,7 @@ fn check_authority_seal_link(raw: &[TokenTree]) -> Result<(), String> {
             && is_ident(raw, i + 5, "Withheld")
             && matches!(raw.get(i + 6), Some(TokenTree::Punct(p)) if p.as_char() == ';')
         {
+            check_seal_use_link_attrs(raw, i)?;
             use_links += 1;
         }
         i += 1;
@@ -1211,15 +1357,15 @@ fn check_authority_seal_link(raw: &[TokenTree]) -> Result<(), String> {
     }
     if use_links != 1 {
         return Err(format!(
-            "package/authority.rs must contain exactly one top-level `pub use withheld_seal::Withheld;` re-exporting the Withheld seal type, found {use_links}"
+            "package/authority.rs must contain exactly one unconditional top-level `pub use withheld_seal::Withheld;` re-exporting the Withheld seal type, found {use_links}"
         ));
     }
     Ok(())
 }
 
 /// Verify the attributes and visibility preceding a top-level `mod withheld_seal;`: walking
-/// backwards from the `mod` keyword, only `#[doc = "..."]` attributes may appear, and no
-/// `pub` / `pub(...)` visibility may precede them.
+/// backwards from the `mod` keyword, only literal `#[doc = "..."]` comment attributes may appear,
+/// and no `pub` / `pub(...)` visibility may precede them.
 fn check_seal_mod_link_attrs(raw: &[TokenTree], mod_idx: usize) -> Result<(), String> {
     let mut j = mod_idx;
     while j >= 2 {
@@ -1227,8 +1373,8 @@ fn check_seal_mod_link_attrs(raw: &[TokenTree], mod_idx: usize) -> Result<(), St
         if hash.as_char() != '#' || g.delimiter() != Delimiter::Bracket {
             break;
         }
-        if !group_is_doc_attr(g) {
-            return Err("`mod withheld_seal;` in package/authority.rs must not carry cfg/cfg_attr or other non-doc attributes".to_string());
+        if !group_is_doc_comment_attr(g) {
+            return Err("`mod withheld_seal;` in package/authority.rs must not carry cfg/cfg_attr or non-comment doc/other attributes".to_string());
         }
         j -= 2;
     }
@@ -1243,9 +1389,45 @@ fn check_seal_mod_link_attrs(raw: &[TokenTree], mod_idx: usize) -> Result<(), St
     Ok(())
 }
 
-fn group_is_doc_attr(group: &proc_macro2::Group) -> bool {
+/// Verify the attributes immediately preceding a top-level `pub use withheld_seal::Withheld;`:
+/// walking backwards from `pub`, only literal `#[doc = "..."]` comment attributes may appear so
+/// the re-export cannot be disabled (`#[cfg(any())]`), test-gated (`#[cfg(test)]`), or hidden
+/// (`#[doc(hidden)]`).
+fn check_seal_use_link_attrs(raw: &[TokenTree], pub_idx: usize) -> Result<(), String> {
+    let mut j = pub_idx;
+    while j >= 2 {
+        let (Some(TokenTree::Punct(hash)), Some(TokenTree::Group(g))) = (raw.get(j - 2), raw.get(j - 1)) else { break };
+        if hash.as_char() != '#' || g.delimiter() != Delimiter::Bracket {
+            break;
+        }
+        if !group_is_doc_comment_attr(g) {
+            return Err(
+                "`pub use withheld_seal::Withheld;` in package/authority.rs must be unconditional (no cfg/cfg_attr or non-comment doc/other attributes)"
+                    .to_string(),
+            );
+        }
+        j -= 2;
+    }
+    Ok(())
+}
+
+/// Match ONLY the exact doc-comment attribute form `doc = <string literal>`.
+fn group_is_doc_comment_attr(group: &proc_macro2::Group) -> bool {
     let inner: Vec<TokenTree> = group.stream().into_iter().collect();
-    matches!(inner.first(), Some(TokenTree::Ident(id)) if id == "doc")
+    matches!(
+        inner.as_slice(),
+        [TokenTree::Ident(id), TokenTree::Punct(eq), TokenTree::Literal(lit)]
+            if id == "doc"
+                && eq.as_char() == '='
+                && matches!(litrs::Literal::parse(lit.to_string()), Ok(litrs::Literal::String(_)))
+    )
+}
+
+/// Match any attribute whose leading identifier is `doc` (used to reject non-comment `doc`
+/// attribute forms such as `#[doc(hidden)]` or `#[doc = stringify!(Self)]`).
+fn group_is_any_doc_attr(group: &proc_macro2::Group) -> bool {
+    let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+    matches!(inner.first(), Some(TokenTree::Ident(id)) if ident_eq_normalized(id, "doc"))
 }
 
 /// Recursively count `Withheld` type declarations (`struct`/`enum`/`union`/`type` immediately
@@ -1275,18 +1457,44 @@ fn scan_withheld_decl_and_ctor_tokens(tokens: &[TokenTree], type_decls: &mut usi
     }
 }
 
-/// Collect the names of all module declarations in a token stream (recursively), in order.
-fn collect_mod_decl_names(tokens: &[TokenTree], out: &mut Vec<String>) {
+fn has_attached_cfg_test(tokens: &[TokenTree], item_idx: usize) -> bool {
+    let mut j = item_idx;
+    while j >= 2 {
+        let (Some(TokenTree::Punct(hash)), Some(TokenTree::Group(g))) = (tokens.get(j - 2), tokens.get(j - 1)) else { break };
+        if hash.as_char() != '#' || g.delimiter() != Delimiter::Bracket {
+            break;
+        }
+        if group_is_cfg_test(g) {
+            return true;
+        }
+        j -= 2;
+    }
+    false
+}
+
+/// Collect the names of all module declarations in a raw token stream (recursively), exempting
+/// only the closed top-level inline `#[cfg(test)]` modules in `AUTHORITY_EXEMPT_TEST_MODS` (at
+/// most once each) by their attached `#[cfg(test)]` attribute.
+fn collect_non_exempt_mod_decls(tokens: &[TokenTree], is_top_level: bool, seen_exempt: &mut BTreeSet<String>, out: &mut Vec<String>) {
     for (idx, tt) in tokens.iter().enumerate() {
         match tt {
             TokenTree::Ident(id) if id == "mod" => {
                 if let Some(TokenTree::Ident(name)) = tokens.get(idx + 1) {
-                    out.push(normalize_ident_name(&name.to_string()).to_string());
+                    let norm = normalize_ident_name(&name.to_string()).to_string();
+                    let is_inline = matches!(tokens.get(idx + 2), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace);
+                    let is_exempt = is_top_level
+                        && is_inline
+                        && AUTHORITY_EXEMPT_TEST_MODS.contains(&norm.as_str())
+                        && has_attached_cfg_test(tokens, idx)
+                        && seen_exempt.insert(norm.clone());
+                    if !is_exempt {
+                        out.push(norm);
+                    }
                 }
             }
             TokenTree::Group(g) => {
                 let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-                collect_mod_decl_names(&inner, out);
+                collect_non_exempt_mod_decls(&inner, false, seen_exempt, out);
             }
             _ => {}
         }
@@ -1308,33 +1516,29 @@ fn count_ident_recursive(tokens: &[TokenTree], expected: &str) -> usize {
     count
 }
 
-/// Remove doc-comment attributes (`#[doc = "..."]` and `#![doc = "..."]`) at every nesting
-/// level, leaving all other tokens untouched.
-fn strip_doc_attrs(tokens: &[TokenTree]) -> Vec<TokenTree> {
+/// Remove literal doc-comment attributes (`#[doc = "..."]` and `#![doc = "..."]`) at every
+/// nesting level, rejecting any other `#[doc...]` / `#![doc...]` attribute form before stripping
+/// or counting and leaving all other tokens untouched.
+fn strip_doc_comment_attrs(tokens: &[TokenTree]) -> Result<Vec<TokenTree>, String> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while i < tokens.len() {
-        if matches!(&tokens[i], TokenTree::Punct(p) if p.as_char() == '#') {
-            if let Some(TokenTree::Group(g)) = tokens.get(i + 1)
-                && g.delimiter() == Delimiter::Bracket
-                && group_is_doc_attr(g)
-            {
-                i += 2;
+        if let Some((attr_len, g)) = doc_attr_at(tokens, i) {
+            if group_is_doc_comment_attr(g) {
+                i += attr_len;
                 continue;
             }
-            if matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
-                && let Some(TokenTree::Group(g)) = tokens.get(i + 2)
-                && g.delimiter() == Delimiter::Bracket
-                && group_is_doc_attr(g)
-            {
-                i += 3;
-                continue;
+            if group_is_any_doc_attr(g) {
+                return Err(
+                    "withheld_seal.rs must not contain non-comment `doc` attributes (only literal `#[doc = \"...\"]` doc comments are allowed in the Withheld seal)"
+                        .to_string(),
+                );
             }
         }
         match &tokens[i] {
             TokenTree::Group(g) => {
                 let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-                let stripped = strip_doc_attrs(&inner);
+                let stripped = strip_doc_comment_attrs(&inner)?;
                 let rebuilt: TokenStream = stripped.into_iter().collect();
                 out.push(TokenTree::Group(proc_macro2::Group::new(g.delimiter(), rebuilt)));
             }
@@ -1342,21 +1546,152 @@ fn strip_doc_attrs(tokens: &[TokenTree]) -> Vec<TokenTree> {
         }
         i += 1;
     }
-    out
+    Ok(out)
 }
 
-/// Token-by-token equality with identifiers compared normalized (`r#` spellings accepted) and
-/// punctuation compared by character (spacing-insensitive).
+fn doc_attr_at(tokens: &[TokenTree], i: usize) -> Option<(usize, &proc_macro2::Group)> {
+    if !matches!(&tokens[i], TokenTree::Punct(p) if p.as_char() == '#') {
+        return None;
+    }
+    if let Some(TokenTree::Group(g)) = tokens.get(i + 1)
+        && g.delimiter() == Delimiter::Bracket
+    {
+        return Some((2, g));
+    }
+    if matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+        && let Some(TokenTree::Group(g)) = tokens.get(i + 2)
+        && g.delimiter() == Delimiter::Bracket
+    {
+        return Some((3, g));
+    }
+    None
+}
+
+fn is_rust_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "gen"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+    )
+}
+
+fn idents_eq_preserving_keywords(a: &proc_macro2::Ident, b: &proc_macro2::Ident) -> bool {
+    let sa = a.to_string();
+    let sb = b.to_string();
+    if is_rust_keyword(&sa) || is_rust_keyword(&sb) { sa == sb } else { normalize_ident_name(&sa) == normalize_ident_name(&sb) }
+}
+
+fn is_compound_punct_pair(c1: char, c2: char) -> bool {
+    matches!(
+        (c1, c2),
+        (':', ':')
+            | ('-', '>')
+            | ('=', '>')
+            | ('|', '|')
+            | ('&', '&')
+            | ('=', '=')
+            | ('!', '=')
+            | ('<', '=')
+            | ('>', '=')
+            | ('<', '<')
+            | ('>', '>')
+            | ('+', '=')
+            | ('-', '=')
+            | ('*', '=')
+            | ('/', '=')
+            | ('%', '=')
+            | ('^', '=')
+            | ('&', '=')
+            | ('|', '=')
+            | ('.', '.')
+            | ('.', '=')
+            | ('#', '!')
+    )
+}
+
+/// Token-by-token equality preserving Rust keyword spelling and the jointness required within
+/// compound punctuation tokens (`::`, `->`, `||`, etc.), while allowing raw-identifier (`r#...`)
+/// spellings of ordinary identifiers and non-compound punctuation spacing.
 fn token_streams_eq(a: &[TokenTree], b: &[TokenTree]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b.iter()).all(|(ta, tb)| match (ta, tb) {
-            (TokenTree::Ident(ia), TokenTree::Ident(ib)) => normalize_ident_name(&ia.to_string()) == normalize_ident_name(&ib.to_string()),
-            (TokenTree::Punct(pa), TokenTree::Punct(pb)) => pa.as_char() == pb.as_char(),
+    if a.len() != b.len() {
+        return false;
+    }
+    for (idx, (ta, tb)) in a.iter().zip(b.iter()).enumerate() {
+        let matched = match (ta, tb) {
+            (TokenTree::Ident(ia), TokenTree::Ident(ib)) => idents_eq_preserving_keywords(ia, ib),
+            (TokenTree::Punct(pa), TokenTree::Punct(pb)) => puncts_eq_at(a, b, idx, pa, pb),
             (TokenTree::Literal(la), TokenTree::Literal(lb)) => la.to_string() == lb.to_string(),
             (TokenTree::Group(ga), TokenTree::Group(gb)) => {
                 ga.delimiter() == gb.delimiter()
                     && token_streams_eq(&ga.stream().into_iter().collect::<Vec<_>>(), &gb.stream().into_iter().collect::<Vec<_>>())
             }
             _ => false,
-        })
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn puncts_eq_at(a: &[TokenTree], b: &[TokenTree], idx: usize, pa: &proc_macro2::Punct, pb: &proc_macro2::Punct) -> bool {
+    if pa.as_char() != pb.as_char() {
+        return false;
+    }
+    if let (Some(TokenTree::Punct(na)), Some(TokenTree::Punct(nb))) = (a.get(idx + 1), b.get(idx + 1))
+        && na.as_char() == nb.as_char()
+        && is_compound_punct_pair(pa.as_char(), na.as_char())
+    {
+        return pa.spacing() == pb.spacing();
+    }
+    true
 }
