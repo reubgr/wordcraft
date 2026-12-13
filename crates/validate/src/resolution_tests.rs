@@ -6,6 +6,16 @@ use super::*;
 pub(super) mod common;
 use common::{CT_STYLES, Doc, NS};
 
+fn retain_entries(pkg: &mut Package, mut keep: impl FnMut(&package::Entry) -> bool) {
+    pkg.entries.retain(|e| keep(e));
+    pkg.entry_index.clear();
+    for (i, e) in pkg.entries.iter().enumerate() {
+        if !e.is_dir {
+            pkg.entry_index.entry(e.name.to_ascii_lowercase()).or_insert(i);
+        }
+    }
+}
+
 #[test]
 fn empty_incomplete_discovery_is_unknown() {
     let mut pkg = package::load(&Doc::minimal().build(), &mut Acc::with_limits(Limits::default())).unwrap();
@@ -77,7 +87,7 @@ fn round18_entry_lookup_truth_table() {
             let xml = check_xml(&pkg, &mut acc);
             check_rels(&pkg, &xml, &mut acc);
             assert!(!acc.finish().findings.iter().any(|f| f.rule == "REL-DANGLING"));
-            pkg.entries.retain(|e| !e.name.eq_ignore_ascii_case("word/Header.XML"));
+            retain_entries(&mut pkg, |e| !e.name.eq_ignore_ascii_case("word/Header.XML"));
             let mut acc = Acc::with_limits(Limits::default());
             let xml = check_xml(&pkg, &mut acc);
             check_rels(&pkg, &xml, &mut acc);
@@ -120,7 +130,7 @@ fn round18_content_availability_sites() {
                     pkg.content_types.incomplete = true;
                 }
                 "absent" | "unknown" => {
-                    pkg.entries.retain(|e| e.name != "[Content_Types].xml");
+                    retain_entries(&mut pkg, |e| e.name != "[Content_Types].xml");
                     pkg.content_types_present = false;
                     pkg.entries_truncated = state == "unknown";
                     pkg.content_types.incomplete = state == "unknown";
@@ -206,7 +216,7 @@ fn round18_typed_finding_display_polarity() {
         );
         let mut pkg = package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap();
         if state != "found" {
-            pkg.entries.retain(|e| e.name != "word/Mixed.XML");
+            retain_entries(&mut pkg, |e| e.name != "word/Mixed.XML");
         }
         pkg.entries_truncated = state == "unknown";
         let mut acc = Acc::with_limits(Limits::default());
