@@ -370,8 +370,9 @@ fn reachable_text_boxes(revised: &Document, blocks: &[Arc<Block>]) -> std::colle
     out
 }
 
-/// Adopts revised blocks into `doc`, stripping source revision metadata and copying any reachable
-/// text-box stories and referenced media from `revised` / `raw_media`.
+/// Adopts revised blocks into `doc`, stripping source revision metadata, remapping list numbering
+/// definitions from `revised`, and copying any reachable text-box stories and referenced media
+/// from `revised` / `raw_media`.
 fn adopt_revised_blocks(
     doc: &mut Document,
     revised: &Document,
@@ -389,12 +390,16 @@ fn adopt_revised_blocks(
         for b in &mut part.blocks {
             remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(doc, raw_media, media_map, k));
         }
+        doc.adopt_lists(&revised.numbering, &mut part.blocks);
     }
-    if parts.is_empty() {
-        return frag_blocks.into_iter().map(Arc::new).collect();
-    }
-    let frag = wordcraft_doc::edit::Fragment::new(frag_blocks, parts, BTreeMap::new());
-    doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
+    let mut adopted: Vec<Arc<Block>> = if parts.is_empty() {
+        frag_blocks.into_iter().map(Arc::new).collect()
+    } else {
+        let frag = wordcraft_doc::edit::Fragment::new(frag_blocks, parts, BTreeMap::new());
+        doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
+    };
+    doc.adopt_lists(&revised.numbering, &mut adopted);
+    adopted
 }
 
 /// Top-level body alignment facts captured by [`diff_blocks`] for [`reconcile_deleted_sections`].

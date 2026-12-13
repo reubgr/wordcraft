@@ -3776,3 +3776,115 @@ fn header_textbox_story_dag_expands_linearly_and_bounds_budget() {
     assert!(matches!(stats_exhausted.rev_eff_sigs[0][0], Some(super::super::compare::HfSigId::Incomplete(_))));
     assert_ne!(stats_exhausted.orig_eff_sigs[0][0], stats_exhausted.rev_eff_sigs[0][0], "incomplete signatures must never prove two headers match");
 }
+
+/// #6276 verify3 (thread 4905369567 part 1): adopting a newly explicit numbered header imports
+/// its list definition from `revised.numbering` (including when the list is used only in the
+/// header or collides with a different list ID in `original`), while leaving unnumbered headers
+/// untouched.
+#[test]
+fn adopted_numbered_header_imports_and_remaps_list_definitions() {
+    use wordcraft_doc::numbering::{AbstractNum, Counters, Level, Num, Numbering};
+    use wordcraft_doc::props::{NumRef, ParaProps};
+    use wordcraft_doc::section::NumFormat;
+
+    let tmp = TempTestDir::new("wc-cmp-6276-hdr-lists");
+
+    // Case 1: Original has no numbering; revised header uses list ID 7 exclusively in header.
+    {
+        let mut base = Document::new();
+        let h_cov = add_hf(&mut base, false, "Cover Header");
+        base.body = vec![
+            text_para("Cover"),
+            break_para(SectionProps { headers: HeaderSet { default: Some(h_cov), ..Default::default() }, ..Default::default() }),
+            text_para("Main body"),
+        ];
+
+        let mut rev = Document::new();
+        let mut numbering = Numbering::default();
+        numbering.abstracts.push(AbstractNum { id: 10, levels: vec![Level::default()], ..Default::default() });
+        numbering.nums.push(Num { id: 7, abstract_id: 10, ..Default::default() });
+        rev.numbering = Arc::new(numbering);
+        let mut hp = Paragraph::with_text("Numbered Header", CharProps::default());
+        hp.props = ParaProps { numbering: Some(NumRef { num: 7, level: 0 }), ..Default::default() };
+        let rh = rev.add_part(PartKind::Header, vec![Arc::new(Block::Para(hp))]);
+        rev.body = vec![text_para("Main body")];
+        rev.last_section.headers.default = Some(rh);
+
+        let (compared, reopened) = compare_and_roundtrip(&tmp, "hdr-list-new", base, &rev);
+        for (label, doc) in [("acc-mem", compared), ("acc-rt", reopened)] {
+            let acc = resolve_and_roundtrip(&tmp, label, doc, true);
+            assert_no_dangling_or_orphaned_hf(&acc, label);
+            let hdr_id = acc.last_section.headers.default.expect("adopted header");
+            let pn = acc.parts[&hdr_id].blocks[0].as_para().unwrap().props.numbering.expect("header retains numbering");
+            let mut counter = Counters::default();
+            let (lbl, _) = counter.next_label(&acc.numbering, pn.num, pn.level).expect("list definition imported");
+            assert_eq!(lbl, "1.", "{label}: adopted header renders decimal label");
+        }
+    }
+
+    // Case 2: Original defines bullet list at num=1; revised defines decimal list at num=1 used
+    // only in the newly explicit header. Compare must remap the header's num ID so it does not
+    // borrow original's bullet definition.
+    {
+        let mut base = Document::new();
+        let mut orig_num = Numbering::default();
+        orig_num.abstracts.push(AbstractNum {
+            id: 1,
+            levels: vec![Level { format: NumFormat::Bullet, text: "•".into(), ..Level::default() }],
+            ..Default::default()
+        });
+        orig_num.nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+        base.numbering = Arc::new(orig_num);
+        let h_cov = add_hf(&mut base, false, "Cover Header");
+        let mut body_p = Paragraph::with_text("Main body", CharProps::default());
+        body_p.props = ParaProps { numbering: Some(NumRef { num: 1, level: 0 }), ..Default::default() };
+        base.body = vec![
+            text_para("Cover"),
+            break_para(SectionProps { headers: HeaderSet { default: Some(h_cov), ..Default::default() }, ..Default::default() }),
+            Arc::new(Block::Para(body_p)),
+        ];
+
+        let mut rev = Document::new();
+        let mut rev_num = Numbering::default();
+        rev_num.abstracts.push(AbstractNum {
+            id: 1,
+            levels: vec![Level { format: NumFormat::Decimal, text: "%1)".into(), ..Level::default() }],
+            ..Default::default()
+        });
+        rev_num.nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+        rev.numbering = Arc::new(rev_num);
+        let mut hp = Paragraph::with_text("Decimal Header", CharProps::default());
+        hp.props = ParaProps { numbering: Some(NumRef { num: 1, level: 0 }), ..Default::default() };
+        let rh = rev.add_part(PartKind::Header, vec![Arc::new(Block::Para(hp))]);
+        rev.body = vec![text_para("Main body")];
+        rev.last_section.headers.default = Some(rh);
+
+        let (compared, reopened) = compare_and_roundtrip(&tmp, "hdr-list-collide", base, &rev);
+        for (label, doc) in [("collide-mem", compared), ("collide-rt", reopened)] {
+            let acc = resolve_and_roundtrip(&tmp, label, doc, true);
+            let hdr_id = acc.last_section.headers.default.expect("adopted header");
+            let pn = acc.parts[&hdr_id].blocks[0].as_para().unwrap().props.numbering.expect("header retains numbering");
+            assert_ne!(pn.num, 1, "{label}: colliding num ID must be remapped away from original bullet list");
+            let mut counter = Counters::default();
+            let (lbl, _) = counter.next_label(&acc.numbering, pn.num, pn.level).expect("remapped list exists");
+            assert_eq!(lbl, "1)", "{label}: remapped header uses revised decimal definition");
+        }
+    }
+
+    // Control: unnumbered adopted header leaves empty numbering unchanged.
+    {
+        let mut base = Document::new();
+        let h_cov = add_hf(&mut base, false, "Cover Header");
+        base.body = vec![
+            text_para("Cover"),
+            break_para(SectionProps { headers: HeaderSet { default: Some(h_cov), ..Default::default() }, ..Default::default() }),
+            text_para("Main body"),
+        ];
+        let mut rev = Document::new();
+        let rh = add_hf(&mut rev, false, "Plain Header");
+        rev.body = vec![text_para("Main body")];
+        rev.last_section.headers.default = Some(rh);
+        let (compared, _) = compare_and_roundtrip(&tmp, "hdr-list-unnumbered", base, &rev);
+        assert!(compared.numbering.nums.is_empty(), "unnumbered header does not touch numbering");
+    }
+}
