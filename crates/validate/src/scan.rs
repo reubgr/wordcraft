@@ -6932,6 +6932,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ignorable_binding_ids_increase_and_activation_follows_the_current_record() {
+        let xml =
+            format!(r#"<root xmlns:mc="{NS_MC}" xmlns:x="urn:x" mc:Ignorable="x"><x:a xmlns:x="urn:y"></x:a><x:b xmlns:x="urn:x"></x:b></root>"#);
+        let mut reader = XmlReader::new(&xml);
+        let mut buf = Vec::new();
+        let mut scope = IgnorableScope::default();
+        let entities = BTreeMap::new();
+        let mut declared = Vec::new();
+        let Event::Start(root) = reader.read_event_into(&mut buf).unwrap() else { panic!() };
+        let attrs = attrs_of(&root).unwrap();
+        declared.push(declarations(&attrs));
+        scope.enter_start(&attrs, reader.resolver(), Some(""), false, (&declared, Some(&entities)));
+        let outer = scope.current["x"];
+        assert!(scope.current["mc"] < outer);
+        assert!(scope.is_active(Some("x")));
+
+        let mut last = outer;
+        // Even a sibling redeclaring the original value gets a fresh, inactive id.
+        for _ in 0..2 {
+            buf.clear();
+            let Event::Start(child) = reader.read_event_into(&mut buf).unwrap() else { panic!() };
+            let attrs = attrs_of(&child).unwrap();
+            declared.push(declarations(&attrs));
+            assert!(!scope.enter_start(&attrs, reader.resolver(), qname_prefix_key(child.name()), false, (&declared, Some(&entities))));
+            assert!(scope.current["x"] > last);
+            last = scope.current["x"];
+            assert!(!scope.is_active(Some("x")));
+            buf.clear();
+            assert!(matches!(reader.read_event_into(&mut buf).unwrap(), Event::End(_)));
+            declared.pop();
+            scope.pop();
+            assert_eq!(scope.current["x"], outer);
+            assert!(scope.is_active(Some("x")));
+        }
+        scope.pop();
+        assert!(!scope.is_active(Some("x")));
+    }
+
+    #[test]
+    fn ignorable_empty_suffix_shadows_the_default_only_for_that_element() {
+        let mut reader = XmlReader::new(r#"<root xmlns="urn:x"><unit xmlns:="urn:y"/><unit/></root>"#);
+        let mut buf = Vec::new();
+        let mut scope = IgnorableScope::default();
+        let Event::Start(root) = reader.read_event_into(&mut buf).unwrap() else { panic!() };
+        scope.enter_start(&attrs_of(&root).unwrap(), reader.resolver(), Some(""), false, (&[], None));
+        // No NCName token denotes the default slot. Seed its count to make
+        // stale membership observable through check_empty on both siblings.
+        let default_id = scope.current[""];
+        scope.counts[default_id as usize] = 1;
+        scope.active_total = 1;
+        for expected in [b"urn:y", b"urn:x"] {
+            buf.clear();
+            let Event::Empty(unit) = reader.read_event_into(&mut buf).unwrap() else { panic!() };
+            let resolved = resolve_elem(reader.resolver(), unit.name()).ns.unwrap();
+            assert_eq!(resolved, expected);
+            let attrs = attrs_of(&unit).unwrap();
+            let active = scope.check_empty(&attrs, reader.resolver(), qname_prefix_key(unit.name()), false, (&[], &[], None));
+            assert_eq!(active, resolved == b"urn:x");
+            assert_eq!(scope.current[""], default_id);
+        }
+    }
+
+    #[test]
     fn paths_conflict_deep_paths_compare_linearly_and_branch_zero_conflicts() {
         let len = 100_000u32;
         let a: ParaPath = (0..len).map(|i| (i * 2 + 1, if i + 1 == len { 0 } else { 1 })).collect();

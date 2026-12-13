@@ -2562,6 +2562,38 @@ fn assert_empty_alias_scope(payload: &str, expect_removal: bool) {
     assert_eq!(report.coverage_notes.iter().any(|n| n.contains("removed its subtree")), expect_removal, "{:?}", report.coverage_notes);
 }
 
+fn assert_empty_suffix_scope(payload: &str, expect_removal: bool) {
+    let mut d = Doc::minimal();
+    d.add_with_override(
+        "word/charts/chart1.xml",
+        CT_CHART,
+        format!(
+            concat!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+                r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                r#" xmlns:x="urn:x" xmlns="urn:x" mc:Ignorable="x">"#,
+                r#"<c:chart><c:plotArea><c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart>"#,
+                r#"<c:extLst><c:ext uri="{{00000000-0000-0000-0000-000000000001}}">{payload}</c:ext></c:extLst></c:chartSpace>"#,
+            ),
+            payload = payload,
+        ),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
+    assert_eq!(report.coverage_notes.iter().any(|n| n.contains("removed its subtree")), expect_removal, "{:?}", report.coverage_notes);
+}
+
+#[test]
+fn grammar_ignorable_empty_suffix_keeps_extension_child() {
+    assert_empty_suffix_scope(r#"<unit xmlns:="urn:y"/>"#, false);
+}
+
+#[test]
+fn grammar_ignorable_empty_suffix_keeps_default_child_but_removes_named_sibling() {
+    assert_empty_suffix_scope(r#"<unit xmlns:="urn:y"/><x:unit/>"#, true);
+}
+
 #[test]
 fn grammar_ignorable_empty_respects_rebound_element_prefix() {
     assert_empty_alias_scope(r#"<x:empty xmlns:x="urn:other" mc:Ignorable="z"/>"#, false);
