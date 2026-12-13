@@ -833,6 +833,9 @@ struct PartFacts {
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
     exemptions: Observed<Vec<RelId>>,
+    /// Exact archive entry name whose scanned bytes produced [`Self::chart_external_data`],
+    /// preserved separately from [`Self::name`] so a later case-colliding twin cannot clobber it.
+    chart_external_data_owner: Option<String>,
     chart_external_data: Observed<Vec<RelId>>,
     facts: scan::StoryFacts,
     listings: (Observed<Vec<(DecimalId, String)>>, Observed<Vec<(DecimalId, String)>>),
@@ -870,6 +873,7 @@ impl PartFacts {
             drawing_refs_complete,
             content: Observed::with_status(Vec::new(), syntax),
             exemptions: Observed::with_status(Vec::new(), syntax),
+            chart_external_data_owner: None,
             chart_external_data: Observed::with_status(Vec::new(), syntax),
             listings: (Observed::with_status(Vec::new(), note_status), Observed::with_status(Vec::new(), note_status)),
             special_notes: Observed::with_status(Vec::new(), note_status),
@@ -917,7 +921,7 @@ impl XmlScan {
         self.parts
             .values()
             .filter(|p| !p.chart_external_data.prefix().is_empty())
-            .map(|p| (p.name.clone(), p.chart_external_data.prefix().clone()))
+            .map(|p| (p.chart_external_data_owner.clone().unwrap_or_else(|| p.name.clone()), p.chart_external_data.prefix().clone()))
             .collect()
     }
     /// Explicit package-global scope for counts and legacy document-wide duplicate rules.
@@ -1440,6 +1444,7 @@ fn store_relationship_observations(
     }
     for (name, values) in chart_external_data {
         if let Some(part) = parts.get_mut(&PartId::new(&name)) {
+            part.chart_external_data_owner = Some(name);
             part.chart_external_data = part.chart_external_data.project(|_| values);
         }
     }
@@ -8952,11 +8957,22 @@ mod budget_tests {
 
         // Per-entry pooled budget accounting in `ChartExternalDataAcc::record` still counts every
         // scanned chart variant (16 * 2 = 32 > 10), whereas the single-owner package stays under cap.
+        // With room for 10 retained IDs across 2 matches per variant, variants 1..=5 fill the pool
+        // and variants 6..=16 are fully capped out; both findings must attribute the fifth
+        // contributor (`Word/Charts/chart1.Xml`) rather than the final scanned twin.
         let tight = Limits { facts: 10, ..Limits::default() };
         let single_tight = validate_bytes_limited(&single_zip, tight);
         let multi_tight = validate_bytes_limited(&multi_zip, tight);
         assert!(!single_tight.coverage_notes.iter().any(|n| n.contains("c:externalData")), "{single_tight:?}");
         assert!(multi_tight.coverage_notes.iter().any(|n| n.contains("c:externalData")), "{multi_tight:?}");
+        let tight_chart_findings: Vec<&Finding> = multi_tight.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").collect();
+        assert_eq!(tight_chart_findings.len(), 2, "{tight_chart_findings:?}");
+        let expected_tight_owner = "Word/Charts/chart1.Xml";
+        assert_eq!(variant_names[4], expected_tight_owner);
+        for finding in &tight_chart_findings {
+            assert_eq!(finding.part.as_deref(), Some(expected_tight_owner), "{finding:?}");
+            assert!(finding.message.contains(&format!("c:externalData in {expected_tight_owner} ")), "{finding:?}");
+        }
     }
 
     /// Structural check (#10764): `Package` builds `entry_index` and `rels_index` once at load

@@ -7536,6 +7536,179 @@ fn chart_external_data_unscanned_chart_part_records_coverage_loss() {
     );
 }
 
+/// Build a fixture-30 variant containing two case-colliding chart entries in the exact ZIP order
+/// specified by `chart_entries`. When `incoming_rel_only` is true, `/word/charts/chart1.xml` is
+/// overridden to `application/octet-stream` so chart identity comes solely from the incoming chart
+/// relationship (`CHART_REL_TYPE`); when false, the document's incoming chart link is detached so
+/// chart identity comes solely from the declared chart content type.
+fn fixture_30_case_twin_doc(chart_entries: [(&str, Vec<u8>); 2], incoming_rel_only: bool) -> Doc {
+    let mut d = fixture_30_doc();
+    if incoming_rel_only {
+        let ct = String::from_utf8(d.get("[Content_Types].xml").to_vec()).unwrap();
+        let updated_ct = ct.replacen(CT_CHART, "application/octet-stream", 1);
+        assert_ne!(ct, updated_ct, "fixture 30 manifest must contain chart content type");
+        d.set("[Content_Types].xml", updated_ct);
+    } else {
+        detach_fixture_30_chart_link(&mut d);
+    }
+    d.entries.retain(|(name, _)| !name.eq_ignore_ascii_case("word/charts/chart1.xml"));
+    for (name, bytes) in chart_entries {
+        d.entries.push((name.to_string(), bytes));
+    }
+    d
+}
+
+/// CHART-EXTERNAL-DATA (#10766, declared-type route): with two case-colliding chart entries where
+/// only one twin carries `c:externalData`, the finding must name the exact ZIP member whose bytes
+/// carry `c:externalData` in every member order.
+#[test]
+fn chart_external_data_case_twin_declared_type_names_scanned_member() {
+    let external_bytes = fixture_30_doc().get("word/charts/chart1.xml").to_vec();
+    let clean_bytes = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea/></c:chart></c:chartSpace>"#.to_vec();
+
+    let cases = [
+        (
+            "lower_external_first",
+            [("word/charts/chart1.xml", external_bytes.clone()), ("word/charts/CHART1.xml", clean_bytes.clone())],
+            "word/charts/chart1.xml",
+        ),
+        (
+            "upper_external_first",
+            [("word/charts/CHART1.xml", external_bytes.clone()), ("word/charts/chart1.xml", clean_bytes.clone())],
+            "word/charts/CHART1.xml",
+        ),
+        (
+            "upper_clean_first",
+            [("word/charts/CHART1.xml", clean_bytes.clone()), ("word/charts/chart1.xml", external_bytes.clone())],
+            "word/charts/chart1.xml",
+        ),
+        ("lower_clean_first", [("word/charts/chart1.xml", clean_bytes), ("word/charts/CHART1.xml", external_bytes)], "word/charts/CHART1.xml"),
+    ];
+
+    let mut mismatches = Vec::new();
+    for (label, entries, expected_owner) in cases {
+        let d = fixture_30_case_twin_doc(entries, false);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        assert!(has(&report, "PKG-CASE-COLLISION"), "{label}: {report:?}");
+        let chart_findings: Vec<&Finding> = report.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").collect();
+        assert_eq!(chart_findings.len(), 1, "{label}: {report:?}");
+        assert_eq!(chart_findings[0].severity, Severity::Error);
+        assert_eq!(chart_findings[0].evidence, Evidence::Observed);
+        if chart_findings[0].part.as_deref() != Some(expected_owner)
+            || !chart_findings[0].message.contains(&format!("c:externalData in {expected_owner} "))
+        {
+            mismatches.push(format!("{label}: expected {expected_owner}, got {:?}", chart_findings[0]));
+        }
+    }
+    assert!(mismatches.is_empty(), "declared-type route misattributions:\n{}", mismatches.join("\n"));
+}
+
+/// CHART-EXTERNAL-DATA (#10766, incoming-relationship route with `application/octet-stream`
+/// override): with two case-colliding chart entries where only one twin carries `c:externalData`,
+/// the finding must name the exact ZIP member whose bytes carry `c:externalData` in every member
+/// order — both for `.xml` names and for non-`.xml` (`.bin`) names whose decoding depends on the
+/// incoming chart relationship fallback.
+#[test]
+fn chart_external_data_case_twin_incoming_relationship_names_scanned_member() {
+    let external_bytes = fixture_30_doc().get("word/charts/chart1.xml").to_vec();
+    let clean_bytes = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea/></c:chart></c:chartSpace>"#.to_vec();
+
+    let xml_cases = [
+        (
+            "xml_lower_external_first",
+            [("word/charts/chart1.xml", external_bytes.clone()), ("word/charts/CHART1.xml", clean_bytes.clone())],
+            "word/charts/chart1.xml",
+        ),
+        (
+            "xml_upper_external_first",
+            [("word/charts/CHART1.xml", external_bytes.clone()), ("word/charts/chart1.xml", clean_bytes.clone())],
+            "word/charts/CHART1.xml",
+        ),
+        (
+            "xml_upper_clean_first",
+            [("word/charts/CHART1.xml", clean_bytes.clone()), ("word/charts/chart1.xml", external_bytes.clone())],
+            "word/charts/chart1.xml",
+        ),
+        (
+            "xml_lower_clean_first",
+            [("word/charts/chart1.xml", clean_bytes.clone()), ("word/charts/CHART1.xml", external_bytes.clone())],
+            "word/charts/CHART1.xml",
+        ),
+    ];
+
+    let mut mismatches = Vec::new();
+    for (label, entries, expected_owner) in xml_cases {
+        let d = fixture_30_case_twin_doc(entries, true);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        assert!(has(&report, "PKG-CASE-COLLISION"), "{label}: {report:?}");
+        assert!(has(&report, "CT-MISMATCH"), "{label}: {report:?}");
+        let chart_findings: Vec<&Finding> = report.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").collect();
+        assert_eq!(chart_findings.len(), 1, "{label}: {report:?}");
+        assert_eq!(chart_findings[0].severity, Severity::Error);
+        assert_eq!(chart_findings[0].evidence, Evidence::Observed);
+        if chart_findings[0].part.as_deref() != Some(expected_owner)
+            || !chart_findings[0].message.contains(&format!("c:externalData in {expected_owner} "))
+        {
+            mismatches.push(format!("{label}: expected {expected_owner}, got {:?}", chart_findings[0]));
+        }
+    }
+
+    // Non-`.xml` (`.bin`) chart parts overridden to `application/octet-stream`: only the
+    // incoming-relationship fallback decodes and classifies them as XML/chart parts.
+    let bin_cases = [
+        (
+            "bin_lower_external_first",
+            [("word/charts/chart1.bin", external_bytes.clone()), ("word/charts/CHART1.bin", clean_bytes.clone())],
+            "word/charts/chart1.bin",
+        ),
+        (
+            "bin_upper_external_first",
+            [("word/charts/CHART1.bin", external_bytes.clone()), ("word/charts/chart1.bin", clean_bytes.clone())],
+            "word/charts/CHART1.bin",
+        ),
+        (
+            "bin_upper_clean_first",
+            [("word/charts/CHART1.bin", clean_bytes.clone()), ("word/charts/chart1.bin", external_bytes.clone())],
+            "word/charts/chart1.bin",
+        ),
+        ("bin_lower_clean_first", [("word/charts/chart1.bin", clean_bytes), ("word/charts/CHART1.bin", external_bytes)], "word/charts/CHART1.bin"),
+    ];
+    for (label, entries, expected_owner) in bin_cases {
+        let mut d = fixture_30_doc();
+        let ct = String::from_utf8(d.get("[Content_Types].xml").to_vec()).unwrap();
+        let updated_ct = ct.replacen("/word/charts/chart1.xml", "/word/charts/chart1.bin", 1).replacen(CT_CHART, "application/octet-stream", 1);
+        d.set("[Content_Types].xml", updated_ct);
+        let doc_rels = String::from_utf8(d.get("word/_rels/document.xml.rels").to_vec()).unwrap();
+        d.set("word/_rels/document.xml.rels", doc_rels.replacen("charts/chart1.xml", "charts/chart1.bin", 1));
+        let chart_rels = d.get("word/charts/_rels/chart1.xml.rels").to_vec();
+        d.entries.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case("word/charts/chart1.xml") && !name.eq_ignore_ascii_case("word/charts/_rels/chart1.xml.rels")
+        });
+        d.entries.push(("word/charts/_rels/chart1.bin.rels".to_string(), chart_rels));
+        for (name, bytes) in entries {
+            d.entries.push((name.to_string(), bytes));
+        }
+
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        assert!(has(&report, "PKG-CASE-COLLISION"), "{label}: {report:?}");
+        assert!(has(&report, "CT-MISMATCH"), "{label}: {report:?}");
+        let chart_findings: Vec<&Finding> = report.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").collect();
+        assert_eq!(chart_findings.len(), 1, "{label}: {report:?}");
+        assert_eq!(chart_findings[0].severity, Severity::Error);
+        assert_eq!(chart_findings[0].evidence, Evidence::Observed);
+        if chart_findings[0].part.as_deref() != Some(expected_owner)
+            || !chart_findings[0].message.contains(&format!("c:externalData in {expected_owner} "))
+        {
+            mismatches.push(format!("{label}: expected {expected_owner}, got {:?}", chart_findings[0]));
+        }
+    }
+
+    assert!(mismatches.is_empty(), "incoming-relationship route misattributions:\n{}", mismatches.join("\n"));
+}
+
 #[test]
 fn doctype_overlapping_header_at_diagram_layout_path_preserves_form_precedence() {
     // Minimal header stored at word/diagrams/layout1.xml (Astra review reproduction):
