@@ -135,18 +135,26 @@ pub(crate) fn prefix_for(ns: Option<&[u8]>) -> Option<&'static str> {
     }
 }
 
-/// Whether a namespace URI belongs to one of the two OOXML authorities that
-/// Word understands (`http://schemas.openxmlformats.org/` or
+/// Whether a namespace URI is protected from `mc:Ignorable` foreign-subtree
+/// removal: the intrinsic XML 1.0 namespace
+/// (`http://www.w3.org/XML/1998/namespace`, pre-bound by XML Namespaces 1.0 §3
+/// and understood by every XML and OOXML processor) or one of the two OOXML
+/// authorities (`http://schemas.openxmlformats.org/` or
 /// `http://schemas.microsoft.com/office/`).
 ///
-/// Word understands every vocabulary published under its own two authorities,
-/// so `mc:Ignorable` element removal keyed on foreign URIs only (`urn:*`,
-/// other hosts) mirrors Word; this keeps real Office extension subtrees under
-/// root `mc:Ignorable="w14 w15 c14 c15 ..."` (e.g. `<c:ext><c15:.../></c:ext>`,
-/// `<w14:contentPart>`) from being falsely stripped, and independently protects
-/// the markup-compatibility namespace itself (ECMA-376 Part 3 §§7.2–7.3).
+/// The two OOXML authorities are a deliberate conservative Office-ecosystem
+/// superset rather than an exact list of namespaces Word supports (Word does
+/// not support every namespace published under them); over-approximating avoids
+/// false stripping of unenumerated Office extension subtrees under root
+/// `mc:Ignorable="w14 w15 c14 c15 ..."` (e.g. `<c:ext><c15:.../></c:ext>`,
+/// `<w14:contentPart>`), and independently protects the markup-compatibility
+/// namespace itself (ECMA-376 Part 3 §§7.2–7.3).
 fn is_word_ecosystem_ns(ns: Option<&[u8]>) -> bool {
-    ns.is_some_and(|uri| uri.starts_with(b"http://schemas.openxmlformats.org/") || uri.starts_with(b"http://schemas.microsoft.com/office/"))
+    ns.is_some_and(|uri| {
+        uri == b"http://www.w3.org/XML/1998/namespace"
+            || uri.starts_with(b"http://schemas.openxmlformats.org/")
+            || uri.starts_with(b"http://schemas.microsoft.com/office/")
+    })
 }
 
 /// The prefixed name of an element, when its namespace is a modelled one.

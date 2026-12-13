@@ -4,7 +4,9 @@
 //! settings and the comment-threading parts.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::xml::{AttrValue, XmlReader};
 use quick_xml::events::attributes::Attribute;
@@ -1189,6 +1191,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                 };
                 let was_suppressed = state.alt_depth > 0;
                 let decls = declarations(&attrs);
+                ignorable.on_decls_changed(!decls.is_empty());
                 state.declared.push(decls);
                 note_unresolved_element(&mut state, &mut id, &[]);
                 record_root_profile(&mut state, is_root, &id);
@@ -1230,14 +1233,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     was_suppressed || grammar.is_attlist_tainted(),
                     (&state.declared, &[], complete_entities.as_ref().map(|_| &entity_decls)),
                 );
-                let own_ignorable = ignorable_uris(
+                let mc_ignorable = ignorable.enter_start(
                     &attrs,
                     reader.resolver(),
+                    id.ns,
+                    qname_prefix(e.name()),
                     !scope.is_active() || was_suppressed || grammar.is_attlist_tainted(),
-                    (&state.declared, &[], complete_entities.as_ref().map(|_| &entity_decls)),
+                    (&state.declared, complete_entities.as_ref().map(|_| &entity_decls)),
                 );
-                ignorable.push(own_ignorable);
-                let mc_ignorable = id.ns.is_some_and(|ns| ignorable.refcount(ns) > 0);
                 let ev = ElementEvent {
                     ns: id.ns,
                     local: &id.local,
@@ -1321,13 +1324,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     was_suppressed || grammar.is_attlist_tainted(),
                     (&state.declared, &decls, complete_entities.as_ref().map(|_| &entity_decls)),
                 );
-                let own_ignorable = ignorable_uris(
+                let mc_ignorable = ignorable.check_empty(
                     &attrs,
                     reader.resolver(),
+                    id.ns,
+                    qname_prefix(e.name()),
                     !scope.is_active() || was_suppressed || grammar.is_attlist_tainted(),
                     (&state.declared, &decls, complete_entities.as_ref().map(|_| &entity_decls)),
                 );
-                let mc_ignorable = id.ns.is_some_and(|ns| ignorable.refcount(ns) > 0 || own_ignorable.iter().any(|u| u.as_slice() == ns));
                 let ev = ElementEvent {
                     ns: id.ns,
                     local: &id.local,
@@ -1348,7 +1352,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                 restore_branch(&mut state, branch_prev);
             }
             Ok(Event::End(_)) => {
-                state.declared.pop();
+                ignorable.on_decls_changed(state.declared.pop().is_some_and(|d| !d.is_empty()));
                 ignorable.pop();
                 grammar.close(part, acc);
                 if let Some(f) = state.frames.pop() {
@@ -1472,9 +1476,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
     out
 }
 
-/// Read one markup-compatibility attribute (`mc:ProcessContent` or
-/// `mc:Ignorable`) for grammar evaluation, with the same delivery distinctions
-/// as [`attr_ns_grammar`].
+/// Read `mc:ProcessContent` for grammar evaluation, with the same delivery
+/// distinctions as [`attr_ns_grammar`].
 fn mc_attr(
     attrs: &[Attribute],
     res: &NamespaceResolver,
@@ -1485,7 +1488,7 @@ fn mc_attr(
     observation_contract! {
         rules: "-";
         collections: "type.BTreeMap*1,type.Vec*1";
-        scope: "one mc:ProcessContent or mc:Ignorable attribute value and the declarations of a resolved internal subset";
+        scope: "one mc:ProcessContent attribute value and the declarations of a resolved internal subset";
         loss: "delivered value longer than 8192 UTF-8 bytes, unresolvable DOCTYPE subset, or nested/markup entity reference (ValueUnreadable); unresolved attribute namespace prefix on matching local name (IdentityUnresolved)";
         fallback: "returns Missing in suppressed or ATTLIST-tainted content; distinguishes Missing, Present, ValueUnreadable, and IdentityUnresolved otherwise";
         package_loss: "independent";
@@ -1494,41 +1497,172 @@ fn mc_attr(
     if suppressed { GrammarAttrValue::Missing } else { attr_ns_grammar(attrs, res, NS_MC, name, context) }
 }
 
+/// Shared interned namespace URI and live active-declaration reference count.
+type IgnorableEntry = (Rc<[u8]>, Rc<Cell<usize>>);
+
 /// Tracks namespace URIs currently declared in `mc:Ignorable` scope with exact
-/// element-stack scoping and O(1) membership lookup.
+/// element-stack scoping, URI interning (`Rc<[u8]>`), and O(1) membership lookup.
 #[derive(Default)]
 struct IgnorableScope {
     /// Current element depth (incremented on every `Event::Start`, decremented
     /// on every `Event::End`, independent of suppression).
     depth: usize,
-    /// Sparse stack of `(depth, uris)` pushed only for elements whose own
+    /// Sparse stack of `(depth, entries)` pushed only for elements whose own
     /// `mc:Ignorable` attribute resolved at least one namespace URI.
-    frames: Vec<(usize, Vec<Vec<u8>>)>,
-    /// Reference count of active `mc:Ignorable` declarations per namespace URI.
-    counts: HashMap<Vec<u8>, usize>,
+    frames: Vec<(usize, Vec<IgnorableEntry>)>,
+    /// Active `mc:Ignorable` reference count keyed by interned namespace URI.
+    counts: HashMap<Rc<[u8]>, Rc<Cell<usize>>>,
+    /// Prefix -> interned `(uri, count)` cache valid until the next non-empty
+    /// `xmlns:*` declaration push or pop on `state.declared`.
+    prefix_cache: HashMap<String, IgnorableEntry>,
 }
 
 impl IgnorableScope {
-    /// Enter a start element, pushing any resolved `mc:Ignorable` URIs it
-    /// contributes at the new element depth.
-    fn push(&mut self, uris: Vec<Vec<u8>>) {
+    /// Clear the prefix-to-URI interning cache whenever an `xmlns:*` scope is
+    /// pushed or popped so cached bindings always reflect the active declarations.
+    fn on_decls_changed(&mut self, changed: bool) {
         observation_contract! {
             rules: "-";
-            collections: "field.counts*1,field.frames*1,type.Vec*2";
+            collections: "field.prefix_cache*2";
+            scope: "prefix-to-URI interning cache for in-scope mc:Ignorable declarations";
+            loss: "none";
+            fallback: "clears cached prefix bindings whenever an xmlns:* scope is pushed or popped";
+            package_loss: "independent";
+        }
+
+        if changed && !self.prefix_cache.is_empty() {
+            self.prefix_cache.clear();
+        }
+    }
+
+    /// Enter a start element, pushing its resolved `mc:Ignorable` URIs and
+    /// returning whether this element's own namespace is in active `mc:Ignorable`
+    /// scope.
+    fn enter_start(
+        &mut self,
+        attrs: &[Attribute],
+        res: &NamespaceResolver,
+        elem_ns: Option<&[u8]>,
+        elem_prefix: Option<&str>,
+        suppressed: bool,
+        context: (&[Vec<String>], Option<&BTreeMap<String, String>>),
+    ) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "type.BTreeMap*1,type.Vec*1";
+            scope: "one start element's mc:Ignorable scope entry and self-membership check";
+            loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
+            fallback: "maintains exact depth balance on every start tag and returns false when suppressed or absent";
+            package_loss: "independent";
+        }
+
+        self.push_from_element(attrs, res, suppressed, context);
+        !suppressed && elem_ns.is_some_and(|ns| self.is_active(ns, elem_prefix, true))
+    }
+
+    /// Check whether an empty element's namespace is in active `mc:Ignorable`
+    /// scope (inherited or declared on the empty element itself) without pushing
+    /// onto the element stack or copying URI bytes.
+    fn check_empty(
+        &self,
+        attrs: &[Attribute],
+        res: &NamespaceResolver,
+        elem_ns: Option<&[u8]>,
+        elem_prefix: Option<&str>,
+        suppressed: bool,
+        context: (&[Vec<String>], &[String], Option<&BTreeMap<String, String>>),
+    ) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "type.BTreeMap*1,type.Vec*1";
+            scope: "one empty element's inherited or self-declared mc:Ignorable membership check";
+            loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
+            fallback: "returns false with zero URI byte copying when suppressed, absent, or unmatched";
+            package_loss: "independent";
+        }
+
+        !suppressed
+            && elem_ns
+                .is_some_and(|ns| self.is_active(ns, elem_prefix, context.1.is_empty()) || empty_element_has_own_ignorable(attrs, res, ns, context))
+    }
+
+    /// Enter a start element, resolving and interning any `mc:Ignorable` URIs it
+    /// contributes at the new element depth without copying URI bytes that are
+    /// already active or cached in scope.
+    fn push_from_element(
+        &mut self,
+        attrs: &[Attribute],
+        res: &NamespaceResolver,
+        suppressed: bool,
+        context: (&[Vec<String>], Option<&BTreeMap<String, String>>),
+    ) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.counts*4,field.frames*1,field.prefix_cache*3,type.BTreeMap*1,type.HashSet*4,type.Vec*3";
             scope: "in-scope mc:Ignorable namespace URI refcounts across the active XML element stack";
-            loss: "unreadable mc:Ignorable values or unresolved/undeclared prefix tokens contribute nothing";
-            fallback: "sparse push only when uris is non-empty; exact structural depth balance on every start/end";
+            loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
+            fallback: "sparse push only when at least one URI resolves; interns URIs via Rc<[u8]> with zero byte copying on redeclaration and exact structural depth balance on every start/end";
             package_loss: "independent";
         }
 
         self.depth += 1;
-        if uris.is_empty() {
+        if suppressed {
             return;
         }
-        for uri in &uris {
-            *self.counts.entry(uri.clone()).or_insert(0) += 1;
+        let (declared, entities) = context;
+        let Some(attr) = find_mc_ignorable_attr(attrs, res, declared, &[]) else {
+            return;
+        };
+        let Some(v) = strict_ignorable_value(attr, entities) else {
+            return;
+        };
+        let mut seen_prefixes: HashSet<&str> = HashSet::new();
+        let mut seen_entries: HashSet<usize> = HashSet::new();
+        let mut frame: Vec<IgnorableEntry> = Vec::new();
+        for pfx in v.split([' ', '\t', '\r', '\n']) {
+            if pfx.is_empty() || pfx == "xml" || !is_xml_ncname(pfx) || !seen_prefixes.insert(pfx) {
+                continue;
+            }
+            let cached = self.prefix_cache.get(pfx).map(|(u, c)| (Rc::clone(u), Rc::clone(c)));
+            let entry = if let Some((cached_uri, cached_count)) = cached {
+                if cached_count.get() > 0 {
+                    (cached_uri, cached_count)
+                } else if let Some((live_uri, live_count)) = self.counts.get_key_value(&*cached_uri) {
+                    let pair = (Rc::clone(live_uri), Rc::clone(live_count));
+                    self.prefix_cache.insert(pfx.to_string(), (Rc::clone(&pair.0), Rc::clone(&pair.1)));
+                    pair
+                } else {
+                    self.counts.insert(Rc::clone(&cached_uri), Rc::clone(&cached_count));
+                    (cached_uri, cached_count)
+                }
+            } else {
+                if nearest_binding(declared, &[], pfx) != Binding::Resolved {
+                    continue;
+                }
+                let qname = format!("{pfx}:_");
+                let ResolveResult::Bound(Namespace(ns)) = res.resolve_attribute(QName(qname.as_bytes())).0 else {
+                    continue;
+                };
+                let pair = if let Some((live_uri, live_count)) = self.counts.get_key_value(ns) {
+                    (Rc::clone(live_uri), Rc::clone(live_count))
+                } else {
+                    let uri: Rc<[u8]> = Rc::from(ns);
+                    let count = Rc::new(Cell::new(0));
+                    self.counts.insert(Rc::clone(&uri), Rc::clone(&count));
+                    (uri, count)
+                };
+                self.prefix_cache.insert(pfx.to_string(), (Rc::clone(&pair.0), Rc::clone(&pair.1)));
+                pair
+            };
+            let entry_id = Rc::as_ptr(&entry.1) as usize;
+            if seen_entries.insert(entry_id) {
+                entry.1.set(entry.1.get() + 1);
+                frame.push(entry);
+            }
         }
-        self.frames.push((self.depth, uris));
+        if !frame.is_empty() {
+            self.frames.push((self.depth, frame));
+        }
     }
 
     /// Leave the current start element, decrementing refcounts for any
@@ -1536,7 +1670,7 @@ impl IgnorableScope {
     fn pop(&mut self) {
         observation_contract! {
             rules: "-";
-            collections: "field.counts*2,field.frames*2";
+            collections: "field.counts*1,field.frames*2";
             scope: "in-scope mc:Ignorable namespace URI refcounts across the active XML element stack";
             loss: "none";
             fallback: "exact structural depth balance on every end tag, removing URIs once refcount reaches zero";
@@ -1544,64 +1678,240 @@ impl IgnorableScope {
         }
 
         if self.frames.last().is_some_and(|(d, _)| *d == self.depth)
-            && let Some((_, uris)) = self.frames.pop()
+            && let Some((_, entries)) = self.frames.pop()
         {
-            for uri in uris {
-                if let Some(count) = self.counts.get_mut(&uri) {
-                    if *count <= 1 {
-                        self.counts.remove(&uri);
-                    } else {
-                        *count -= 1;
-                    }
+            for (uri, count) in entries {
+                let prev = count.get();
+                if prev <= 1 {
+                    count.set(0);
+                    self.counts.remove(&uri);
+                } else {
+                    count.set(prev - 1);
                 }
             }
         }
         self.depth = self.depth.saturating_sub(1);
     }
 
-    /// Return the active `mc:Ignorable` declaration count for `ns` (`0` when
-    /// none is in scope). Skips map lookup when no `mc:Ignorable` URI is in
-    /// scope.
-    fn refcount(&self, ns: &[u8]) -> usize {
+    /// Whether `ns` currently has an active `mc:Ignorable` declaration in scope.
+    /// Skips map lookup when no `mc:Ignorable` URI is in scope, and short-circuits
+    /// through the current-epoch prefix cache when safe.
+    fn is_active(&self, ns: &[u8], prefix: Option<&str>, use_prefix_cache: bool) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.counts*2";
+            collections: "field.counts*2,field.prefix_cache*1";
             scope: "in-scope mc:Ignorable namespace URI refcounts across the active XML element stack";
             loss: "unreadable mc:Ignorable values or unresolved/undeclared prefix tokens are absent";
-            fallback: "O(1) non-allocating lookup returning 0 when absent or no ignorable URIs are in scope";
+            fallback: "O(1) non-allocating lookup returning false when absent or no ignorable URIs are in scope";
             package_loss: "independent";
         }
 
-        if self.counts.is_empty() { 0 } else { self.counts.get(ns).copied().unwrap_or(0) }
+        if self.counts.is_empty() {
+            return false;
+        }
+        if use_prefix_cache
+            && let Some(pfx) = prefix
+            && let Some((_, count)) = self.prefix_cache.get(pfx)
+            && count.get() > 0
+        {
+            return true;
+        }
+        self.counts.get(ns).is_some_and(|count| count.get() > 0)
     }
 }
 
-/// Resolve the namespace URIs contributed by one element's `mc:Ignorable`
-/// attribute (if present and readable) through the in-scope namespace
-/// declarations. Unreadable values and undeclared/unresolved/non-NCName prefix
-/// tokens contribute nothing.
-fn ignorable_uris(
-    attrs: &[Attribute],
+/// Locate the single `mc:Ignorable` attribute on an element for grammar subtree
+/// removal, returning `None` if absent, duplicated in expanded name, or shadowed
+/// by an unresolved-prefix `*:Ignorable` attribute.
+fn find_mc_ignorable_attr<'a, 'b>(
+    attrs: &'a [Attribute<'b>],
     res: &NamespaceResolver,
-    suppressed: bool,
-    context: (&[Vec<String>], &[String], Option<&BTreeMap<String, String>>),
-) -> Vec<Vec<u8>> {
+    declared: &[Vec<String>],
+    extra: &[String],
+) -> Option<&'a Attribute<'b>> {
     observation_contract! {
         rules: "-";
-        collections: "type.BTreeMap*1,type.Vec*7";
-        scope: "one element's mc:Ignorable attribute resolved through in-scope namespace bindings";
-        loss: "unreadable mc:Ignorable value (>8192 bytes, unresolved entity/DOCTYPE) or unresolved/undeclared/malformed prefix token contributes nothing";
-        fallback: "returns empty Vec with zero allocation when absent, suppressed, or unreadable; deduplicates URIs per element";
+        collections: "type.Vec*1";
+        scope: "attribute list of one XML element scanned for mc:Ignorable identity";
+        loss: "duplicate expanded-name mc:Ignorable or unresolved-prefix *:Ignorable";
+        fallback: "returns None conservatively so ambiguous or duplicate mc:Ignorable attributes contribute zero URIs";
         package_loss: "independent";
     }
 
-    let GrammarAttrValue::Present(v) = mc_attr(attrs, res, b"Ignorable", suppressed, context) else {
-        return Vec::new();
+    let mut found: Option<&'a Attribute<'b>> = None;
+    for a in attrs {
+        if a.key.local_name().as_ref() != b"Ignorable" {
+            continue;
+        }
+        match res.resolve_attribute(a.key).0 {
+            ResolveResult::Bound(Namespace(ns)) if ns == NS_MC.as_bytes() => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(a);
+            }
+            ResolveResult::Unknown(p) if nearest_binding(declared, extra, &lossy(&p)) == Binding::Unresolved => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Append `text` to `out` with strict XML 1.0 §2.2 `Char` legality and §3.3.3
+/// attribute-value whitespace normalization (`\r\n`, `\r`, `\n`, `\t` -> `' '`),
+/// rejecting raw `'<'` (and `'&'` when `reject_amp` is `true` for entity
+/// replacement text) and bounding UTF-8 output length to `max_len`.
+fn push_strict_normalized_attr_text_bounded(out: &mut String, text: &str, max_len: usize, reject_amp: bool) -> Option<()> {
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        if ch == '<' || (reject_amp && ch == '&') || !craft_xml::is_xml_char(ch) {
+            return None;
+        }
+        if prev_cr {
+            prev_cr = false;
+            if ch == '\n' {
+                continue;
+            }
+        }
+        let emitted = match ch {
+            '\r' => {
+                prev_cr = true;
+                ' '
+            }
+            '\n' | '\t' => ' ',
+            _ => ch,
+        };
+        if out.len().saturating_add(emitted.len_utf8()) > max_len {
+            return None;
+        }
+        out.push(emitted);
+    }
+    Some(())
+}
+
+/// Strictly expand a raw `mc:Ignorable` attribute value against the resolved
+/// internal DOCTYPE entity subset under XML 1.0 legality (enforcing
+/// `craft_xml::is_xml_char`, lowercase `&#x` without sign, no raw `'<'`,
+/// plain-text declared internal entities only, and [`GRAMMAR_ATTR_MAX_LEN`]).
+fn strict_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, String>) -> Option<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1";
+        scope: "one mc:Ignorable attribute value and the declarations of a resolved internal subset under strict XML 1.0 legality";
+        loss: "XML-1.0-illegal character or raw '<', uppercase &#X, non-plain or undeclared entity reference, or >8192-byte UTF-8 output";
+        fallback: "returns None so the mc:Ignorable attribute contributes zero ignorable URIs";
+        package_loss: "independent";
+    }
+
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        push_strict_normalized_attr_text_bounded(&mut out, rest.get(..at)?, GRAMMAR_ATTR_MAX_LEN, false)?;
+        let after = rest.get(at + 1..)?;
+        let semi = after.find(';')?;
+        let name = after.get(..semi)?;
+        match name {
+            "lt" | "gt" | "amp" | "apos" | "quot" => {
+                if out.len() >= GRAMMAR_ATTR_MAX_LEN {
+                    return None;
+                }
+                out.push(match name {
+                    "lt" => '<',
+                    "gt" => '>',
+                    "amp" => '&',
+                    "apos" => '\'',
+                    _ => '"',
+                });
+            }
+            _ => {
+                if let Some(number) = name.strip_prefix('#') {
+                    let (digits, radix) = match number.strip_prefix('x') {
+                        Some(hex) => (hex, 16),
+                        None => (number, 10),
+                    };
+                    if digits.starts_with(['+', '-']) {
+                        return None;
+                    }
+                    let code = u32::from_str_radix(digits, radix).ok()?;
+                    let ch = char::from_u32(code).filter(|&c| craft_xml::is_xml_char(c))?;
+                    if out.len().saturating_add(ch.len_utf8()) > GRAMMAR_ATTR_MAX_LEN {
+                        return None;
+                    }
+                    out.push(ch);
+                } else {
+                    if !craft_xml::is_name(name) {
+                        return None;
+                    }
+                    let repl = decls.get(name)?;
+                    push_strict_normalized_attr_text_bounded(&mut out, repl, GRAMMAR_ATTR_MAX_LEN, true)?;
+                }
+            }
+        }
+        rest = after.get(semi + 1..)?;
+    }
+    push_strict_normalized_attr_text_bounded(&mut out, rest, GRAMMAR_ATTR_MAX_LEN, false)?;
+    Some(out)
+}
+
+/// Read one `mc:Ignorable` attribute value for grammar subtree removal under
+/// strict XML 1.0 legality: uses operative [`crate::xml::attr_value`] bounded to
+/// [`GRAMMAR_ATTR_MAX_LEN`] bytes, or strictly expands plain-text general
+/// entities from a resolved internal DOCTYPE subset when `entities` is `Some`.
+fn strict_ignorable_value(attr: &Attribute, entities: Option<&BTreeMap<String, String>>) -> Option<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1";
+        scope: "one mc:Ignorable attribute value under strict XML 1.0 legality and optional resolved internal-subset entity expansion";
+        loss: "XML-1.0-illegal syntax/characters, unresolved or non-plain general entity, or >8192-byte UTF-8 output";
+        fallback: "returns None so the attribute contributes zero ignorable URIs";
+        package_loss: "independent";
+    }
+
+    let parsed = crate::xml::attr_value(attr)?;
+    if let Some(operative) = parsed.into_operative() {
+        return (operative.len() <= GRAMMAR_ATTR_MAX_LEN).then_some(operative);
+    }
+    entities.and_then(|decls| strict_expand_ignorable_entities(&attr.value, decls))
+}
+
+/// Return the UTF-8 namespace prefix before `:` on a qualified XML name, if any.
+fn qname_prefix<'a>(name: QName<'a>) -> Option<&'a str> {
+    let raw = name.into_inner();
+    let colon = raw.iter().position(|&b| b == b':')?;
+    std::str::from_utf8(raw.get(..colon)?).ok()
+}
+
+/// Check whether an `Event::Empty` element's own `mc:Ignorable` attribute
+/// resolves any prefix token to `target_ns`, comparing borrowed namespace slices
+/// with zero URI byte copying.
+fn empty_element_has_own_ignorable(
+    attrs: &[Attribute],
+    res: &NamespaceResolver,
+    target_ns: &[u8],
+    context: (&[Vec<String>], &[String], Option<&BTreeMap<String, String>>),
+) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1,type.HashSet*2,type.Vec*1";
+        scope: "one empty element's own mc:Ignorable attribute checked against its borrowed namespace URI";
+        loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
+        fallback: "returns false with zero URI byte copying when absent, unreadable, or no prefix resolves to target_ns";
+        package_loss: "independent";
+    }
+
+    let (declared, extra, entities) = context;
+    let Some(attr) = find_mc_ignorable_attr(attrs, res, declared, extra) else {
+        return false;
     };
-    let (declared, extra, _) = context;
-    let mut uris: Vec<Vec<u8>> = Vec::new();
-    for pfx in v.split_whitespace() {
-        if !is_xml_ncname(pfx) {
+    let Some(v) = strict_ignorable_value(attr, entities) else {
+        return false;
+    };
+    let mut seen_prefixes: HashSet<&str> = HashSet::new();
+    for pfx in v.split([' ', '\t', '\r', '\n']) {
+        if pfx.is_empty() || pfx == "xml" || !is_xml_ncname(pfx) || !seen_prefixes.insert(pfx) {
             continue;
         }
         if nearest_binding(declared, extra, pfx) != Binding::Resolved {
@@ -1609,12 +1919,12 @@ fn ignorable_uris(
         }
         let qname = format!("{pfx}:_");
         if let ResolveResult::Bound(Namespace(ns)) = res.resolve_attribute(QName(qname.as_bytes())).0
-            && !uris.iter().any(|u| u.as_slice() == ns)
+            && ((ns.as_ptr() == target_ns.as_ptr() && ns.len() == target_ns.len()) || ns == target_ns)
         {
-            uris.push(ns.to_vec());
+            return true;
         }
     }
-    uris
+    false
 }
 
 /// Whether one element's `mc:ProcessContent` attribute activates conservative
