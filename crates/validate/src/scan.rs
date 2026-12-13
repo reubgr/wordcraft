@@ -1514,6 +1514,8 @@ struct IgnorableScope {
     // Binding records and interned URIs are append-only for one part.
     // Index zero is unused in both id spaces.
     states: Vec<BindingState>,
+    // Retain the owned declaration value and cache its URI id on first use.
+    binding_bytes: Vec<Option<String>>,
     binding_uri: Vec<Option<u32>>,
     interner: HashMap<Rc<[u8]>, u32>,
     uri_counts: Vec<usize>,
@@ -1527,9 +1529,9 @@ impl Default for IgnorableScope {
         observation_contract! {
             rules: "-";
             collections: "type.HashMap*2,type.Vec*2";
-            scope: "initial binding records, URI interner and activation counts for one part";
+            scope: "initial binding records, retained values, lazy URI interner and activation counts for one part";
             loss: "none";
-            fallback: "reserve binding and URI id zero and begin with no current bindings or frames";
+            fallback: "reserve binding and URI id zero with no retained value or cached id and start with an empty interner";
             package_loss: "independent";
         }
 
@@ -1538,6 +1540,7 @@ impl Default for IgnorableScope {
             active_total: 0,
             next_id: 1,
             states: vec![BindingState::Unresolved],
+            binding_bytes: vec![None],
             binding_uri: vec![None],
             interner: HashMap::new(),
             uri_counts: vec![0],
@@ -1554,10 +1557,10 @@ impl IgnorableScope {
     fn apply_bindings(&mut self, attrs: &[Attribute]) -> Vec<(String, Option<u64>)> {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_uri*2,field.current*2,field.interner*2,field.states*2,field.uri_counts*2,type.HashSet*1,type.Vec*2";
-            scope: "declarations in resolver order on one start or empty element, with URI ids interned for the part";
-            loss: "empty values reset the slot and unreadable values or duplicate keys poison it, leaving no bound URI";
-            fallback: "reuse ids for equal URIs and save the prior binding id once per slot for restoration";
+            collections: "field.binding_bytes*2,field.binding_uri*2,field.current*2,field.states*2,type.HashSet*1,type.Vec*2";
+            scope: "declarations in resolver order on one start or empty element, retaining bound values without interning";
+            loss: "empty values reset the slot and unreadable values or duplicate keys poison it, leaving neither bytes nor a cached URI id";
+            fallback: "defer URI lookup until first use and save the prior binding id once per slot for restoration";
             package_loss: "independent";
         }
 
@@ -1574,29 +1577,20 @@ impl IgnorableScope {
                 && let Some(&id) = self.current.get(&slot)
             {
                 self.states[id as usize] = BindingState::Unresolved;
+                self.binding_bytes[id as usize] = None;
                 self.binding_uri[id as usize] = None;
                 continue;
             }
-            let (state, uri_id) = match crate::xml::attr_value(attr).as_ref().and_then(AttrValue::operative) {
-                Some("") => (BindingState::Reset, None),
-                Some(value) => {
-                    let bytes = value.as_bytes();
-                    let uri_id = if let Some(&id) = self.interner.get(bytes) {
-                        id
-                    } else {
-                        let id = self.uri_counts.len() as u32;
-                        self.interner.insert(Rc::from(bytes), id);
-                        self.uri_counts.push(0);
-                        id
-                    };
-                    (BindingState::Bound, Some(uri_id))
-                }
+            let (state, bytes) = match crate::xml::attr_value(attr).and_then(AttrValue::into_operative) {
+                Some(value) if value.is_empty() => (BindingState::Reset, None),
+                Some(value) => (BindingState::Bound, Some(value)),
                 None => (BindingState::Unresolved, None),
             };
             let id = self.next_id;
             self.next_id += 1;
             self.states.push(state);
-            self.binding_uri.push(uri_id);
+            self.binding_bytes.push(bytes);
+            self.binding_uri.push(None);
             let old = self.current.insert(slot.clone(), id);
             // A record stamped on this element already has an undo entry.
             if old.is_none_or(|prior| prior < first_id) {
@@ -1641,27 +1635,44 @@ impl IgnorableScope {
         }
     }
 
-    fn bound_uri_id(&self, key: &str) -> Option<u32> {
+    fn bound_uri_id(&mut self, key: &str) -> Option<u32> {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_uri*1,field.current*1,field.states*1";
-            scope: "interned URI of the current declaration for one prefix or the default slot";
-            loss: "reset or unresolved declarations hide inherited bindings";
-            fallback: "return no URI id for absent or unusable bindings";
+            collections: "field.binding_bytes*1,field.binding_uri*2,field.current*1,field.interner*2,field.states*1,field.uri_counts*2";
+            scope: "first use of a current binding interns its retained URI in the part's insert-only table and caches the id on the record";
+            loss: "reset or unresolved declarations hide inherited bindings and yield no URI id, as do absent bindings";
+            fallback: "return the cached id or look up the bytes, allocating a shared slice and zero count only for a new URI";
             package_loss: "independent";
         }
 
         let &id = self.current.get(key)?;
-        if self.states[id as usize] == BindingState::Bound { self.binding_uri[id as usize] } else { None }
+        let record = id as usize;
+        if self.states[record] != BindingState::Bound {
+            return None;
+        }
+        if let Some(uri) = self.binding_uri[record] {
+            return Some(uri);
+        }
+        let bytes = self.binding_bytes[record].as_ref()?.as_bytes();
+        let uri = if let Some(&uri) = self.interner.get(bytes) {
+            uri
+        } else {
+            let uri = self.uri_counts.len() as u32;
+            self.interner.insert(Rc::from(bytes), uri);
+            self.uri_counts.push(0);
+            uri
+        };
+        self.binding_uri[record] = Some(uri);
+        Some(uri)
     }
 
-    fn is_active(&self, elem_prefix: Option<&str>) -> bool {
+    fn is_active(&mut self, elem_prefix: Option<&str>) -> bool {
         observation_contract! {
             rules: "-";
             collections: "field.uri_counts*1";
-            scope: "activation count for the URI of the element's current binding, including aliases";
+            scope: "activation count for the element's lazily interned URI, including aliases";
             loss: "missing prefix keys or unusable bindings have no URI to match";
-            fallback: "return false without looking up a slot when no URIs are active";
+            fallback: "return false before slot lookup or interning when no URIs are active";
             package_loss: "independent";
         }
 
@@ -6967,7 +6978,7 @@ mod tests {
         declared.push(declarations(&attrs));
         scope.enter_start(&attrs, reader.resolver(), Some(""), false, (&declared, Some(&entities)));
         let outer = scope.current["x"];
-        let outer_uri = scope.binding_uri[outer as usize].expect("outer x is bound");
+        let outer_uri = scope.bound_uri_id("x").expect("outer x is bound");
         assert!(scope.current["mc"] < outer);
         assert!(scope.is_active(Some("x")));
 
@@ -6982,7 +6993,7 @@ mod tests {
             assert_eq!(active, same_uri);
             assert!(scope.current["x"] > last);
             last = scope.current["x"];
-            let child_uri = scope.binding_uri[last as usize].expect("child x is bound");
+            let child_uri = scope.bound_uri_id("x").expect("child x is bound");
             assert_eq!(child_uri == outer_uri, same_uri);
             assert_eq!(scope.is_active(Some("x")), same_uri);
             buf.clear();
@@ -7006,7 +7017,7 @@ mod tests {
         // No NCName token denotes the default slot. Seed its count to make
         // stale membership observable through check_empty on both siblings.
         let default_id = scope.current[""];
-        let default_uri = scope.binding_uri[default_id as usize].expect("default namespace is bound");
+        let default_uri = scope.bound_uri_id("").expect("default namespace is bound");
         scope.uri_counts[default_uri as usize] = 1;
         scope.active_total = 1;
         for expected in [b"urn:y", b"urn:x"] {
