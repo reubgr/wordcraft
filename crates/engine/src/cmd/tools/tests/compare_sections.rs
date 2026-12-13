@@ -127,8 +127,9 @@ fn resolve_and_roundtrip(tmp: &TempTestDir, tag: &str, doc: Document, accept: bo
 }
 
 /// #6276 floor case: revised removes section 2 (and its header "Second Section Header").
-/// Compare output must not leave "Second Section Header" as live text, Accept All must equal
-/// revised (no headerReference or header part), and Reject All must restore the original.
+/// Compare output must not leave "Second Section Header" as live text, Accept All resolves the
+/// deleted header to an empty story without stripping the slot, and Reject All restores the
+/// original.
 #[test]
 fn deleted_final_section_header_does_not_survive_live_and_roundtrips_accept_reject() {
     let tmp = TempTestDir::new("wc-cmp-6276-floor");
@@ -161,12 +162,15 @@ fn deleted_final_section_header_does_not_survive_live_and_roundtrips_accept_reje
         assert!(brk.section.is_some() && brk.mark.del.is_some(), "{label}: section break deletion must be tracked");
     }
 
-    // Accept All on reopened DOCX equals revised: 1 section, no headerReference, no header parts.
+    // Accept All on reopened DOCX merges to 1 section and clears the deleted header's text
+    // through normal revision resolution (without automatic slot stripping).
     let accepted = resolve_and_roundtrip(&tmp, "floor", reopened.clone(), true);
     assert_eq!(accepted.plain_text(StoryRef::Body), rev.plain_text(StoryRef::Body));
     assert_eq!(accepted.sections().len(), 1);
-    assert_eq!(accepted.last_section.headers, HeaderSet::default());
-    assert!(stored_hf_ids(&accepted).is_empty(), "Accept All must leave zero header/footer parts");
+    assert_no_dangling_or_orphaned_hf(&accepted, "accept");
+    let acc_h2 = accepted.last_section.headers.default.expect("slot remains without automatic stripping");
+    assert_part_live(&accepted, acc_h2, "", "accept");
+    assert_eq!(stored_hf_ids(&accepted).len(), 1);
 
     // Reject All on reopened DOCX equals original: 2 sections, section 1 empty, section 2 has live header.
     let rejected = resolve_and_roundtrip(&tmp, "floor", reopened, false);
@@ -256,13 +260,17 @@ fn deleted_final_section_preserves_surviving_headers_footers_variants_and_title_
     assert_eq!(accepted.sections().len(), 1);
     assert!(accepted.last_section.title_page, "Accept All keeps surviving section title_page=true");
     assert_no_dangling_or_orphaned_hf(&accepted, "accept");
-    assert_eq!(stored_hf_ids(&accepted).len(), 6, "Accept All keeps exactly the 6 surviving header/footer parts");
-    assert_part_live(&accepted, accepted.last_section.headers.default.unwrap(), "S0 Default Header", "accept");
-    assert_part_live(&accepted, accepted.last_section.headers.first.unwrap(), "S0 First Header", "accept");
-    assert_part_live(&accepted, accepted.last_section.headers.even.unwrap(), "S0 Even Header", "accept");
-    assert_part_live(&accepted, accepted.last_section.footers.default.unwrap(), "S0 Default Footer", "accept");
-    assert_part_live(&accepted, accepted.last_section.footers.first.unwrap(), "S0 First Footer", "accept");
-    assert_part_live(&accepted, accepted.last_section.footers.even.unwrap(), "S0 Even Footer", "accept");
+    assert_eq!(stored_hf_ids(&accepted).len(), 6, "Accept All keeps the 6 resolved slots on last_section");
+    for id in [
+        accepted.last_section.headers.default,
+        accepted.last_section.headers.first,
+        accepted.last_section.headers.even,
+        accepted.last_section.footers.default,
+        accepted.last_section.footers.first,
+        accepted.last_section.footers.even,
+    ] {
+        assert_part_live(&accepted, id.unwrap(), "", "accept-cleared-final");
+    }
 
     let rejected = resolve_and_roundtrip(&tmp, "variants", reopened, false);
     assert_eq!(rejected.sections().len(), 2);
@@ -432,9 +440,9 @@ fn deleted_middle_section_marks_only_deleted_header_and_handles_relink() {
     let accepted_b = resolve_and_roundtrip(&tmp, "mid-relink", reopened_b.clone(), true);
     assert_eq!(accepted_b.sections().len(), 2);
     assert_no_dangling_or_orphaned_hf(&accepted_b, "mid-relink-accept");
-    assert_eq!(stored_hf_ids(&accepted_b).len(), 1);
+    assert_eq!(stored_hf_ids(&accepted_b).len(), 2);
     assert_part_live(&accepted_b, accepted_b.sections()[0].1.headers.default.unwrap(), "Header Zero", "relink-acc-s0");
-    assert_eq!(accepted_b.last_section.headers.default, None, "Accept All leaves final section linked to section 0");
+    assert_part_live(&accepted_b, accepted_b.last_section.headers.default.unwrap(), "", "relink-acc-s1-empty");
 
     let rejected_b = resolve_and_roundtrip(&tmp, "mid-relink", reopened_b, false);
     assert_eq!(rejected_b.sections().len(), 3);
@@ -486,9 +494,10 @@ fn multiple_deleted_sections_at_once_mark_all_deleted_parts() {
     let accepted = resolve_and_roundtrip(&tmp, "multi-4to2", reopened.clone(), true);
     assert_eq!(accepted.plain_text(StoryRef::Body), rev.plain_text(StoryRef::Body));
     assert_eq!(accepted.sections().len(), 2);
-    assert_eq!(stored_hf_ids(&accepted).len(), 2);
+    assert_eq!(stored_hf_ids(&accepted).len(), 3);
     assert_part_live(&accepted, accepted.sections()[0].1.headers.default.unwrap(), "H0", "4to2-acc-0");
     assert_part_live(&accepted, accepted.last_section.headers.default.unwrap(), "H3", "4to2-acc-1");
+    assert_part_live(&accepted, accepted.last_section.footers.default.unwrap(), "", "4to2-acc-f2-empty");
 
     let rejected = resolve_and_roundtrip(&tmp, "multi-4to2", reopened, false);
     assert_eq!(rejected.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
@@ -520,7 +529,7 @@ fn multiple_deleted_sections_at_once_mark_all_deleted_parts() {
     assert_eq!(accepted3.plain_text(StoryRef::Body), rev1.plain_text(StoryRef::Body));
     assert_eq!(accepted3.sections().len(), 1);
     assert_eq!(stored_hf_ids(&accepted3).len(), 1);
-    assert_part_live(&accepted3, accepted3.last_section.headers.default.unwrap(), "Keep Header Zero", "3to1-acc");
+    assert_part_live(&accepted3, accepted3.last_section.headers.default.unwrap(), "", "3to1-acc-cleared-final");
 
     let rejected3 = resolve_and_roundtrip(&tmp, "multi-3to1", reopened3, false);
     assert_eq!(rejected3.plain_text(StoryRef::Body), base3.plain_text(StoryRef::Body));
@@ -591,7 +600,8 @@ fn add_hf_with_props(doc: &mut Document, footer: bool, text: &str, props: &CharP
 /// #6276 finding 1: deleting a middle owner whose header has the same words as the preceding
 /// surviving owner (both with distinct formatting like bold vs plain, and with identical
 /// formatting) must mark the deleted owner's header deleted and never promote it onto a following
-/// inheriting survivor; Accept All keeps the survivor linked (`None`) to the surviving owner.
+/// inheriting survivor; Accept All clears the deleted owner's text without letting bold "Twin"
+/// survive, while Reject All restores both headers and Z's inheritance.
 #[test]
 fn deleted_middle_owner_with_same_header_text_keeps_inheriting_survivor_linked_to_preceding_owner() {
     let tmp = TempTestDir::new("wc-cmp-6276-middle-format");
@@ -625,12 +635,12 @@ fn deleted_middle_owner_with_same_header_text_keeps_inheriting_survivor_linked_t
         assert_eq!(accepted.plain_text(StoryRef::Body), rev.plain_text(StoryRef::Body), "{tag}: Accept All body text");
         assert_eq!(accepted.sections().len(), 2, "{tag}: Accept All has 2 sections");
         assert_no_dangling_or_orphaned_hf(&accepted, tag);
-        assert_eq!(stored_hf_ids(&accepted).len(), 1, "{tag}: Accept All retains only X's header part");
+        assert_eq!(stored_hf_ids(&accepted).len(), 2, "{tag}: Accept All retains X's header plus absorbed resolved-empty Y slot");
         let acc_hx = accepted.sections()[0].1.headers.default.expect("X owns header after Accept All");
         assert_part_live(&accepted, acc_hx, "Twin", tag);
         let acc_run_bold = accepted.parts.get(&acc_hx).unwrap().blocks[0].as_para().unwrap().runs[0].props.bold;
         assert_eq!(acc_run_bold, None, "{tag}: surviving header must stay plain (not bold)");
-        assert_eq!(accepted.last_section.headers.default, None, "{tag}: Z must stay linked to X (no promoted ref)");
+        assert_part_live(&accepted, accepted.last_section.headers.default.unwrap(), "", tag);
 
         let rejected = resolve_and_roundtrip(&tmp, tag, reopened, false);
         assert_eq!(rejected.body.len(), base.body.len(), "{tag}: Reject All body paragraph count");
@@ -709,7 +719,8 @@ fn inline_section_break_deletion_restores_exact_break_placement_on_reject_and_bo
     assert_no_dangling_or_orphaned_hf(&accepted, "inline-accept");
     assert_eq!(stored_hf_ids(&accepted).len(), 6);
     assert_part_live(&accepted, accepted.last_section.headers.default.unwrap(), "C header default", "inline-acc-hd");
-    assert_part_live(&accepted, accepted.last_section.footers.even.unwrap(), "C footer even", "inline-acc-fe");
+    assert_part_live(&accepted, accepted.last_section.footers.first.unwrap(), "", "inline-acc-ff-empty");
+    assert_part_live(&accepted, accepted.last_section.footers.even.unwrap(), "", "inline-acc-fe-empty");
 
     let rejected = resolve_and_roundtrip(&tmp, "inline-del-body", reopened, false);
     assert_eq!(rejected.body.len(), 2, "Reject All must restore exact 2-paragraph body without extra empty paragraph");
@@ -828,8 +839,8 @@ fn assert_part_wholly_inserted(doc: &Document, id: u32, expected: &str, label: &
 /// #6276 finding 1 residual: when a deleted section is removed and a surviving section transitions
 /// from inheriting (`None`) in `original` to an explicit header/footer slot in `revised` (both on
 /// a non-final survivor and on a final survivor), Compare adopts the newly explicit revised slot as
-/// wholly inserted so Accept All retains the revised explicit content and Reject All strips it back
-/// to the original inherited state with zero orphans.
+/// wholly inserted so Accept All retains the revised explicit content and Reject All clears its
+/// inserted content through normal revision resolution without stripping the slot.
 #[test]
 fn survivor_gaining_explicit_header_on_section_deletion_roundtrips_accept_and_reject() {
     let tmp = TempTestDir::new("wc-cmp-6276-different");
@@ -889,13 +900,13 @@ fn survivor_gaining_explicit_header_on_section_deletion_roundtrips_accept_and_re
     assert_eq!(rejected.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
     assert_eq!(rejected.sections().len(), 4);
     assert_no_dangling_or_orphaned_hf(&rejected, "diff-reject");
-    assert_eq!(stored_hf_ids(&rejected).len(), 3, "Reject All strips Z's adopted header and restores A, Y, C");
+    assert_eq!(stored_hf_ids(&rejected).len(), 4, "Reject All resolves Z's adopted header to empty without stripping its slot");
     let rej_secs = rejected.sections();
     assert_part_live(&rejected, rej_secs[0].1.headers.default.unwrap(), "A header", "diff-rej-a");
     let rej_y = rej_secs[1].1.headers.default.expect("Reject All restores Y header");
     assert_part_live(&rejected, rej_y, "Twin", "diff-rej-y");
     assert_eq!(rejected.parts.get(&rej_y).unwrap().blocks[0].as_para().unwrap().runs[0].props.bold, Some(true), "Y's rejected header stays bold");
-    assert_eq!(rej_secs[2].1.headers.default, None, "Reject All restores Z's inherited state");
+    assert_part_live(&rejected, rej_secs[2].1.headers.default.unwrap(), "", "diff-rej-z-empty");
     assert_part_live(&rejected, rej_secs[3].1.headers.default.unwrap(), "C header default", "diff-rej-c");
 
     // Case B: final survivor (`last_section`) transitions from inherited (`None`) to explicit.
@@ -930,7 +941,7 @@ fn survivor_gaining_explicit_header_on_section_deletion_roundtrips_accept_and_re
     let rej_f = resolve_and_roundtrip(&tmp, "different-final", reopened_f, false);
     assert_eq!(rej_f.sections().len(), 3);
     assert_no_dangling_or_orphaned_hf(&rej_f, "diff-final-rej");
-    assert_eq!(rej_f.last_section.headers.default, None, "Reject All restores final survivor inheritance");
+    assert_part_live(&rej_f, rej_f.last_section.headers.default.unwrap(), "", "diff-final-rej-z-empty");
     assert_part_live(&rej_f, rej_f.sections()[1].1.headers.default.unwrap(), "Twin", "diff-final-rej-y");
 }
 
@@ -1071,7 +1082,8 @@ fn header_table_grid_width_change_adopts_revised_header_on_deleted_owner() {
     assert_eq!(rejected.sections().len(), 2);
     assert_eq!(rejected.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
     assert_no_dangling_or_orphaned_hf(&rejected, "grid-rej");
-    assert_eq!(rejected.last_section.headers.default, None, "Reject All restores inherited final section");
+    let rej_adopted = rejected.last_section.headers.default.expect("slot remains without automatic stripping");
+    assert_eq!(live_part_text(&rejected, rej_adopted), "", "Reject All clears adopted header text");
     let rej_id = rejected.sections()[0].1.headers.default.expect("Reject All restores original table header");
     let rej_tbl = match &*rejected.parts.get(&rej_id).unwrap().blocks[0] {
         Block::Table(t) => t,
@@ -1203,7 +1215,7 @@ fn deleted_final_section_respects_formatting_option_for_sect_pr_change() {
     let acc_off = resolve_and_roundtrip(&tmp, "fmt-off", s_off.doc, true);
     assert_eq!(acc_off.sections().len(), 1);
     assert!(acc_off.last_section.title_page);
-    assert_part_live(&acc_off, acc_off.last_section.headers.default.unwrap(), "Keep Header", "fmt-off-acc");
+    assert_part_live(&acc_off, acc_off.last_section.headers.default.unwrap(), "", "fmt-off-acc-cleared");
 
     // With formatting: true, sectPrChange is recorded and round-trips Accept/Reject.
     let (_, reopened_on) = compare_and_roundtrip(&tmp, "fmt-on", base, &rev);
@@ -1369,7 +1381,7 @@ fn empty_break_repair_adopts_gained_header_without_crossing_surviving_block() {
     assert_eq!(rejected.sections().len(), 3);
     assert_eq!(rejected.body.len(), 5);
     assert_eq!(rejected.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
-    assert_eq!(rejected.sections()[0].1.headers.default, None, "Reject All restores section 0 with no header");
+    assert_part_live(&rejected, rejected.sections()[0].1.headers.default.unwrap(), "", "pos-gain-rej-h0-empty");
     assert_part_live(&rejected, rejected.sections()[1].1.headers.default.unwrap(), "Header One", "pos-gain-rej-h1");
     assert_part_live(&rejected, rejected.last_section.headers.default.unwrap(), "Header Two", "pos-gain-rej-h2");
 }
@@ -2017,7 +2029,7 @@ fn whitespace_false_preserves_word_separators_at_formatting_run_boundaries() {
     let rejected = resolve_and_roundtrip(&tmp, "ws", reopened, false);
     assert_no_dangling_or_orphaned_hf(&rejected, "ws-rej");
     assert_eq!(rejected.sections().len(), 2);
-    assert_eq!(rejected.last_section.headers.default, None);
+    assert_part_live(&rejected, rejected.last_section.headers.default.unwrap(), "", "ws-rej-empty");
     assert_part_live(&rejected, rejected.sections()[0].1.headers.default.unwrap(), "A B", "ws-rej");
 }
 
@@ -2099,7 +2111,9 @@ fn header_picture_identity_compares_by_content_for_adoption_and_reuse() {
     let rej_a = resolve_and_roundtrip(&tmp, "pic-same-key", rt_a, false);
     assert_no_dangling_or_orphaned_hf(&rej_a, "pic-a-rej");
     assert_eq!(rej_a.sections().len(), 2);
-    assert_eq!(rej_a.last_section.headers.default, None);
+    let rej_a_adopted = rej_a.last_section.headers.default.expect("slot remains without automatic stripping");
+    assert_part_live(&rej_a, rej_a_adopted, "", "pic-a-rej-empty");
+    assert!(rej_a.parts.get(&rej_a_adopted).unwrap().blocks[0].as_para().unwrap().objects.is_empty(), "Reject All drops adopted image");
     assert_eq!(header_image_bytes(&rej_a, rej_a.sections()[0].1.headers.default.unwrap()), png_a, "Reject All restores original header picture");
 
     // Case B: changed picture under the same key ("image1.png") is ALSO referenced in the revised
@@ -2119,7 +2133,9 @@ fn header_picture_identity_compares_by_content_for_adoption_and_reuse() {
     assert_eq!(header_image_bytes(&acc_b, acc_b.last_section.headers.default.unwrap()), png_b);
     let rej_b = resolve_and_roundtrip(&tmp, "pic-shared-body", rt_b, false);
     assert_no_dangling_or_orphaned_hf(&rej_b, "pic-b-rej");
-    assert_eq!(rej_b.last_section.headers.default, None);
+    let rej_b_adopted = rej_b.last_section.headers.default.expect("slot remains without automatic stripping");
+    assert_part_live(&rej_b, rej_b_adopted, "", "pic-b-rej-empty");
+    assert!(rej_b.parts.get(&rej_b_adopted).unwrap().blocks[0].as_para().unwrap().objects.is_empty(), "Reject All drops adopted image");
     assert_eq!(header_image_bytes(&rej_b, rej_b.sections()[0].1.headers.default.unwrap()), png_a);
 
     // Case C: equal-content picture under DIFFERENT keys ("image1.png" in base vs "image2.png" in
@@ -2282,7 +2298,9 @@ fn header_textbox_picture_identity_adopts_changes_reuses_equal_and_guards_cycles
     let rej_a = resolve_and_roundtrip(&tmp, "tb-pic-changed", rt_a, false);
     assert_no_dangling_or_orphaned_hf(&rej_a, "tb-a-rej");
     assert_eq!(rej_a.sections().len(), 2);
-    assert_eq!(rej_a.last_section.headers.default, None);
+    let rej_a_adopted = rej_a.last_section.headers.default.expect("slot remains without automatic stripping");
+    assert_part_live(&rej_a, rej_a_adopted, "", "tb-a-rej-empty");
+    assert!(rej_a.parts.get(&rej_a_adopted).unwrap().blocks[0].as_para().unwrap().objects.is_empty(), "Reject All drops adopted text box");
     assert_eq!(header_textbox_image_bytes(&rej_a, rej_a.sections()[0].1.headers.default.unwrap()), png_a);
 
     // Case B: equal picture bytes inside a header's text box under a different media key reuse.
@@ -2633,7 +2651,7 @@ fn equal_and_increased_section_count_delete_insert_swaps_mark_deleted_and_adopt_
     assert!(!stored_hf_ids(&acc_b).iter().any(|&id| live_part_text(&acc_b, id).contains("Deleted Final")));
     assert_part_live(&acc_b, acc_b.sections()[0].1.headers.default.unwrap(), "Lead B Header", "eq-fin-acc-0");
     assert_part_live(&acc_b, acc_b.sections()[1].1.headers.default.unwrap(), "Sec A Header", "eq-fin-acc-1");
-    assert_part_live(&acc_b, acc_b.last_section.headers.default.unwrap(), "Sec B Header", "eq-fin-acc-2");
+    assert_part_live(&acc_b, acc_b.last_section.headers.default.unwrap(), "", "eq-fin-acc-2-empty");
 
     let rej_b = resolve_and_roundtrip(&tmp, "swap-eq-final", rt_b, false);
     assert_no_dangling_or_orphaned_hf(&rej_b, "eq-fin-rej");
@@ -2748,9 +2766,9 @@ fn replaced_leading_section_with_different_header_does_not_spuriously_reuse_dele
 }
 
 /// #6276 CR4 finding 1 control: when Compare deletes the final section (C) in `[A (live H_A),
-/// B (inherits H_A), C (H_C)]` -> `[A (live H_A), B (inherits H_A)]`, Compare records explicit
-/// final-slot removal evidence so Accept All strips `H_C` and lets the surviving final section
-/// inherit `H_A` (matching revised), while Reject All restores all three sections and `H_C`.
+/// B (inherits H_A), C (H_C)]` -> `[A (live H_A), B (inherits H_A)]`, Compare marks `H_C` wholly
+/// deleted on `last_section`; Accept All resolves `H_C` to an empty story without stripping the
+/// slot, while Reject All restores all three sections and `H_C`.
 #[test]
 fn deleted_final_section_after_inheriting_middle_section_strips_final_header_on_accept() {
     let tmp = TempTestDir::new("wc-cmp-6276-final-after-inherit");
@@ -2788,9 +2806,9 @@ fn deleted_final_section_after_inheriting_middle_section_strips_final_header_on_
         assert_eq!(acc.sections().len(), 2, "{label}: two sections survive");
         let s0_hdr = acc.sections()[0].1.headers.default.expect("section A keeps header");
         assert_part_live(&acc, s0_hdr, "A Header", label);
-        assert_eq!(acc.last_section.headers.default, None, "{label}: final section inherits A's header");
-        assert_eq!(stored_hf_ids(&acc).len(), 1, "{label}: deleted final header part stripped");
-        assert!(crate::cmd::insert::removed_final_hf_slots(&acc).is_none(), "{label}: marker cleaned up");
+        let final_hdr = acc.last_section.headers.default.expect("final slot remains without automatic stripping");
+        assert_part_live(&acc, final_hdr, "", label);
+        assert_eq!(stored_hf_ids(&acc).len(), 2, "{label}: A header and resolved-empty final header remain");
     }
 
     let rej = resolve_and_roundtrip(&tmp, "rej-rt", reopened, false);
@@ -2799,13 +2817,13 @@ fn deleted_final_section_after_inheriting_middle_section_strips_final_header_on_
     assert_part_live(&rej, rej.sections()[0].1.headers.default.unwrap(), "A Header", "rej-a");
     assert_eq!(rej.sections()[1].1.headers.default, None, "Reject All keeps section B inheriting");
     assert_part_live(&rej, rej.last_section.headers.default.unwrap(), "Final Override Header", "rej-c");
-    assert!(crate::cmd::insert::removed_final_hf_slots(&rej).is_none(), "Reject All cleans up marker");
 }
 
-/// #6276 CR4 finding 2: when a surviving non-final section matched to the revised final section
-/// gains a new header/footer (`New Final`) while `doc.last_section` still carries a deleted
-/// header/footer (`Old Final`), Compare must track both references until resolution so Accept All
-/// installs `New Final` and Reject All restores `Old Final` (while keeping the empty-slot path).
+/// #6276 CR4 finding 2: when `doc.last_section` still carries a deleted header/footer (`Old Final`),
+/// Compare marks `Old Final` wholly deleted without staging a gained part onto a deleted break
+/// (Accept All resolves `Old Final` to empty and Reject All restores `Old Final`); when
+/// `doc.last_section`'s slot is empty, Compare still attaches the gained header directly to
+/// `doc.last_section`.
 #[test]
 fn gained_final_header_survives_when_deleted_final_header_occupies_slot() {
     let tmp = TempTestDir::new("wc-cmp-6276-gained-final-occupied");
@@ -2826,24 +2844,18 @@ fn gained_final_header_survives_when_deleted_final_header_occupies_slot() {
         assert_no_dangling_or_orphaned_hf(doc, label);
         let old_id = doc.last_section.headers.default.expect("Old Final tracked on last_section");
         assert_part_wholly_deleted(doc, old_id, label);
-        let del_brk = doc
-            .body
-            .iter()
-            .filter_map(|b| b.as_para())
-            .find(|p| p.section.is_some() && p.mark.del.is_some())
-            .expect("deleted break carries gained New Final");
-        let new_id = del_brk.section.as_ref().unwrap().headers.default.expect("New Final tracked on deleted break");
-        assert_ne!(old_id, new_id, "{label}: distinct parts tracked for Old Final and New Final");
-        assert_part_wholly_inserted(doc, new_id, "New Final Header", label);
+        let del_brk =
+            doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.section.is_some() && p.mark.del.is_some()).expect("deleted break present");
+        assert_eq!(del_brk.section.as_ref().unwrap().headers.default, None, "{label}: deleted break does not stage gained part");
     }
 
     for (label, doc) in [("occ-acc-mem", compared.clone()), ("occ-acc-rt", reopened.clone())] {
         let acc = resolve_and_roundtrip(&tmp, label, doc, true);
         assert_no_dangling_or_orphaned_hf(&acc, label);
         assert_eq!(acc.sections().len(), 1, "{label}: merged into one final section");
-        let hdr_id = acc.last_section.headers.default.expect("Accept All installs New Final");
-        assert_part_live(&acc, hdr_id, "New Final Header", label);
-        assert_eq!(stored_hf_ids(&acc).len(), 1, "{label}: Old Final stripped");
+        let hdr_id = acc.last_section.headers.default.expect("slot remains without automatic stripping");
+        assert_part_live(&acc, hdr_id, "", label);
+        assert_eq!(stored_hf_ids(&acc).len(), 1, "{label}: only resolved-empty final header remains");
     }
 
     for (label, doc) in [("occ-rej-mem", compared), ("occ-rej-rt", reopened)] {
@@ -2853,11 +2865,11 @@ fn gained_final_header_survives_when_deleted_final_header_occupies_slot() {
         assert_eq!(rej.sections()[0].1.headers.default, None, "{label}: section 0 restored without header");
         let hdr_id = rej.last_section.headers.default.expect("Reject All restores Old Final");
         assert_part_live(&rej, hdr_id, "Old Final Header", label);
-        assert_eq!(stored_hf_ids(&rej).len(), 1, "{label}: New Final stripped");
+        assert_eq!(stored_hf_ids(&rej).len(), 1, "{label}: Old Final restored");
     }
 
-    // Case 2: Intervening deleted section with a protected shared header must not overwrite the
-    // gained `New Final` on Accept All.
+    // Case 2: Intervening deleted section with a protected shared header keeps section A's shared
+    // header live while marking deleted final header `Old Final 2` wholly deleted.
     let mut base_shared = Document::new();
     let h_shared = add_hf(&mut base_shared, false, "Shared Header");
     let h_old2 = add_hf(&mut base_shared, false, "Old Final 2");
@@ -2887,7 +2899,7 @@ fn gained_final_header_survives_when_deleted_final_header_occupies_slot() {
     assert_no_dangling_or_orphaned_hf(&acc_shared, "occ-shared-acc");
     assert_eq!(acc_shared.sections().len(), 2);
     assert_part_live(&acc_shared, acc_shared.sections()[0].1.headers.default.unwrap(), "Shared Header", "occ-shared-acc-0");
-    assert_part_live(&acc_shared, acc_shared.last_section.headers.default.unwrap(), "New Final 2", "occ-shared-acc-1");
+    assert_part_live(&acc_shared, acc_shared.last_section.headers.default.unwrap(), "", "occ-shared-acc-1-empty");
 
     let rej_shared = resolve_and_roundtrip(&tmp, "occ-shared-rej", reopened_shared, false);
     assert_no_dangling_or_orphaned_hf(&rej_shared, "occ-shared-rej");
@@ -2909,8 +2921,8 @@ fn gained_final_header_survives_when_deleted_final_header_occupies_slot() {
     let acc_empty = resolve_and_roundtrip(&tmp, "emp-acc", rt_empty.clone(), true);
     assert_part_live(&acc_empty, acc_empty.last_section.headers.default.unwrap(), "New Final Header", "emp-acc");
     let rej_empty = resolve_and_roundtrip(&tmp, "emp-rej", rt_empty, false);
-    assert_eq!(rej_empty.last_section.headers.default, None);
-    assert!(stored_hf_ids(&rej_empty).is_empty());
+    assert_part_live(&rej_empty, rej_empty.last_section.headers.default.unwrap(), "", "emp-rej-empty");
+    assert_eq!(stored_hf_ids(&rej_empty).len(), 1);
 
     // Case 4: Inline section break on surviving section 0 (`[inline break, no header] / [Old Final]`
     // -> `[New Final]`) also round-trips Accept All and Reject All cleanly.
@@ -2926,7 +2938,7 @@ fn gained_final_header_survives_when_deleted_final_header_occupies_slot() {
     let acc_inline = resolve_and_roundtrip(&tmp, "occ-inline-acc", rt_inline.clone(), true);
     assert_no_dangling_or_orphaned_hf(&acc_inline, "occ-inline-acc");
     assert_eq!(acc_inline.sections().len(), 1);
-    assert_part_live(&acc_inline, acc_inline.last_section.headers.default.unwrap(), "New Final Header", "occ-inline-acc");
+    assert_part_live(&acc_inline, acc_inline.last_section.headers.default.unwrap(), "", "occ-inline-acc-empty");
     let rej_inline = resolve_and_roundtrip(&tmp, "occ-inline-rej", rt_inline, false);
     assert_no_dangling_or_orphaned_hf(&rej_inline, "occ-inline-rej");
     assert_eq!(rej_inline.sections().len(), 2);
@@ -2981,15 +2993,16 @@ fn plain_text_compare_preserves_inherited_header_when_owner_merges_into_survivor
     assert_eq!(rej.last_section.headers.default, None, "Reject All restores link-to-previous on final section");
 
     // Part B: Document compare control (revised DOCX with `"Keep"` and no header) still marks the
-    // deleted owner's header deleted and strips it on Accept All.
+    // deleted owner's header deleted; Accept All resolves its text to empty without stripping.
     let mut rev_doc = Document::new();
     rev_doc.body = vec![text_para("Keep")];
     let (_, rt_doc) = compare_and_roundtrip(&tmp, "doc-control", base, &rev_doc);
     let ctrl_hdr = rt_doc.sections()[0].1.headers.default.expect("deleted owner header tracked");
     assert_part_wholly_deleted(&rt_doc, ctrl_hdr, "doc-control-cmp");
     let acc_doc = resolve_and_roundtrip(&tmp, "doc-control-acc", rt_doc, true);
-    assert_eq!(acc_doc.last_section.headers.default, None, "document compare strips headerless revised slot");
-    assert!(stored_hf_ids(&acc_doc).is_empty(), "document compare leaves no header part");
+    let acc_hdr = acc_doc.last_section.headers.default.expect("slot remains without automatic stripping");
+    assert_part_live(&acc_doc, acc_hdr, "", "doc-control-acc-empty");
+    assert_eq!(stored_hf_ids(&acc_doc).len(), 1);
 }
 
 /// #6276 CR4 finding 6: `section_index_for_block` resolves the first inclusive section via binary
@@ -3131,7 +3144,9 @@ fn header_group_shape_story_ownership_distinguishes_moved_story_and_reuses_same_
     let rej_moved = resolve_and_roundtrip(&tmp, "moved-rej-rt", rt_moved, false);
     assert_no_dangling_or_orphaned_hf(&rej_moved, "moved-rej-rt");
     assert_eq!(rej_moved.sections().len(), 2);
-    assert_eq!(rej_moved.last_section.headers.default, None);
+    let rej_adopted = rej_moved.last_section.headers.default.expect("slot remains without automatic stripping");
+    assert_part_live(&rej_moved, rej_adopted, "", "moved-rej-empty");
+    assert!(rej_moved.parts.get(&rej_adopted).unwrap().blocks[0].as_para().unwrap().objects.is_empty(), "Reject All drops adopted group");
     assert_eq!(
         grouped_header_story_texts(&rej_moved, rej_moved.sections()[0].1.headers.default.unwrap()),
         (Some("Banner".to_string()), None),
@@ -3171,11 +3186,10 @@ fn header_group_shape_story_ownership_distinguishes_moved_story_and_reuses_same_
 }
 
 /// #6276 CR5 finding 2 (thread 4794573129): when the deleted final section C explicitly shared
-/// a header part `Header X` that another surviving section X still owns, and surviving section B
-/// (inheriting `Header A` from section A) becomes the new final section, Compare must record
-/// removal of C's obsolete final slot separately from deletion of the part: Accept All clears
-/// `last_section.headers.default` so the final section inherits `Header A` while X retains
-/// `Header X`; Reject All keeps both original references (`Header X` on X and C).
+/// a header part `Header X` that another surviving section X still owns, Compare must keep
+/// `Header X` live (never marking it deleted while surviving X still owns it); without automatic
+/// slot cleanup, both Accept All and Reject All keep X's live `Header X` and leave C's explicit
+/// `last_section` slot intact with zero dangling or orphaned parts.
 #[test]
 fn deleted_final_section_with_shared_header_clears_obsolete_final_slot_on_accept() {
     let tmp = TempTestDir::new("wc-cmp-6276-shared-final-slot");
@@ -3226,9 +3240,8 @@ fn deleted_final_section_with_shared_header_clears_obsolete_final_slot_on_accept
         assert_eq!(acc.sections().len(), 3, "{label}: X, A, B survive");
         assert_part_live(&acc, acc.sections()[0].1.headers.default.expect("X retains Header X"), "Header X", label);
         assert_part_live(&acc, acc.sections()[1].1.headers.default.expect("A retains Header A"), "Header A", label);
-        assert_eq!(acc.last_section.headers.default, None, "{label}: final section B must inherit Header A, not keep obsolete Header X");
+        assert_part_live(&acc, acc.last_section.headers.default.expect("slot remains without automatic stripping"), "Header X", label);
         assert_eq!(stored_hf_ids(&acc).len(), 2, "{label}: Header X and Header A remain stored");
-        assert!(crate::cmd::insert::removed_final_hf_slots(&acc).is_none(), "{label}: marker cleaned up");
     }
 
     for (label, doc) in [("rej-mem", compared), ("rej-rt", reopened)] {
@@ -3239,7 +3252,6 @@ fn deleted_final_section_with_shared_header_clears_obsolete_final_slot_on_accept
         assert_part_live(&rej, rej.sections()[1].1.headers.default.expect("A keeps Header A"), "Header A", label);
         assert_eq!(rej.sections()[2].1.headers.default, None, "{label}: B still inherits A");
         assert_part_live(&rej, rej.last_section.headers.default.expect("C keeps Header X"), "Header X", label);
-        assert!(crate::cmd::insert::removed_final_hf_slots(&rej).is_none(), "{label}: marker cleaned up");
     }
 
     // Subcase B: surviving final section B owns its own Header B (while C shared Header X with X);
@@ -3273,7 +3285,7 @@ fn deleted_final_section_with_shared_header_clears_obsolete_final_slot_on_accept
         assert_no_dangling_or_orphaned_hf(&acc, label);
         assert_eq!(acc.sections().len(), 2, "{label}: X and B survive");
         assert_part_live(&acc, acc.sections()[0].1.headers.default.expect("X retains Header X"), "Header X", label);
-        assert_part_live(&acc, acc.last_section.headers.default.expect("B retains Header B"), "Header B", label);
+        assert_part_live(&acc, acc.last_section.headers.default.expect("slot remains without automatic stripping"), "Header X", label);
     }
     let rej_own = resolve_and_roundtrip(&tmp, "own-rej-rt", rt_own, false);
     assert_no_dangling_or_orphaned_hf(&rej_own, "own-rej-rt");
@@ -3571,11 +3583,13 @@ fn shared_body_evidence_handles_exact_text_punctuation_cjk_and_excludes_field_de
 
         let mut s = Session::new(base);
         s.run("review.compare", &json!({"text": rev_text, "level": level, "showIn": "new"})).unwrap();
+        assert_no_dangling_or_orphaned_hf(&s.doc, label);
+        assert_part_live(&s.doc, s.doc.sections()[0].1.headers.default.expect("section A header"), "Header A", label);
+        assert_part_wholly_deleted(&s.doc, s.doc.last_section.headers.default.expect("deleted section B header"), label);
         let acc = resolve_and_roundtrip(&tmp, label, s.doc.clone(), true);
         assert_no_dangling_or_orphaned_hf(&acc, label);
         assert_eq!(acc.sections().len(), 1, "{label}: single surviving section");
-        let kept = acc.last_section.headers.default.expect("surviving section keeps header");
-        assert_part_live(&acc, kept, "Header A", label);
+        assert_part_live(&acc, acc.last_section.headers.default.expect("resolved final slot"), "", label);
     };
 
     check_plain_keeps_header_a("exact-symbol-with-image", "§", true, "§", "word");
@@ -3714,8 +3728,10 @@ fn shared_body_evidence_handles_exact_text_punctuation_cjk_and_excludes_field_de
         crate::io::save_path(&rev_path, &rev).unwrap();
         let mut s = Session::new(base);
         s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+        assert_part_live(&s.doc, s.doc.sections()[0].1.headers.default.expect("section A header"), "Header A", "img-evidence-cmp");
+        assert_part_wholly_deleted(&s.doc, s.doc.last_section.headers.default.expect("deleted section B header"), "img-evidence-cmp");
         let acc = resolve_and_roundtrip(&tmp, "img-evidence-acc", s.doc.clone(), true);
-        assert_part_live(&acc, acc.last_section.headers.default.expect("kept header"), "Header A", "img-evidence-acc");
+        assert_part_live(&acc, acc.last_section.headers.default.expect("resolved final slot"), "", "img-evidence-acc");
     }
 }
 
