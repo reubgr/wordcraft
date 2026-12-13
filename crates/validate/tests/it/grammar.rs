@@ -2018,6 +2018,29 @@ fn grammar_ignorable_excludes_removed_child_from_ct_extension_any_count() {
 }
 
 #[test]
+fn grammar_ignorable_c15_keeps_parent_required_child_checks() {
+    // An extension wildcard alone cannot show whether its parent's checks ran.
+    // The bar chart still needs barDir alongside the c15 payload.
+    let mut d = Doc::minimal();
+    d.add_with_override(
+        "word/charts/chart1.xml",
+        CT_CHART,
+        concat!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+            r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+            r#" xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart" mc:Ignorable="c15">"#,
+            r#"<c:chart><c:plotArea><c:barChart><c15:datalabelsRange/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart>"#,
+            r#"<c:extLst><c:ext uri="u"><c15:other/></c:ext></c:extLst>"#,
+            r#"</c:chartSpace>"#,
+        ),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").iter().any(|f| f.message.contains("barDir")), "{:?}", report.findings);
+    assert!(!report.coverage_notes.iter().any(|n| n.contains("removed its subtree")), "{:?}", report.coverage_notes);
+}
+
+#[test]
 fn grammar_ignorable_protects_w14_elements_from_removal() {
     // Test 5: root mc:Ignorable="w14" must never remove w14 elements in a WML part;
     // their presence and children behave identically to a document without mc:Ignorable.
@@ -2416,6 +2439,44 @@ fn grammar_ignorable_rejects_xml_illegal_and_unreadable_values() {
     );
 }
 
+fn assert_external_subset_keeps_box(root_attr: &str, box_attr: &str) {
+    let mut d = Doc::minimal();
+    d.add_with_override(
+        "word/charts/chart1.xml",
+        CT_CHART,
+        format!(
+            concat!(
+                r#"<!DOCTYPE c:chartSpace SYSTEM "ext.dtd">"#,
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+                r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#,
+                r#" xmlns:x="urn:x"{root_attr}>"#,
+                r#"<c:chart><c:plotArea><c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart>"#,
+                r#"<c:extLst><c:ext uri="u"><x:box{box_attr}/></c:ext></c:extLst>"#,
+                r#"</c:chartSpace>"#,
+            ),
+            root_attr = root_attr,
+            box_attr = box_attr,
+        ),
+    );
+    let report = validate(&d);
+    // The DOCTYPE itself fails validation. Retaining x:box satisfies c:ext's wildcard.
+    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
+    assert!(matches!(&*report.findings, [f] if f.rule == "XML-DOCTYPE"), "{report:?}");
+    assert!(!report.coverage_notes.iter().any(|n| n.contains("removed its subtree")), "{:?}", report.coverage_notes);
+}
+
+#[test]
+fn grammar_ignorable_external_subset_blocks_start() {
+    assert_external_subset_keeps_box(r#" mc:Ignorable="x""#, "");
+    assert_external_subset_keeps_box(r#" mc:Ignorable="x &p;""#, "");
+}
+
+#[test]
+fn grammar_ignorable_external_subset_blocks_empty() {
+    assert_external_subset_keeps_box("", r#" mc:Ignorable="x""#);
+    assert_external_subset_keeps_box("", r#" mc:Ignorable="x &p;""#);
+}
+
 #[test]
 fn grammar_ignorable_empty_element_own_ignorable_removes_self() {
     // Minor 1(i): Event::Empty carrying its own xmlns + mc:Ignorable removes itself
@@ -2438,6 +2499,35 @@ fn grammar_ignorable_empty_element_own_ignorable_removes_self() {
     let hits = rule_findings(&report, "GRAMMAR-REQUIRED-CHILD");
     assert_eq!(hits.len(), 1, "{:?}", report.findings);
     assert!(hits[0].message.contains("no child elements") && hits[0].message.contains("c:CT_Extension"), "{:?}", hits[0]);
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/charts/chart1.xml contains a non-modelled element in an mc:Ignorable namespace; grammar checks removed its subtree"),
+        "{:?}",
+        report.coverage_notes
+    );
+}
+
+#[test]
+fn grammar_ignorable_empty_element_does_not_leak_to_sibling_alias() {
+    let mut d = Doc::minimal();
+    d.add_with_override(
+        "word/charts/chart1.xml",
+        CT_CHART,
+        concat!(
+            r#"<?xml version="1.0"?>"#,
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+            r#" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+            r#"<c:chart><c:plotArea><c:barChart><c:barDir/><c:axId/><c:axId/></c:barChart></c:plotArea></c:chart>"#,
+            r#"<c:extLst><c:ext uri="{00000000-0000-0000-0000-000000000001}">"#,
+            r#"<x:empty xmlns:x="urn:example:foreign" mc:Ignorable="x"/><y:kept xmlns:y="urn:example:foreign"/>"#,
+            r#"</c:ext></c:extLst></c:chartSpace>"#,
+        ),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(rule_findings(&report, "GRAMMAR-REQUIRED-CHILD").is_empty(), "{:?}", report.findings);
     assert!(
         report
             .coverage_notes
