@@ -131,12 +131,13 @@ impl<'pkg, 'scope> Iterator for XmlPartIter<'pkg, 'scope> {
     }
 }
 
-/// Private-field withholding token bound at compile time to the [`CheckCtx`] that issued it.
-/// Checks cannot construct `Withheld` without going through `CheckCtx::issue_withheld`, which
-/// records its coverage note (subject to `Acc::note`'s `limits.notes` budget) and marks that
-/// context's run incomplete.
-#[must_use]
-pub struct Withheld<'scope>(InvariantBrand<'scope>);
+/// `Withheld` seal: `Withheld`'s tuple field is private to the `withheld_seal` child module,
+/// so `CheckCtx::issue_withheld` is the only construction path in the crate as a matter of rustc
+/// privacy, not convention or audit. The source audit in `contract_tests.rs` verifies only this
+/// seal's definition integrity.
+mod withheld_seal;
+
+pub use withheld_seal::Withheld;
 
 /// Result of a check that may withhold on unresolved or out-of-scope package inputs.
 pub(crate) type CheckResult<'scope> = Result<(), Withheld<'scope>>;
@@ -1327,8 +1328,9 @@ impl CoverageReason {
     }
 }
 
-/// Capability-gated validation context: the sole constructor of branded handles, [`Withheld`],
-/// and scope tokens, entered exclusively through [`SealedPackage::with_context`].
+/// Capability-gated validation context: the sole constructor of branded handles, [`Withheld`]
+/// (enforced by rustc privacy via `mod withheld_seal`), and scope tokens, entered exclusively
+/// through [`SealedPackage::with_context`].
 pub struct CheckCtx<'scope, 'pkg> {
     _brand: InvariantBrand<'scope>,
     pkg: &'pkg SealedPackage,
@@ -1336,19 +1338,6 @@ pub struct CheckCtx<'scope, 'pkg> {
 }
 
 impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
-    /// Internal choke point: the ONLY constructor of [`Withheld`] in the entire crate.
-    /// Records the coverage note in `acc` (subject to inherited `Acc::note` budget limits: at
-    /// `limits.notes == 0`, no coverage notes are retained; exhausting a positive cap replaces the
-    /// last slot with the deterministic truncation marker) and marks this context's run incomplete
-    /// before returning a branded [`Withheld`].
-    fn issue_withheld(&mut self, message: String, deduplicate: bool) -> Withheld<'scope> {
-        if !deduplicate || !self.acc.has_coverage_note(&message) {
-            self.acc.note(message);
-        }
-        self.acc.set_incomplete();
-        Withheld(self._brand)
-    }
-
     /// Consume a [`CheckResult`] returned by a check invoked against this context.
     /// The invariant `'scope` brand statically guarantees any `Err(Withheld<'scope>)` was issued
     /// by this exact context. Returns `true` on `Ok(())`.
