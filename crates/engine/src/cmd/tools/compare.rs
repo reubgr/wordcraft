@@ -2505,7 +2505,7 @@ fn mark_deleted_section_parts(
     (orig_breaks, live_breaks): (&[Option<BreakPos>], &[usize]),
     del: u32,
     plain_revised: bool,
-) -> (Vec<GainedSlot>, [bool; 6]) {
+) -> Vec<GainedSlot> {
     #[cfg(test)]
     let mut flag_checks = 0usize;
     mark_deleted_section_parts_inner(
@@ -2542,7 +2542,7 @@ fn mark_deleted_section_parts_inner(
     del: u32,
     plain_revised: bool,
     #[cfg(test)] flag_checks: &mut usize,
-) -> (Vec<GainedSlot>, [bool; 6]) {
+) -> Vec<GainedSlot> {
     let mut survivor_prefix = Vec::with_capacity(is_surviving.len().saturating_add(1));
     survivor_prefix.push(0usize);
     let mut survivor_count = 0usize;
@@ -2646,26 +2646,12 @@ fn mark_deleted_section_parts_inner(
         }
     }
 
-    let mut removed_final_slots = [false; 6];
-    let orig_last_u = orig_secs.len().saturating_sub(1);
-    if !is_surviving.get(orig_last_u).copied().unwrap_or(true)
-        && let Some(last_o) = orig_secs.get(orig_last_u)
-    {
-        for (slot, id) in last_o.own_slots().into_iter().enumerate() {
-            if id.is_some()
-                && let Some(flag) = removed_final_slots.get_mut(slot)
-            {
-                *flag = true;
-            }
-        }
-    }
-
     for id in &deleted_parts {
         if let Some(part) = doc.parts.get_mut(id) {
             part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(del), &|_| {}))).collect();
         }
     }
-    (gained_slots, removed_final_slots)
+    gained_slots
 }
 
 #[cfg(test)]
@@ -2712,7 +2698,7 @@ pub(super) fn test_mark_deleted_section_parts_stats(
         surviving.iter().take(rev_secs.len().saturating_sub(1)).filter_map(|&(u, _)| orig_secs.get(u)?.break_block).collect();
     let mut doc = orig.clone();
     let mut flag_checks = 0usize;
-    let (gained, _) = mark_deleted_section_parts_inner(
+    let gained = mark_deleted_section_parts_inner(
         &mut doc,
         (&orig_secs, &rev_secs),
         (surviving, &is_surviving),
@@ -2725,15 +2711,9 @@ pub(super) fn test_mark_deleted_section_parts_stats(
     MarkDeletedSectionPartsStats { gained_count: gained.len(), gained_orig_rev_slot, flag_checks }
 }
 
-/// Resolves the carrier in `out` (or `doc.last_section`) for a gained slot.
-///
-/// For non-final revised sections, attaches only to a surviving (non-deleted) break paragraph with
-/// an empty slot. For the final revised section, attaches directly to `doc.last_section` when its
-/// slot is empty; when `doc.last_section` still holds an existing reference (e.g. a deleted final
-/// header/footer awaiting Accept/Reject), stages the gained part on the matched surviving section's
-/// deleted break paragraph in the trailing merge group so both references survive DOCX round-trip
-/// (Accept All installs the gained part onto `doc.last_section`; Reject All strips it and restores
-/// the original final part).
+/// Resolves the surviving carrier in `out` (or `doc.last_section`) for a gained slot, ensuring a
+/// gained part is never attached to a paragraph carrying a deletion mark and never overwrites an
+/// already-populated slot.
 fn resolve_gained_target(
     doc: &Document,
     out: &[Arc<Block>],
@@ -2742,20 +2722,7 @@ fn resolve_gained_target(
     g: &GainedSlot,
 ) -> Option<Option<usize>> {
     if g.rev_v.saturating_add(1) == rev_count {
-        if section_slot(&doc.last_section, g.slot).is_none() {
-            return Some(None);
-        }
-        let old_idx = g.orig_u.and_then(|u| orig_secs.get(u)?.break_block)?;
-        let out_idx = old_break_to_out.get(&old_idx).copied()?;
-        if !live_break_out_indices.last().is_none_or(|&last_live| out_idx > last_live) {
-            return None;
-        }
-        let Some(Block::Para(p)) = out.get(out_idx).map(|b| &**b) else { return None };
-        let sec = p.section.as_deref()?;
-        if p.mark.del.is_none() || section_slot(sec, g.slot).is_some() {
-            return None;
-        }
-        return Some(Some(out_idx));
+        return section_slot(&doc.last_section, g.slot).is_none().then_some(None);
     }
     let out_idx = if live_break_out_indices.len().saturating_add(1) == rev_count {
         live_break_out_indices.get(g.rev_v).copied()?
@@ -2775,7 +2742,7 @@ fn resolve_gained_target(
 /// from inherited (`None`) in `original` to explicit (`Some`) in `revised` and unmatched inserted
 /// sections — attaching each adopted wholly-inserted part to that revised section's surviving
 /// carrier (never to a paragraph with a deletion mark) so Accept All retains the revised explicit
-/// story and Reject All strips it cleanly.
+/// story and Reject All clears its inserted content through normal revision resolution.
 fn adopt_gained_section_parts(
     doc: &mut Document,
     revised: &Document,
@@ -2838,12 +2805,11 @@ fn adopt_gained_section_parts(
 /// decreases, equal-count delete+insert swaps, or net increases with deletions), aligns surviving
 /// sections in document order, marks header/footer parts owned exclusively by deleted sections as
 /// tracked deletions (so no deleted section's header/footer survives as live text, Accept All
-/// strips them cleanly before section breaks merge, and Reject All restores them intact), adopts
-/// newly explicit revised header/footer slots on surviving sections and unmatched inserted
-/// sections as wholly-inserted parts (so Accept All retains the revised explicit stories and
-/// Reject All restores the original state), and records a `w:sectPrChange` on `doc.last_section`
-/// when the original final section was deleted and non-header/footer section properties (such as
-/// `title_page`) changed.
+/// resolves the tracked deletions, and Reject All restores them intact), adopts newly explicit
+/// revised header/footer slots on surviving sections and unmatched inserted sections as
+/// wholly-inserted parts, and records a `w:sectPrChange` on `doc.last_section` when the original
+/// final section was deleted and non-header/footer section properties (such as `title_page`)
+/// changed.
 fn reconcile_deleted_sections(
     doc: &mut Document,
     (old, new): (&[Arc<Block>], &[Arc<Block>]),
@@ -2853,7 +2819,6 @@ fn reconcile_deleted_sections(
     out: &mut [Arc<Block>],
     ctx: &mut DiffCtx<'_>,
 ) {
-    crate::cmd::insert::clear_removed_final_hf_slots(doc);
     // Fast path: when no original section break was marked deleted in the body trace, skip
     // section metadata collection and header/footer signature building completely.
     if !has_deleted_section_break(trace, out, ctx.del) {
@@ -2883,7 +2848,7 @@ fn reconcile_deleted_sections(
 
     reconcile_mismatched_empty_breaks(doc, (&orig_secs, &rev_secs), &surv_to_rev, (&trace.out_breaks, &topo), out, ctx);
     let live_breaks = live_break_out_indices(out);
-    let (gained_slots, removed_final_slots) = mark_deleted_section_parts(
+    let gained_slots = mark_deleted_section_parts(
         doc,
         (&orig_secs, &rev_secs),
         (&surviving, &is_surviving),
@@ -2891,12 +2856,6 @@ fn reconcile_deleted_sections(
         ctx.del,
         ctx.plain_revised,
     );
-    let (del_author, del_date) = doc
-        .revisions
-        .get(ctx.del as usize)
-        .map(|r| (r.author.clone(), r.date.clone()))
-        .unwrap_or_else(|| (ctx.author.to_string(), ctx.date.to_string()));
-    crate::cmd::insert::set_removed_final_hf_slots(doc, &del_author, &del_date, removed_final_slots);
     adopt_gained_section_parts(doc, revised, media, (&orig_secs, rev_secs.len(), &live_breaks, &trace.out_breaks), out, &gained_slots, ctx);
 
     // When the original final section itself was deleted, `doc.last_section` will become the
