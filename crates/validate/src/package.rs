@@ -224,6 +224,22 @@ impl<'a> RelationshipBindings<'a> {
     }
 }
 
+/// Iterate first declarations per lexical relationship ID in XML declaration order,
+/// matching [`relationship_bindings`] without allocating a [`HashMap`].
+pub(crate) fn first_bindings(rp: &RelsPart) -> impl Iterator<Item = &Rel> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1,type.HashSet*2";
+        scope: "per relationships part and lexical ID; first XML declaration binds in declaration order";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retained first bindings prove presence even in an incomplete suffix; missing IDs require complete declarations";
+        package_loss: "independent";
+    }
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    rp.rels.iter().filter(move |rel| seen.insert(rel.id.as_str()))
+}
+
 /// One `.rels` part.
 pub(crate) struct RelsPart {
     pub name: String,
@@ -237,11 +253,15 @@ pub(crate) struct RelsPart {
 /// Everything loaded from a package once.
 pub(crate) struct Package {
     pub entries: Vec<Entry>,
+    /// ASCII-lowercased entry name -> index of the first non-directory entry with that name.
+    pub(crate) entry_index: HashMap<String, usize>,
     /// Decoded, leading-slash-trimmed names with unexamined competing records.
     pub collapsed_names: HashSet<String>,
     pub content_types: ContentTypes,
     pub content_types_present: bool,
     pub rels: Vec<RelsPart>,
+    /// ASCII-lowercased `.rels` part name -> index of the first [`RelsPart`] with that name.
+    pub(crate) rels_index: HashMap<String, usize>,
     pub main: Resolution<String>,
     /// The uniquely selected glossary, from the main document's relationships or content type.
     pub glossary: Resolution<String>,
@@ -261,6 +281,29 @@ pub(crate) struct Package {
     /// The raw central directory held more records than the entry budget (or was unavailable),
     /// so duplicate entry checking stopped early and later archive records were not checked.
     pub directory_truncated: bool,
+}
+
+impl Package {
+    /// Look up the index and first loaded `.rels` part matching `name` case-insensitively.
+    pub(crate) fn rels_part_indexed(&self, name: &str) -> Option<(usize, &RelsPart)> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.rels*1,field.rels_index*1";
+            scope: "source-local bounded lookup of the first loaded relationships part by ASCII-lowercased name";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "returns None when no loaded relationships part matches; callers treat absence conservatively per package completeness";
+            package_loss: "independent";
+        }
+
+        let &i = self.rels_index.get(&name.to_ascii_lowercase())?;
+        self.rels.get(i).map(|rp| (i, rp))
+    }
+
+    /// Look up the first loaded `.rels` part matching `name` case-insensitively.
+    #[cfg(test)]
+    pub(crate) fn rels_part(&self, name: &str) -> Option<&RelsPart> {
+        self.rels_part_indexed(name).map(|(_, rp)| rp)
+    }
 }
 
 /// Is the input a compound file holding an `EncryptedPackage` stream (a password-protected
@@ -297,6 +340,44 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
         return;
     }
     acc.add(&crate::PKG_NOT_ZIP, None, "the input is not a readable zip archive".to_string());
+}
+
+/// Index non-directory entries by ASCII-lowercased name, preserving the first occurrence.
+fn build_entry_index(entries: &[Entry]) -> HashMap<String, usize> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashMap*2";
+        scope: "presence-only case-folded index of the first non-directory entry per name";
+        loss: "raw entries may be an examined prefix";
+        fallback: "missing entries remain unresolved without package completeness evidence";
+        package_loss: "independent";
+    }
+
+    let mut index = HashMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        if !e.is_dir {
+            index.entry(e.name.to_ascii_lowercase()).or_insert(i);
+        }
+    }
+    index
+}
+
+/// Index loaded `.rels` parts by ASCII-lowercased name, preserving the first occurrence.
+fn build_rels_index(rels: &[RelsPart]) -> HashMap<String, usize> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashMap*2";
+        scope: "presence-only case-folded index of the first loaded relationships part per name";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "missing relationships parts remain unresolved without package completeness evidence";
+        package_loss: "independent";
+    }
+
+    let mut index = HashMap::new();
+    for (i, rp) in rels.iter().enumerate() {
+        index.entry(rp.name.to_ascii_lowercase()).or_insert(i);
+    }
+    index
 }
 
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
@@ -473,7 +554,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
     let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
-    let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
+    let entry_index = build_entry_index(&entries);
+    let xml_parts = classified_xml_parts(&entries, &entry_index, &content_types, &rels, discovery_complete);
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
         if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
             continue;
@@ -526,12 +608,15 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
     let reachable = reachability(&rels, main_name);
+    let rels_index = build_rels_index(&rels);
     Some(Package {
         entries,
+        entry_index,
         collapsed_names,
         content_types,
         content_types_present,
         rels,
+        rels_index,
         main,
         glossary,
         roots_ambiguous,
@@ -726,10 +811,16 @@ fn is_xml_relationship_kind(kind: &str) -> bool {
 /// whose effective content type is XML (`+xml` / `text/xml` / `application/xml`), a `.rels`
 /// relationship part, or a part reached through a recognised XML relationship role. Returns the
 /// lowercased names.
-fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], discovery_complete: bool) -> HashSet<String> {
+fn classified_xml_parts(
+    entries: &[Entry],
+    entry_index: &HashMap<String, usize>,
+    ct: &ContentTypes,
+    rels: &[RelsPart],
+    discovery_complete: bool,
+) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1,field.incomplete*1,field.rels*1,type.HashSet*9";
+        collections: "field.bytes*1,field.incomplete*1,field.rels*3,type.HashMap*1,type.HashSet*9";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -791,15 +882,20 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
             set.insert(l);
         }
     }
-    for rp in rels {
-        for r in relationship_bindings(rp).values() {
-            if r.kind != CHART_REL_TYPE {
+    if rels.iter().any(|rp| rp.rels.iter().any(|r| r.kind == CHART_REL_TYPE)) {
+        for rp in rels {
+            if !rp.rels.iter().any(|r| r.kind == CHART_REL_TYPE) {
                 continue;
             }
-            if let Some(target) = &r.target_abs {
-                let normalized = target.trim_start_matches('/');
-                if let Some(e) = entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(normalized)) {
-                    set.insert(e.name.to_ascii_lowercase());
+            for r in first_bindings(rp) {
+                if r.kind != CHART_REL_TYPE {
+                    continue;
+                }
+                if let Some(target) = &r.target_abs {
+                    let normalized = target.trim_start_matches('/').to_ascii_lowercase();
+                    if let Some(e) = entry_index.get(&normalized).and_then(|&i| entries.get(i)) {
+                        set.insert(e.name.to_ascii_lowercase());
+                    }
                 }
             }
         }
@@ -1645,14 +1741,18 @@ fn canonical(entries: &[Entry], name: &str) -> Option<String> {
 pub(crate) fn canonical_entry(pkg: &Package, name: &str) -> Resolution<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1";
+        collections: "field.entries*1,field.entry_index*1";
         scope: "package entry identity and stored spelling; named unreadable entries remain present";
         loss: "archive entry cap or unreadable entry with unrecoverable identity; named byte/decode loss preserves presence";
         fallback: "One for observed identity; Absent only after complete entry discovery; otherwise Unknown";
         package_loss: "independent";
     }
 
-    Resolution::discovered(canonical(&pkg.entries, name), !pkg.entries_truncated && !pkg.identity_incomplete)
+    let n = name.trim_start_matches('/').to_ascii_lowercase();
+    Resolution::discovered(
+        pkg.entry_index.get(&n).and_then(|&i| pkg.entries.get(i)).map(|e| e.name.clone()),
+        !pkg.entries_truncated && !pkg.identity_incomplete,
+    )
 }
 
 /// The entry at `name` (case-insensitive, leading `/` ignored), with entry-identity completeness.
@@ -1660,18 +1760,15 @@ pub(crate) fn canonical_entry(pkg: &Package, name: &str) -> Resolution<String> {
 pub(crate) fn entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1";
+        collections: "field.entries*1,field.entry_index*1";
         scope: "package entry identity and retained entry reference; named unreadable entries remain present";
         loss: "archive entry cap or unreadable entry with unrecoverable identity; named byte/decode loss preserves presence";
         fallback: "One for observed identity; Absent only after complete entry discovery; otherwise Unknown";
         package_loss: "independent";
     }
 
-    let n = name.trim_start_matches('/');
-    Resolution::discovered(
-        pkg.entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)),
-        !pkg.entries_truncated && !pkg.identity_incomplete,
-    )
+    let n = name.trim_start_matches('/').to_ascii_lowercase();
+    Resolution::discovered(pkg.entry_index.get(&n).and_then(|&i| pkg.entries.get(i)), !pkg.entries_truncated && !pkg.identity_incomplete)
 }
 
 /// Whether the part at `name` is present in the package but its content could not be read. A
