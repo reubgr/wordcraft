@@ -1599,8 +1599,14 @@ impl IgnorableScope {
 
     /// Use the same keys on entry and exit, including resets. The resolver
     /// treats unreadable or duplicate bindings as unknown (see XmlReader::push).
+    /// Skip suffixes like `u:t` in `xmlns:u:t` because the synthetic QName
+    /// `u:t:_` would resolve the unrelated prefix `u`.
     fn binding_keys(decls: &[String], has_default: bool) -> impl Iterator<Item = &str> {
-        decls.iter().map(String::as_str).filter(|p| !p.starts_with(UNRESOLVED_MARK) && !p.starts_with(RESET_MARK)).chain(has_default.then_some(""))
+        decls
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !p.starts_with(UNRESOLVED_MARK) && !p.starts_with(RESET_MARK) && p.split_once(':').is_none())
+            .chain(has_default.then_some(""))
     }
 
     /// Record structural `xmlns:*` and default `xmlns` bindings opened on a start
