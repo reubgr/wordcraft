@@ -833,6 +833,9 @@ struct PartFacts {
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
     exemptions: Observed<Vec<RelId>>,
+    /// Exact archive entry name whose scanned bytes produced [`Self::chart_external_data`],
+    /// preserved separately from [`Self::name`] so a later case-colliding twin cannot clobber it.
+    chart_external_data_owner: Option<String>,
     chart_external_data: Observed<Vec<RelId>>,
     facts: scan::StoryFacts,
     listings: (Observed<Vec<(DecimalId, String)>>, Observed<Vec<(DecimalId, String)>>),
@@ -870,6 +873,7 @@ impl PartFacts {
             drawing_refs_complete,
             content: Observed::with_status(Vec::new(), syntax),
             exemptions: Observed::with_status(Vec::new(), syntax),
+            chart_external_data_owner: None,
             chart_external_data: Observed::with_status(Vec::new(), syntax),
             listings: (Observed::with_status(Vec::new(), note_status), Observed::with_status(Vec::new(), note_status)),
             special_notes: Observed::with_status(Vec::new(), note_status),
@@ -917,7 +921,7 @@ impl XmlScan {
         self.parts
             .values()
             .filter(|p| !p.chart_external_data.prefix().is_empty())
-            .map(|p| (p.name.clone(), p.chart_external_data.prefix().clone()))
+            .map(|p| (p.chart_external_data_owner.clone().unwrap_or_else(|| p.name.clone()), p.chart_external_data.prefix().clone()))
             .collect()
     }
     /// Explicit package-global scope for counts and legacy document-wide duplicate rules.
@@ -1440,6 +1444,7 @@ fn store_relationship_observations(
     }
     for (name, values) in chart_external_data {
         if let Some(part) = parts.get_mut(&PartId::new(&name)) {
+            part.chart_external_data_owner = Some(name);
             part.chart_external_data = part.chart_external_data.project(|_| values);
         }
     }
