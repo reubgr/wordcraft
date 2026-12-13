@@ -2739,3 +2739,87 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     inline.run("review.newComment", &json!({})).unwrap();
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
+
+/// #6276 verify3 (thread 4905369550): rejecting an empty inserted trailing paragraph after a
+/// table replaces it with a default paragraph so its formatting (e.g. 48 pt space before) is
+/// discarded, while keeping the guard for a sole paragraph in a surviving final section.
+#[test]
+fn rejecting_trailing_empty_para_after_table_resets_formatting() {
+    use std::sync::Arc;
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::table::Table;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Revision, RevisionKind};
+
+    let mut d = Document::new();
+    d.revisions.push(Revision::new(RevisionKind::Insert, "Ada", ""));
+    let mut p_ins = Paragraph::new();
+    p_ins.props.space_before = Some(48.0);
+    p_ins.mark = CharProps { bold: Some(true), ins: Some(0), ..Default::default() };
+    d.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Body", CharProps::default()))),
+        Arc::new(Block::Table(Table::new(1, 1, 144.0))),
+        Arc::new(Block::Para(p_ins)),
+    ];
+
+    let mut s = Session::new(d);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.body.len(), 3, "required trailing paragraph after table remains");
+    let trailing = s.doc.body[2].as_para().expect("trailing block is a paragraph");
+    assert!(trailing.is_empty());
+    assert_eq!(trailing.props.space_before, None, "rejected paragraph formatting is discarded");
+    assert_eq!(trailing.mark.bold, None, "rejected mark formatting is discarded");
+    assert!(trailing.mark.ins.is_none());
+
+    // Control: sole trailing paragraph in a surviving final section after a surviving section
+    // break is NOT removed.
+    let mut sec_doc = Document::new();
+    sec_doc.revisions.push(Revision::new(RevisionKind::Insert, "Ada", ""));
+    let mut brk = Paragraph::with_text("Sec 1", CharProps::default());
+    brk.section = Some(Box::new(SectionProps::default()));
+    let mut final_p = Paragraph::new();
+    final_p.mark.ins = Some(0);
+    sec_doc.body = vec![Arc::new(Block::Para(brk)), Arc::new(Block::Para(final_p))];
+    let mut s2 = Session::new(sec_doc);
+    s2.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s2.doc.body.len(), 2, "surviving final section keeps its sole paragraph");
+}
+
+/// #6276 verify3 (thread 4905369553): single-change rejection of a trailing empty inserted
+/// paragraph moves the caret to the end of the preceding paragraph when the caret sits in the
+/// removed paragraph, matching bulk resolution, while leaving caret placement unchanged when
+/// selection starts in an earlier paragraph.
+#[test]
+fn single_change_reject_trailing_empty_para_places_caret_at_previous_end() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Pos, Revision, RevisionKind};
+
+    let make_doc = || {
+        let mut d = Document::new();
+        d.revisions.push(Revision::new(RevisionKind::Insert, "Ada", ""));
+        let mut p_ins = Paragraph::new();
+        p_ins.mark.ins = Some(0);
+        d.body = vec![Arc::new(Block::Para(Paragraph::with_text("Hello", CharProps::default()))), Arc::new(Block::Para(p_ins))];
+        d
+    };
+
+    // Caret in the removed trailing paragraph: lands at the end of "Hello" (offset 5).
+    let mut s = Session::new(make_doc());
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    s.run("review.reject", &json!({})).unwrap();
+    assert_eq!(s.doc.body.len(), 1);
+    assert_eq!(s.sel.anchor, Pos::body(0, 5), "caret moves to end of preceding paragraph");
+    assert_eq!(s.sel.focus, Pos::body(0, 5));
+
+    // Control: rejecting a joined paragraph mark when selection starts in the earlier paragraph
+    // keeps the caret at the selection start (offset 2).
+    let mut d2 = Document::new();
+    d2.revisions.push(Revision::new(RevisionKind::Insert, "Ada", ""));
+    let mut p0 = Paragraph::with_text("Hello", CharProps::default());
+    p0.mark.ins = Some(0);
+    d2.body = vec![Arc::new(Block::Para(p0)), Arc::new(Block::Para(Paragraph::with_text("World", CharProps::default())))];
+    let mut s2 = Session::new(d2);
+    s2.sel = crate::Selection { anchor: Pos::body(0, 2), focus: Pos::body(1, 0) };
+    s2.run("review.reject", &json!({})).unwrap();
+    assert_eq!(s2.doc.body.len(), 1);
+    assert_eq!(s2.sel.anchor, Pos::body(0, 2), "non-trailing join keeps caret at selection start");
+}

@@ -25,30 +25,41 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
     Ok(())
 }
 
+enum TrailingParaOutcome {
+    Kept,
+    Removed,
+    ResetToDefault,
+}
+
 /// Removes a resolved empty trailing paragraph at the end of a container when preceded by a
 /// paragraph (so the container stays non-empty and never ends with a table or a surviving section
-/// break whose final section would become empty).
-fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, accept: bool) -> Result<bool, CmdError> {
+/// break whose final section would become empty). When preceded by a table (where the container
+/// requires a trailing paragraph), replaces the paragraph with a default one so rejected or
+/// deleted paragraph formatting is discarded.
+fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, accept: bool) -> Result<TrailingParaOutcome, CmdError> {
     if !s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none()) {
-        return Ok(false);
+        return Ok(TrailingParaOutcome::Kept);
     }
     let idx = path.last();
     if s.doc.block(story, &path.with_last(idx.saturating_add(1))).is_some() {
-        return Ok(false);
+        return Ok(TrailingParaOutcome::Kept);
     }
     let prev = idx.checked_sub(1).and_then(|i| s.doc.block(story, &path.with_last(i)));
-    let can_remove = matches!(
-        prev,
+    match prev {
+        Some(wordcraft_doc::Block::Table(_)) => {
+            *s.doc.para_mut(story, path)? = Paragraph::new();
+            Ok(TrailingParaOutcome::ResetToDefault)
+        }
         Some(wordcraft_doc::Block::Para(prev_p))
             if !(story == StoryRef::Body && path.0.len() == 1 && prev_p.section.is_some())
                 || (prev_p.mark.del.is_some() && accept)
-                || (prev_p.mark.ins.is_some() && !accept)
-    );
-    if !can_remove {
-        return Ok(false);
+                || (prev_p.mark.ins.is_some() && !accept) =>
+        {
+            s.doc.remove_block(story, path)?;
+            Ok(TrailingParaOutcome::Removed)
+        }
+        _ => Ok(TrailingParaOutcome::Kept),
     }
-    s.doc.remove_block(story, path)?;
-    Ok(true)
 }
 
 enum ParaResolution {
@@ -107,8 +118,10 @@ fn resolve_para(
         if crate::cmd::join_next_para(s, story, path)? {
             return Ok(ParaResolution::Joined(prefix_len));
         }
-        if remove_trailing_para(s, story, path, accept)? {
-            return Ok(ParaResolution::RemovedTrailing);
+        match remove_trailing_para(s, story, path, accept)? {
+            TrailingParaOutcome::Removed => return Ok(ParaResolution::RemovedTrailing),
+            TrailingParaOutcome::ResetToDefault => return Ok(ParaResolution::Unchanged),
+            TrailingParaOutcome::Kept => {}
         }
     }
     let para = s.doc.para_mut(story, path)?;
@@ -1429,6 +1442,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     };
     // Moves with an end in the range: their other ends go with them.
     let moves = crate::cmd::moves::names_in(s, &a, &b, caret_mark.as_ref());
+    let mut caret_gone = false;
     for path in s.doc.paths_between(&a, &b).into_iter().rev() {
         let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
         let from = if path == a.path { a.off } else { 0 };
@@ -1436,14 +1450,17 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept)?;
+        let res = resolve_para(s, a.story, &path, (from, to), (mark, props), accept)?;
+        caret_gone |= path == a.path && matches!(res, ParaResolution::RemovedTrailing);
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
         }
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;
     resolve_styles_sel(s, whole_body, accept)?;
-    s.sel = Selection::caret(a);
+    // The caret's paragraph was removed: move the caret to the end of the paragraph before it.
+    let caret = if caret_gone { Pos { off: usize::MAX, ..a } } else { a };
+    s.sel = Selection::caret(caret);
     s.clamp_selection();
     if next { select_next_unresolved(s) } else { sel_result(s) }
 }
