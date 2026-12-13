@@ -4,7 +4,9 @@
 //! settings and the comment-threading parts.
 
 use std::borrow::Cow;
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::rc::Rc;
 
 use crate::xml::{AttrValue, XmlReader};
@@ -1231,6 +1233,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     was_suppressed || grammar.is_attlist_tainted(),
                     (&state.declared, &[], complete_entities.as_ref().map(|_| &entity_decls)),
                 );
+                // AlternateContent suppression can end, but these two conditions persist for the part.
+                ignorable.freeze_bindings_if(!scope.is_active() || grammar.is_attlist_tainted());
                 let mc_ignorable = ignorable.enter_start(
                     &attrs,
                     reader.resolver(),
@@ -1321,6 +1325,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     was_suppressed || grammar.is_attlist_tainted(),
                     (&state.declared, &decls, complete_entities.as_ref().map(|_| &entity_decls)),
                 );
+                ignorable.freeze_bindings_if(!scope.is_active() || grammar.is_attlist_tainted());
                 let mc_ignorable = ignorable.check_empty(
                     &attrs,
                     reader.resolver(),
@@ -1500,9 +1505,114 @@ enum BindingState {
     Unresolved,
 }
 
+#[derive(Clone)]
+struct InternedBytes {
+    hash: u64,
+    key: Rc<[u8]>,
+    id: u32,
+}
+
+/// Insert-only within a part. A vacant bucket ends a probe because entries
+/// never disappear. Growing the table moves only hashes, handles and ids.
+struct ByteInterner {
+    hashes: RandomState,
+    buckets: Vec<Option<InternedBytes>>,
+    first_id: u32,
+    len: usize,
+}
+
+impl ByteInterner {
+    fn new(first_id: u32) -> Self {
+        Self { hashes: RandomState::new(), buckets: vec![None; 8], first_id, len: 0 }
+    }
+
+    /// Return the matching bucket or the first vacancy in its probe chain.
+    fn probe(&self, hash: u64, bytes: &[u8]) -> usize {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buckets*2";
+            scope: "one prefix or URI query in the part's insert-only interner";
+            loss: "none";
+            fallback: "compare bytes only on a full hash match and stop at the first vacant bucket";
+            package_loss: "independent";
+        }
+
+        let mask = self.buckets.len() - 1;
+        let mut slot = hash as usize & mask;
+        while let Some(entry) = &self.buckets[slot] {
+            if entry.hash == hash && entry.key.as_ref() == bytes {
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        slot
+    }
+
+    fn grow(&mut self) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buckets*3";
+            scope: "all distinct prefixes or URIs interned so far in this part";
+            loss: "none";
+            fallback: "move each entry to the doubled table using its stored hash, preserving its id";
+            package_loss: "independent";
+        }
+
+        let mut larger = vec![None; self.buckets.len() * 2];
+        let mask = larger.len() - 1;
+        for entry in self.buckets.drain(..).flatten() {
+            let mut slot = entry.hash as usize & mask;
+            while larger[slot].is_some() {
+                slot = (slot + 1) & mask;
+            }
+            larger[slot] = Some(entry);
+        }
+        self.buckets = larger;
+    }
+
+    fn get(&self, bytes: &[u8]) -> Option<u32> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buckets*1";
+            scope: "one prefix query in this part";
+            loss: "none";
+            fallback: "return no id for a vacant bucket without inserting";
+            package_loss: "independent";
+        }
+
+        let slot = self.probe(self.hashes.hash_one(bytes), bytes);
+        self.buckets[slot].as_ref().map(|entry| entry.id)
+    }
+
+    fn get_or_insert(&mut self, bytes: &[u8]) -> u32 {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buckets*3";
+            scope: "one prefix or URI in this part";
+            loss: "none";
+            fallback: "reuse the existing id or assign the next sequential id, carrying the query hash across growth";
+            package_loss: "independent";
+        }
+
+        let hash = self.hashes.hash_one(bytes);
+        let mut slot = self.probe(hash, bytes);
+        if let Some(entry) = &self.buckets[slot] {
+            return entry.id;
+        }
+        if (self.len + 1) * 10 > self.buckets.len() * 7 {
+            self.grow();
+            slot = self.probe(hash, bytes);
+        }
+        let id = self.first_id + self.len as u32;
+        self.buckets[slot] = Some(InternedBytes { hash, key: Rc::from(bytes), id });
+        self.len += 1;
+        id
+    }
+}
+
 struct BindingFrame {
     depth: usize,
-    previous: Vec<(String, Option<u64>)>,
+    previous: Vec<(u32, Option<u64>)>,
 }
 
 /// Declaration records track shadowing. mc:Ignorable activates namespace
@@ -1517,9 +1627,12 @@ struct IgnorableScope {
     // Retain the owned declaration value and cache its URI id on first use.
     binding_bytes: Vec<Option<String>>,
     binding_uri: Vec<Option<u32>>,
-    interner: HashMap<Rc<[u8]>, u32>,
+    interner: ByteInterner,
     uri_counts: Vec<usize>,
-    current: HashMap<String, u64>,
+    // Prefix id zero is the default namespace. Undo changes only the slot value.
+    prefixes: ByteInterner,
+    current: Vec<Option<u64>>,
+    bindings_frozen: bool,
     frames: Vec<(usize, Vec<u32>)>,
     binding_frames: Vec<BindingFrame>,
 }
@@ -1528,13 +1641,15 @@ impl Default for IgnorableScope {
     fn default() -> Self {
         observation_contract! {
             rules: "-";
-            collections: "type.HashMap*2,type.Vec*2";
-            scope: "initial binding records, retained values, lazy URI interner and activation counts for one part";
+            collections: "type.Vec*2";
+            scope: "initial binding records, prefix slots, lazy URI interner and activation counts for one part";
             loss: "none";
-            fallback: "reserve binding and URI id zero with no retained value or cached id and start with an empty interner";
+            fallback: "reserve binding and URI id zero and initialize prefix id zero as an unbound default namespace";
             package_loss: "independent";
         }
 
+        let mut prefixes = ByteInterner::new(0);
+        prefixes.get_or_insert(b"");
         Self {
             depth: 0,
             active_total: 0,
@@ -1542,9 +1657,11 @@ impl Default for IgnorableScope {
             states: vec![BindingState::Unresolved],
             binding_bytes: vec![None],
             binding_uri: vec![None],
-            interner: HashMap::new(),
+            interner: ByteInterner::new(1),
             uri_counts: vec![0],
-            current: HashMap::new(),
+            prefixes,
+            current: vec![None],
+            bindings_frozen: false,
             frames: Vec::new(),
             binding_frames: Vec::new(),
         }
@@ -1552,13 +1669,17 @@ impl Default for IgnorableScope {
 }
 
 impl IgnorableScope {
+    fn freeze_bindings_if(&mut self, permanently_suppressed: bool) {
+        self.bindings_frozen |= permanently_suppressed;
+    }
+
     /// Mirror XmlReader::push in attribute order. Both xmlns and xmlns:
     /// occupy the zero-length slot, but only repeated raw keys are duplicates.
-    fn apply_bindings(&mut self, attrs: &[Attribute]) -> Vec<(String, Option<u64>)> {
+    fn apply_bindings(&mut self, attrs: &[Attribute]) -> Vec<(u32, Option<u64>)> {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_bytes*2,field.binding_uri*2,field.current*2,field.states*2,type.HashSet*1,type.Vec*2";
-            scope: "declarations in resolver order on one start or empty element, retaining bound values without interning";
+            collections: "field.binding_bytes*2,field.binding_uri*2,field.current*4,field.states*2,type.HashSet*1,type.Vec*2";
+            scope: "declarations in resolver order on one start or empty element, interning prefixes and retaining bound values";
             loss: "empty values reset the slot and unreadable values or duplicate keys poison it, leaving neither bytes nor a cached URI id";
             fallback: "defer URI lookup until first use and save the prior binding id once per slot for restoration";
             package_loss: "independent";
@@ -1573,8 +1694,12 @@ impl IgnorableScope {
                 Some(PrefixDeclaration::Named(p)) => lossy(p),
                 None => continue,
             };
+            let pid = self.prefixes.get_or_insert(slot.as_bytes());
+            if pid as usize == self.current.len() {
+                self.current.push(None);
+            }
             if !seen.insert(attr.key.as_ref())
-                && let Some(&id) = self.current.get(&slot)
+                && let Some(id) = self.current[pid as usize]
             {
                 self.states[id as usize] = BindingState::Unresolved;
                 self.binding_bytes[id as usize] = None;
@@ -1591,31 +1716,27 @@ impl IgnorableScope {
             self.states.push(state);
             self.binding_bytes.push(bytes);
             self.binding_uri.push(None);
-            let old = self.current.insert(slot.clone(), id);
+            let old = self.current[pid as usize].replace(id);
             // A record stamped on this element already has an undo entry.
             if old.is_none_or(|prior| prior < first_id) {
-                previous.push((slot, old));
+                previous.push((pid, old));
             }
         }
         previous
     }
 
-    fn restore_bindings(&mut self, previous: Vec<(String, Option<u64>)>) {
+    fn restore_bindings(&mut self, previous: Vec<(u32, Option<u64>)>) {
         observation_contract! {
             rules: "-";
-            collections: "field.current*2,type.Vec*1";
+            collections: "field.current*1,type.Vec*1";
             scope: "slots touched by one start or empty element";
             loss: "none";
-            fallback: "restore inherited ids and remove slots absent on entry";
+            fallback: "restore each prefix slot to its inherited binding id or unbound state";
             package_loss: "independent";
         }
 
-        for (key, old) in previous {
-            if let Some(id) = old {
-                self.current.insert(key, id);
-            } else {
-                self.current.remove(&key);
-            }
+        for (pid, old) in previous {
+            self.current[pid as usize] = old;
         }
     }
 
@@ -1623,12 +1744,15 @@ impl IgnorableScope {
         observation_contract! {
             rules: "-";
             collections: "field.binding_frames*1";
-            scope: "namespace declarations at the current start depth including suppressed elements";
+            scope: "namespace declarations at the current start depth including temporarily suppressed elements";
             loss: "none";
-            fallback: "omit the frame when no slots changed";
+            fallback: "skip frozen bindings and omit the frame when no slots changed";
             package_loss: "independent";
         }
 
+        if self.bindings_frozen {
+            return;
+        }
         let previous = self.apply_bindings(attrs);
         if !previous.is_empty() {
             self.binding_frames.push(BindingFrame { depth: self.depth, previous });
@@ -1638,15 +1762,15 @@ impl IgnorableScope {
     fn bound_uri_id(&mut self, key: &str) -> Option<u32> {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_bytes*1,field.binding_uri*2,field.current*1,field.interner*2,field.states*1,field.uri_counts*2";
+            collections: "field.binding_bytes*1,field.binding_uri*2,field.current*1,field.states*1,field.uri_counts*2";
             scope: "first use of a current binding interns its retained URI in the part's insert-only table and caches the id on the record";
             loss: "reset or unresolved declarations hide inherited bindings and yield no URI id, as do absent bindings";
             fallback: "return the cached id or look up the bytes, allocating a shared slice and zero count only for a new URI";
             package_loss: "independent";
         }
 
-        let &id = self.current.get(key)?;
-        let record = id as usize;
+        let pid = self.prefixes.get(key.as_bytes())?;
+        let record = self.current[pid as usize]? as usize;
         if self.states[record] != BindingState::Bound {
             return None;
         }
@@ -1654,14 +1778,10 @@ impl IgnorableScope {
             return Some(uri);
         }
         let bytes = self.binding_bytes[record].as_ref()?.as_bytes();
-        let uri = if let Some(&uri) = self.interner.get(bytes) {
-            uri
-        } else {
-            let uri = self.uri_counts.len() as u32;
-            self.interner.insert(Rc::from(bytes), uri);
+        let uri = self.interner.get_or_insert(bytes);
+        if uri as usize == self.uri_counts.len() {
             self.uri_counts.push(0);
-            uri
-        };
+        }
         self.binding_uri[record] = Some(uri);
         Some(uri)
     }
@@ -1692,7 +1812,7 @@ impl IgnorableScope {
             collections: "type.BTreeMap*1,type.Vec*1";
             scope: "start element declarations, activation and self-membership in that order";
             loss: "suppressed elements contribute no activations";
-            fallback: "maintain depth and bindings even when membership is suppressed";
+            fallback: "maintain depth throughout and retain bindings during temporary suppression";
             package_loss: "independent";
         }
 
@@ -1715,11 +1835,14 @@ impl IgnorableScope {
             collections: "field.uri_counts*1,type.BTreeMap*1,type.Vec*1";
             scope: "inherited and local mc:Ignorable URI membership under one empty element's temporary declarations";
             loss: "suppression, unusable bindings and invalid or unavailable values cannot contribute local URI membership";
-            fallback: "restore all slots without changing depth or URI activation counts";
+            fallback: "skip declarations when membership is impossible, otherwise restore slots without changing depth or URI activation counts";
             package_loss: "independent";
         }
 
         if suppressed {
+            return false;
+        }
+        if self.active_total == 0 && !attrs.iter().any(|a| a.key.local_name().as_ref() == b"Ignorable") {
             return false;
         }
         let previous = self.apply_bindings(attrs);
@@ -6965,6 +7088,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn byte_interner_preserves_ids_across_growth_and_misses() {
+        let mut table = ByteInterner::new(1);
+        let mut keys = vec!["a".repeat(256 * 1024)];
+        keys.extend((0..1500).map(|i| format!("urn:{i}")));
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(table.get_or_insert(key.as_bytes()), i as u32 + 1);
+        }
+        for (i, key) in keys.iter().enumerate() {
+            let expected = i as u32 + 1;
+            assert_eq!(table.get(key.as_bytes()), Some(expected));
+            assert_eq!(table.get_or_insert(key.as_bytes()), expected);
+        }
+        assert_eq!(table.get(b"absent"), None);
+        assert_eq!(table.get_or_insert(b"next"), keys.len() as u32 + 1);
+        assert_eq!(table.get(b"absent"), None);
+    }
+
+    #[test]
+    fn ignorable_long_inherited_prefix_preserves_report_across_sibling_declarations() {
+        let scan = |prefix: &str| {
+            let declarations = r#"xmlns:x="urn:x" xmlns:y="urn:y" xmlns:z="urn:z""#;
+            let siblings = format!("<w:p {declarations}></w:p><w:p {declarations}/>").repeat(250);
+            let xml = format!(r#"<w:document xmlns:w="{NS_W}" xmlns:{prefix}="urn:u"><w:body>{siblings}</w:body></w:document>"#);
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            scan_part("word/document.xml", &xml, PartRole::Main, GrammarScope::Wml, &mut acc);
+            acc.finish()
+        };
+        let short = scan("a");
+        assert_eq!(short.verdict, crate::Verdict::Pass, "{short:?}");
+        assert_eq!(scan(&"a".repeat(65_536)), short);
+    }
+
+    #[test]
     fn ignorable_binding_records_share_uri_identity_and_activation_follows_the_uri() {
         let xml =
             format!(r#"<root xmlns:mc="{NS_MC}" xmlns:x="urn:x" mc:Ignorable="x"><x:a xmlns:x="urn:y"></x:a><x:b xmlns:x="urn:x"></x:b></root>"#);
@@ -6977,9 +7133,11 @@ mod tests {
         let attrs = attrs_of(&root).unwrap();
         declared.push(declarations(&attrs));
         scope.enter_start(&attrs, reader.resolver(), Some(""), false, (&declared, Some(&entities)));
-        let outer = scope.current["x"];
+        let x = scope.prefixes.get(b"x").unwrap() as usize;
+        let mc = scope.prefixes.get(b"mc").unwrap() as usize;
+        let outer = scope.current[x].unwrap();
         let outer_uri = scope.bound_uri_id("x").expect("outer x is bound");
-        assert!(scope.current["mc"] < outer);
+        assert!(scope.current[mc].unwrap() < outer);
         assert!(scope.is_active(Some("x")));
 
         let mut last = outer;
@@ -6991,8 +7149,9 @@ mod tests {
             declared.push(declarations(&attrs));
             let active = scope.enter_start(&attrs, reader.resolver(), qname_prefix_key(child.name()), false, (&declared, Some(&entities)));
             assert_eq!(active, same_uri);
-            assert!(scope.current["x"] > last);
-            last = scope.current["x"];
+            let child_id = scope.current[x].unwrap();
+            assert!(child_id > last);
+            last = child_id;
             let child_uri = scope.bound_uri_id("x").expect("child x is bound");
             assert_eq!(child_uri == outer_uri, same_uri);
             assert_eq!(scope.is_active(Some("x")), same_uri);
@@ -7000,7 +7159,7 @@ mod tests {
             assert!(matches!(reader.read_event_into(&mut buf).unwrap(), Event::End(_)));
             declared.pop();
             scope.pop();
-            assert_eq!(scope.current["x"], outer);
+            assert_eq!(scope.current[x], Some(outer));
             assert!(scope.is_active(Some("x")));
         }
         scope.pop();
@@ -7016,7 +7175,7 @@ mod tests {
         scope.enter_start(&attrs_of(&root).unwrap(), reader.resolver(), Some(""), false, (&[], None));
         // No NCName token denotes the default slot. Seed its count to make
         // stale membership observable through check_empty on both siblings.
-        let default_id = scope.current[""];
+        let default_id = scope.current[0].unwrap();
         let default_uri = scope.bound_uri_id("").expect("default namespace is bound");
         scope.uri_counts[default_uri as usize] = 1;
         scope.active_total = 1;
@@ -7028,7 +7187,7 @@ mod tests {
             let attrs = attrs_of(&unit).unwrap();
             let active = scope.check_empty(&attrs, reader.resolver(), qname_prefix_key(unit.name()), false, (&[], &[], None));
             assert_eq!(active, resolved == b"urn:x");
-            assert_eq!(scope.current[""], default_id);
+            assert_eq!(scope.current[0], Some(default_id));
         }
     }
 
