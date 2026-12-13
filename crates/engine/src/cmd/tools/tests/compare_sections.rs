@@ -4104,3 +4104,103 @@ fn forced_hf_signature_budget_exhaustion_declines_undecided_reconciliation_and_r
     assert_eq!(res2["notHonoured"], json!([]), "irrelevant exhaustion must not report headersFooters");
     assert_part_wholly_deleted(&s2.doc, s2.doc.sections()[0].1.headers.default.unwrap(), "exhaust-irrelevant");
 }
+
+/// #6276 fix4 (finding 2): shared-word evidence must preserve combining marks across case-folding
+/// (`İ` vs `i\u{0307}` with `caseChanges=false`) and reject false matches across meaningful signs
+/// or combining marks (`C++` vs `C#`, `-1` vs `+1`, `ma\u{0301}` vs `ma\u{0300}`, `Old.` vs
+/// `New.`), while still recognizing genuine boundary punctuation edits (`Introduction` vs
+/// `Introduction.`).
+#[test]
+fn shared_word_normalization_preserves_combining_marks_and_rejects_sign_or_mark_false_matches() {
+    let tmp = TempTestDir::new("wc-cmp-6276-word-norm");
+
+    // 1. Case-insensitive shared word with combining marks (plain-text shape + DOCX round-trip):
+    //    must keep Section 0 ("Header A") live and mark Section 1 ("Header B") wholly deleted.
+    for (label, orig_text, rev_text) in [
+        ("dotted-i", "İ old", "i\u{0307} new"),
+        ("dotted-i-punct", "İ. old", "i\u{0307} new"),
+        ("izmiri", "İZMİRİ old", "i\u{0307}zmi\u{0307}ri\u{0307} new"),
+        ("intro-punct-word", "Introduction", "Introduction."),
+        ("cpp-punct", "C++", "C++."),
+    ] {
+        for level in ["word", "character"] {
+            let tag = format!("{label}-{level}");
+            let mut base = Document::new();
+            let h_a = add_hf(&mut base, false, "Header A");
+            let h_b = add_hf(&mut base, false, "Header B");
+            let mut p0 = Paragraph::with_text(orig_text, CharProps::default());
+            p0.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..Default::default() }));
+            base.body = vec![Arc::new(Block::Para(p0)), text_para("Drop")];
+            base.last_section.headers.default = Some(h_b);
+
+            let mut s = Session::new(base);
+            s.run("review.compare", &json!({"text": rev_text, "caseChanges": false, "level": level, "showIn": "new"})).unwrap();
+            assert_no_dangling_or_orphaned_hf(&s.doc, &tag);
+            assert_part_live(&s.doc, s.doc.sections()[0].1.headers.default.expect("Header A"), "Header A", &tag);
+            assert_part_wholly_deleted(&s.doc, s.doc.last_section.headers.default.expect("Header B deleted"), &tag);
+
+            let acc = resolve_and_roundtrip(&tmp, &format!("{tag}-acc"), s.doc.clone(), true);
+            assert_no_dangling_or_orphaned_hf(&acc, &tag);
+            assert_eq!(acc.sections().len(), 1, "{tag}: single surviving section");
+            assert_part_live(&acc, acc.last_section.headers.default.expect("cleared slot"), "", &tag);
+
+            let rej = resolve_and_roundtrip(&tmp, &format!("{tag}-rej"), s.doc.clone(), false);
+            assert_no_dangling_or_orphaned_hf(&rej, &tag);
+            assert_eq!(rej.sections().len(), 2, "{tag}: Reject All restores 2 sections");
+            assert_part_live(&rej, rej.sections()[0].1.headers.default.unwrap(), "Header A", &tag);
+            assert_part_live(&rej, rej.last_section.headers.default.unwrap(), "Header B", &tag);
+        }
+    }
+
+    // 2. Positional replacement with distinct headers through DOCX:
+    //    meaningful signs (`C++` vs `C#`, `-1` vs `+1`), distinct combining marks (`ma\u{0301}` vs
+    //    `ma\u{0300}`), and `Old.` vs `New.` must NOT match as shared body content, so Accept All
+    //    keeps N/E and Reject All restores O/E.
+    for (label, orig_text, rev_text) in [
+        ("cpp-vs-csharp", "C++", "C#"),
+        ("neg-vs-pos", "-1", "+1"),
+        ("acute-vs-grave", "ma\u{0301}", "ma\u{0300}"),
+        ("old-dot-vs-new-dot", "Old.", "New."),
+    ] {
+        for level in ["word", "character"] {
+            let tag = format!("{label}-{level}");
+            let mut base = Document::new();
+            let h_o = add_hf(&mut base, false, "O");
+            let h_e = add_hf(&mut base, false, "E");
+            let mut p0 = Paragraph::with_text(orig_text, CharProps::default());
+            p0.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_o), ..Default::default() }, ..Default::default() }));
+            base.body = vec![Arc::new(Block::Para(p0)), text_para("End")];
+            base.last_section.headers.default = Some(h_e);
+
+            let mut rev = Document::new();
+            let rh_n = add_hf(&mut rev, false, "N");
+            let rh_e = add_hf(&mut rev, false, "E");
+            rev.body = vec![
+                text_para(rev_text),
+                break_para(SectionProps { headers: HeaderSet { default: Some(rh_n), ..Default::default() }, ..Default::default() }),
+                text_para("End"),
+            ];
+            rev.last_section.headers.default = Some(rh_e);
+
+            let rev_path = tmp.path(&format!("{tag}-rev.docx"));
+            crate::io::save_path(&rev_path, &rev).unwrap();
+            let mut s = Session::new(base);
+            s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "level": level, "showIn": "new"})).unwrap();
+            let cmp_path = tmp.path(&format!("{tag}-cmp.docx"));
+            crate::io::save_path(&cmp_path, &s.doc).unwrap();
+            let reopened = crate::io::open_path(&cmp_path).unwrap();
+
+            let acc = resolve_and_roundtrip(&tmp, &format!("{tag}-acc"), reopened.clone(), true);
+            assert_no_dangling_or_orphaned_hf(&acc, &tag);
+            assert_eq!(acc.sections().len(), 2, "{tag}: Accept All keeps 2 sections");
+            assert_part_live(&acc, acc.sections()[0].1.headers.default.expect("N header"), "N", &tag);
+            assert_part_live(&acc, acc.last_section.headers.default.expect("E header"), "E", &tag);
+
+            let rej = resolve_and_roundtrip(&tmp, &format!("{tag}-rej"), reopened, false);
+            assert_no_dangling_or_orphaned_hf(&rej, &tag);
+            assert_eq!(rej.sections().len(), 2, "{tag}: Reject All restores 2 sections");
+            assert_part_live(&rej, rej.sections()[0].1.headers.default.expect("O header"), "O", &tag);
+            assert_part_live(&rej, rej.last_section.headers.default.expect("E header"), "E", &tag);
+        }
+    }
+}

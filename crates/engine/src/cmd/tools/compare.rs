@@ -580,10 +580,9 @@ fn diff_blocks(
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
                         let p = word_diff(doc, pa, pb, ctx);
-                        let same_visible_text = !ctx.opts.key(&pa.plain_text()).trim().is_empty();
                         if let Some(trace) = body_trace.as_deref_mut()
                             && ((pa.section.is_some() && pb.section.is_some())
-                                || same_visible_text
+                                || !ctx.opts.key(&pa.plain_text()).trim().is_empty()
                                 || paragraphs_share_body_content(&doc.parts, ctx.opts, pa, pb, ctx.budget))
                         {
                             trace.block_matches.push((i, j));
@@ -4775,15 +4774,83 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
     }
 }
 
+/// Leading prose punctuation that may open around a word without changing the word's identity
+/// (opening brackets, quotes, and inverted sentence marks). Excludes combining marks and
+/// meaningful signs/operators (`+`, `-`, `#`, etc.).
+fn is_leading_word_punct(c: char) -> bool {
+    matches!(
+        c,
+        '(' | '['
+            | '{'
+            | '"'
+            | '\''
+            | '\u{201C}'
+            | '\u{2018}'
+            | '\u{00AB}'
+            | '\u{2039}'
+            | '\u{00A1}'
+            | '\u{00BF}'
+            | '\u{300C}'
+            | '\u{300E}'
+            | '\u{3010}'
+            | '\u{FF08}'
+            | '\u{3014}'
+            | '\u{300A}'
+            | '\u{3008}'
+    )
+}
+
+/// Trailing prose punctuation that may close around a word without changing the word's identity
+/// (sentence/clause punctuation and closing brackets/quotes). Excludes combining marks and
+/// meaningful signs/operators (`+`, `-`, `#`, etc.).
+fn is_trailing_word_punct(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ','
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | ')'
+            | ']'
+            | '}'
+            | '"'
+            | '\''
+            | '\u{201D}'
+            | '\u{2019}'
+            | '\u{00BB}'
+            | '\u{203A}'
+            | '\u{2026}'
+            | '\u{3002}'
+            | '\u{FF0C}'
+            | '\u{3001}'
+            | '\u{FF1B}'
+            | '\u{FF1A}'
+            | '\u{FF01}'
+            | '\u{FF1F}'
+            | '\u{FF0E}'
+            | '\u{FF61}'
+            | '\u{300D}'
+            | '\u{300F}'
+            | '\u{3011}'
+            | '\u{FF09}'
+            | '\u{3015}'
+            | '\u{300B}'
+            | '\u{3009}'
+    )
+}
+
 /// Whether two changed paragraphs genuinely share body content for section-identity tracing,
 /// independent of word vs. character diff granularity (`opts.characters`).
 ///
-/// Requires at least one shared whitespace-delimited alphanumeric word (with surrounding
-/// punctuation stripped, respecting `opts.case`), a shared CJK script character, or a matching
+/// Requires at least one shared whitespace-delimited alphanumeric word (case-folded first when
+/// `!opts.case` so combining marks produced by case folding stay intact, with only genuine
+/// boundary prose punctuation stripped), a shared CJK script character, or a matching
 /// content-bearing non-text inline object (excluding structural range delimiters such as
-/// `FieldEnd`), so coincidental punctuation or single-character Latin suffix matches (such as
-/// `"Old."` vs. `"New."` in character mode) never count as shared section body. The non-text
-/// object scan is charged against `budget`.
+/// `FieldEnd`), so coincidental punctuation, distinct signs/diacritics (`C++` vs `C#`, `-1` vs
+/// `+1`, acute vs grave), or single-character Latin suffix matches (such as `"Old."` vs. `"New."`
+/// in character mode) never count as shared section body. The non-text object scan is charged
+/// against `budget`.
 fn paragraphs_share_body_content(
     parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
     opts: &CompareOptions,
@@ -4792,11 +4859,12 @@ fn paragraphs_share_body_content(
     budget: &mut u64,
 ) -> bool {
     let norm_word = |w: &str| -> Option<String> {
-        let trimmed = w.trim_matches(|c: char| !c.is_alphanumeric());
-        if trimmed.is_empty() {
+        if !w.chars().any(char::is_alphanumeric) {
             return None;
         }
-        Some(if opts.case { trimmed.to_string() } else { trimmed.to_lowercase() })
+        let folded = if opts.case { w.to_string() } else { w.to_lowercase() };
+        let trimmed = folded.trim_start_matches(is_leading_word_punct).trim_end_matches(is_trailing_word_punct);
+        if trimmed.chars().any(char::is_alphanumeric) { Some(trimmed.to_string()) } else { Some(folded) }
     };
     let a_plain = a.plain_text();
     let b_plain = b.plain_text();
