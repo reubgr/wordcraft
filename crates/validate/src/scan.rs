@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::xml::{AttrValue, XmlReader};
 use quick_xml::events::attributes::Attribute;
@@ -1504,17 +1505,20 @@ struct BindingFrame {
     previous: Vec<(String, Option<u64>)>,
 }
 
-/// Each declaration has its own identity, even if another declaration has
-/// the same value. Only the current record for a slot can match an element.
+/// Declaration records track shadowing. mc:Ignorable activates namespace
+/// names, so all current bindings of the same URI share its activation count.
 struct IgnorableScope {
     depth: usize,
     active_total: usize,
     next_id: u64,
-    // Append-only for the part. Index zero is unused in both tables.
+    // Binding records and interned URIs are append-only for one part.
+    // Index zero is unused in both id spaces.
     states: Vec<BindingState>,
-    counts: Vec<usize>,
+    binding_uri: Vec<Option<u32>>,
+    interner: HashMap<Rc<[u8]>, u32>,
+    uri_counts: Vec<usize>,
     current: HashMap<String, u64>,
-    frames: Vec<(usize, Vec<u64>)>,
+    frames: Vec<(usize, Vec<u32>)>,
     binding_frames: Vec<BindingFrame>,
 }
 
@@ -1522,10 +1526,10 @@ impl Default for IgnorableScope {
     fn default() -> Self {
         observation_contract! {
             rules: "-";
-            collections: "type.HashMap*1,type.Vec*2";
-            scope: "initial binding and activation tables for one part";
+            collections: "type.HashMap*2,type.Vec*2";
+            scope: "initial binding records, URI interner and activation counts for one part";
             loss: "none";
-            fallback: "reserve index zero and begin with no current bindings or frames";
+            fallback: "reserve binding and URI id zero and begin with no current bindings or frames";
             package_loss: "independent";
         }
 
@@ -1534,7 +1538,9 @@ impl Default for IgnorableScope {
             active_total: 0,
             next_id: 1,
             states: vec![BindingState::Unresolved],
-            counts: vec![0],
+            binding_uri: vec![None],
+            interner: HashMap::new(),
+            uri_counts: vec![0],
             current: HashMap::new(),
             frames: Vec::new(),
             binding_frames: Vec::new(),
@@ -1548,10 +1554,10 @@ impl IgnorableScope {
     fn apply_bindings(&mut self, attrs: &[Attribute]) -> Vec<(String, Option<u64>)> {
         observation_contract! {
             rules: "-";
-            collections: "field.counts*1,field.current*2,field.states*2,type.HashSet*1,type.Vec*2";
-            scope: "namespace declarations on one start or empty element in resolver order";
-            loss: "empty values reset the slot and unreadable values or duplicate keys poison it";
-            fallback: "retain the prior id once per slot even when different spellings shadow each other";
+            collections: "field.binding_uri*2,field.current*2,field.interner*2,field.states*2,field.uri_counts*2,type.HashSet*1,type.Vec*2";
+            scope: "declarations in resolver order on one start or empty element, with URI ids interned for the part";
+            loss: "empty values reset the slot and unreadable values or duplicate keys poison it, leaving no bound URI";
+            fallback: "reuse ids for equal URIs and save the prior binding id once per slot for restoration";
             package_loss: "independent";
         }
 
@@ -1568,17 +1574,29 @@ impl IgnorableScope {
                 && let Some(&id) = self.current.get(&slot)
             {
                 self.states[id as usize] = BindingState::Unresolved;
+                self.binding_uri[id as usize] = None;
                 continue;
             }
-            let state = match crate::xml::attr_value(attr).as_ref().and_then(AttrValue::operative) {
-                Some("") => BindingState::Reset,
-                Some(_) => BindingState::Bound,
-                None => BindingState::Unresolved,
+            let (state, uri_id) = match crate::xml::attr_value(attr).as_ref().and_then(AttrValue::operative) {
+                Some("") => (BindingState::Reset, None),
+                Some(value) => {
+                    let bytes = value.as_bytes();
+                    let uri_id = if let Some(&id) = self.interner.get(bytes) {
+                        id
+                    } else {
+                        let id = self.uri_counts.len() as u32;
+                        self.interner.insert(Rc::from(bytes), id);
+                        self.uri_counts.push(0);
+                        id
+                    };
+                    (BindingState::Bound, Some(uri_id))
+                }
+                None => (BindingState::Unresolved, None),
             };
             let id = self.next_id;
             self.next_id += 1;
             self.states.push(state);
-            self.counts.push(0);
+            self.binding_uri.push(uri_id);
             let old = self.current.insert(slot.clone(), id);
             // A record stamped on this element already has an undo entry.
             if old.is_none_or(|prior| prior < first_id) {
@@ -1623,31 +1641,31 @@ impl IgnorableScope {
         }
     }
 
-    fn bound_id(&self, key: &str) -> Option<u64> {
+    fn bound_uri_id(&self, key: &str) -> Option<u32> {
         observation_contract! {
             rules: "-";
-            collections: "field.current*1,field.states*1";
-            scope: "current declaration for one prefix or the default slot";
+            collections: "field.binding_uri*1,field.current*1,field.states*1";
+            scope: "interned URI of the current declaration for one prefix or the default slot";
             loss: "reset or unresolved declarations hide inherited bindings";
-            fallback: "return no id for absent or unusable bindings";
+            fallback: "return no URI id for absent or unusable bindings";
             package_loss: "independent";
         }
 
         let &id = self.current.get(key)?;
-        (self.states[id as usize] == BindingState::Bound).then_some(id)
+        if self.states[id as usize] == BindingState::Bound { self.binding_uri[id as usize] } else { None }
     }
 
     fn is_active(&self, elem_prefix: Option<&str>) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.counts*1";
-            scope: "active count of the element's current binding";
-            loss: "missing prefix keys or unusable bindings cannot match";
-            fallback: "return false without looking up a slot when no activations exist";
+            collections: "field.uri_counts*1";
+            scope: "activation count for the URI of the element's current binding, including aliases";
+            loss: "missing prefix keys or unusable bindings have no URI to match";
+            fallback: "return false without looking up a slot when no URIs are active";
             package_loss: "independent";
         }
 
-        self.active_total != 0 && elem_prefix.and_then(|key| self.bound_id(key)).is_some_and(|id| self.counts[id as usize] > 0)
+        self.active_total != 0 && elem_prefix.and_then(|key| self.bound_uri_id(key)).is_some_and(|uri| self.uri_counts[uri as usize] > 0)
     }
 
     fn enter_start(
@@ -1683,10 +1701,10 @@ impl IgnorableScope {
     ) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.counts*1,type.BTreeMap*1,type.Vec*1";
-            scope: "inherited and local mc:Ignorable membership under one empty element's temporary declarations";
-            loss: "suppression, unusable bindings and invalid or unavailable values cannot contribute local membership";
-            fallback: "restore all slots without changing depth or activation counts";
+            collections: "field.uri_counts*1,type.BTreeMap*1,type.Vec*1";
+            scope: "inherited and local mc:Ignorable URI membership under one empty element's temporary declarations";
+            loss: "suppression, unusable bindings and invalid or unavailable values cannot contribute local URI membership";
+            fallback: "restore all slots without changing depth or URI activation counts";
             package_loss: "independent";
         }
 
@@ -1694,12 +1712,14 @@ impl IgnorableScope {
             return false;
         }
         let previous = self.apply_bindings(attrs);
-        let element_id = elem_prefix.and_then(|key| self.bound_id(key));
-        let active = element_id.is_some_and(|id| self.counts[id as usize] > 0);
+        let element_uri = elem_prefix.and_then(|key| self.bound_uri_id(key));
+        let active = element_uri.is_some_and(|uri| self.uri_counts[uri as usize] > 0);
         let (declared, extra, entities) = context;
-        let own = find_mc_ignorable_attr(attrs, res, declared, extra)
-            .and_then(|attr| strict_ignorable_value(attr, entities))
-            .is_some_and(|value| ignorable_prefixes(&value).any(|p| self.bound_id(p).is_some_and(|id| Some(id) == element_id)));
+        let own = element_uri.is_some_and(|uri| {
+            find_mc_ignorable_attr(attrs, res, declared, extra)
+                .and_then(|attr| strict_ignorable_value(attr, entities))
+                .is_some_and(|value| ignorable_prefixes(&value).any(|p| self.bound_uri_id(p) == Some(uri)))
+        });
         self.restore_bindings(previous);
         active || own
     }
@@ -1713,10 +1733,10 @@ impl IgnorableScope {
     ) {
         observation_contract! {
             rules: "-";
-            collections: "field.counts*1,field.frames*1,type.BTreeMap*1,type.Vec*2";
-            scope: "current binding ids activated by a start element's mc:Ignorable attribute";
-            loss: "suppressed, ambiguous or unreadable attributes, unavailable entity tables and unusable bindings contribute nothing";
-            fallback: "increment once per distinct bound prefix and omit empty activation frames";
+            collections: "field.frames*1,field.uri_counts*1,type.BTreeMap*1,type.HashSet*1,type.Vec*2";
+            scope: "URI ids activated by a start element's mc:Ignorable attribute through current bindings";
+            loss: "suppressed, ambiguous or unreadable attributes, unavailable entity tables and unusable bindings activate no URI";
+            fallback: "increment once per distinct URI even across alias prefixes and omit empty activation frames";
             package_loss: "independent";
         }
 
@@ -1731,12 +1751,14 @@ impl IgnorableScope {
             return;
         };
         let mut frame = Vec::new();
-        // Distinct slots always have distinct ids, so deduplicating prefixes suffices.
+        let mut seen_uris = HashSet::new();
         for prefix in ignorable_prefixes(&value) {
-            if let Some(id) = self.bound_id(prefix) {
-                self.counts[id as usize] += 1;
+            if let Some(uri) = self.bound_uri_id(prefix)
+                && seen_uris.insert(uri)
+            {
+                self.uri_counts[uri as usize] += 1;
                 self.active_total += 1;
-                frame.push(id);
+                frame.push(uri);
             }
         }
         if !frame.is_empty() {
@@ -1747,18 +1769,18 @@ impl IgnorableScope {
     fn pop(&mut self) {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_frames*2,field.counts*1,field.frames*2,field.previous*1";
-            scope: "activations and namespace slots opened at the closing depth";
+            collections: "field.binding_frames*2,field.frames*2,field.previous*1,field.uri_counts*1";
+            scope: "URI activations and namespace slots opened at the closing depth";
             loss: "none";
-            fallback: "drop activations before restoring shadowed slots and retain all stamped records";
+            fallback: "decrement each URI once before restoring slots and retain all records and interned URIs";
             package_loss: "independent";
         }
 
         if self.frames.last().is_some_and(|(d, _)| *d == self.depth)
             && let Some((_, ids)) = self.frames.pop()
         {
-            for id in ids {
-                self.counts[id as usize] -= 1;
+            for uri in ids {
+                self.uri_counts[uri as usize] -= 1;
                 self.active_total -= 1;
             }
         }
@@ -6932,7 +6954,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ignorable_binding_ids_increase_and_activation_follows_the_current_record() {
+    fn ignorable_binding_records_share_uri_identity_and_activation_follows_the_uri() {
         let xml =
             format!(r#"<root xmlns:mc="{NS_MC}" xmlns:x="urn:x" mc:Ignorable="x"><x:a xmlns:x="urn:y"></x:a><x:b xmlns:x="urn:x"></x:b></root>"#);
         let mut reader = XmlReader::new(&xml);
@@ -6945,20 +6967,24 @@ mod tests {
         declared.push(declarations(&attrs));
         scope.enter_start(&attrs, reader.resolver(), Some(""), false, (&declared, Some(&entities)));
         let outer = scope.current["x"];
+        let outer_uri = scope.binding_uri[outer as usize].expect("outer x is bound");
         assert!(scope.current["mc"] < outer);
         assert!(scope.is_active(Some("x")));
 
         let mut last = outer;
-        // Even a sibling redeclaring the original value gets a fresh, inactive id.
-        for _ in 0..2 {
+        // Both declarations get fresh records, but only the second shares the active URI.
+        for same_uri in [false, true] {
             buf.clear();
             let Event::Start(child) = reader.read_event_into(&mut buf).unwrap() else { panic!() };
             let attrs = attrs_of(&child).unwrap();
             declared.push(declarations(&attrs));
-            assert!(!scope.enter_start(&attrs, reader.resolver(), qname_prefix_key(child.name()), false, (&declared, Some(&entities))));
+            let active = scope.enter_start(&attrs, reader.resolver(), qname_prefix_key(child.name()), false, (&declared, Some(&entities)));
+            assert_eq!(active, same_uri);
             assert!(scope.current["x"] > last);
             last = scope.current["x"];
-            assert!(!scope.is_active(Some("x")));
+            let child_uri = scope.binding_uri[last as usize].expect("child x is bound");
+            assert_eq!(child_uri == outer_uri, same_uri);
+            assert_eq!(scope.is_active(Some("x")), same_uri);
             buf.clear();
             assert!(matches!(reader.read_event_into(&mut buf).unwrap(), Event::End(_)));
             declared.pop();
@@ -6980,7 +7006,8 @@ mod tests {
         // No NCName token denotes the default slot. Seed its count to make
         // stale membership observable through check_empty on both siblings.
         let default_id = scope.current[""];
-        scope.counts[default_id as usize] = 1;
+        let default_uri = scope.binding_uri[default_id as usize].expect("default namespace is bound");
+        scope.uri_counts[default_uri as usize] = 1;
         scope.active_total = 1;
         for expected in [b"urn:y", b"urn:x"] {
             buf.clear();
