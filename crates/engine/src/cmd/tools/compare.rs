@@ -552,8 +552,10 @@ fn diff_blocks(
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
                         let p = word_diff(doc, pa, pb, ctx);
+                        let same_visible_text = !ctx.opts.key(&pa.plain_text()).trim().is_empty();
                         if let Some(trace) = body_trace.as_deref_mut()
                             && ((pa.section.is_some() && pb.section.is_some())
+                                || same_visible_text
                                 || paragraphs_share_body_content(&doc.parts, ctx.opts, pa, pb, ctx.budget))
                         {
                             trace.block_matches.push((i, j));
@@ -4162,10 +4164,12 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
 /// Whether two changed paragraphs genuinely share body content for section-identity tracing,
 /// independent of word vs. character diff granularity (`opts.characters`).
 ///
-/// Requires at least one shared whitespace-delimited word containing an alphanumeric character
-/// (respecting `opts.case`) or a matching non-text inline object, so coincidental punctuation or
-/// single-character suffix matches (such as `"Old."` vs. `"New."` in character mode) never count
-/// as shared section body. The non-text object scan is charged against `budget`.
+/// Requires at least one shared whitespace-delimited alphanumeric word (with surrounding
+/// punctuation stripped, respecting `opts.case`), a shared CJK script character, or a matching
+/// content-bearing non-text inline object (excluding structural range delimiters such as
+/// `FieldEnd`), so coincidental punctuation or single-character Latin suffix matches (such as
+/// `"Old."` vs. `"New."` in character mode) never count as shared section body. The non-text
+/// object scan is charged against `budget`.
 fn paragraphs_share_body_content(
     parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
     opts: &CompareOptions,
@@ -4174,10 +4178,11 @@ fn paragraphs_share_body_content(
     budget: &mut u64,
 ) -> bool {
     let norm_word = |w: &str| -> Option<String> {
-        if !w.chars().any(char::is_alphanumeric) {
+        let trimmed = w.trim_matches(|c: char| !c.is_alphanumeric());
+        if trimmed.is_empty() {
             return None;
         }
-        Some(if opts.case { w.to_string() } else { w.to_lowercase() })
+        Some(if opts.case { trimmed.to_string() } else { trimmed.to_lowercase() })
     };
     let a_plain = a.plain_text();
     let b_plain = b.plain_text();
@@ -4185,8 +4190,30 @@ fn paragraphs_share_body_content(
     if !a_words.is_empty() && b_plain.split_whitespace().filter_map(norm_word).any(|w| a_words.contains(&w)) {
         return true;
     }
-    let a_obj_count = a.objects.iter().filter(|o| o.plain_text().is_empty()).count();
-    let b_obj_count = b.objects.iter().filter(|o| o.plain_text().is_empty()).count();
+    let is_cjk_text = |c: char| c.is_alphanumeric() && wordcraft_fonts::is_cjk(c) && !matches!(c, '\u{FF00}'..='\u{FFEF}');
+    let a_cjk: std::collections::HashSet<char> = a_plain.chars().filter(|&c| is_cjk_text(c)).collect();
+    if !a_cjk.is_empty() && b_plain.chars().any(|c| is_cjk_text(c) && a_cjk.contains(&c)) {
+        return true;
+    }
+    let is_content_obj = |o: &InlineObject| {
+        o.plain_text().is_empty()
+            && !matches!(
+                o,
+                InlineObject::FieldStart { .. }
+                    | InlineObject::FieldEnd
+                    | InlineObject::ControlStart { .. }
+                    | InlineObject::ControlEnd
+                    | InlineObject::BookmarkStart { .. }
+                    | InlineObject::BookmarkEnd { .. }
+                    | InlineObject::CommentStart { .. }
+                    | InlineObject::CommentEnd { .. }
+                    | InlineObject::PermStart { .. }
+                    | InlineObject::PermEnd { .. }
+                    | InlineObject::PositionalTab { .. }
+            )
+    };
+    let a_obj_count = a.objects.iter().filter(|o| is_content_obj(o)).count();
+    let b_obj_count = b.objects.iter().filter(|o| is_content_obj(o)).count();
     if a_obj_count == 0 || b_obj_count == 0 {
         return false;
     }
@@ -4195,8 +4222,8 @@ fn paragraphs_share_body_content(
         return false;
     }
     *budget = budget.saturating_sub(pairs);
-    let a_objs: Vec<Key> = a.objects.iter().filter(|o| o.plain_text().is_empty()).map(|o| obj_key(parts, o)).collect();
-    b.objects.iter().filter(|o| o.plain_text().is_empty()).any(|o| a_objs.contains(&obj_key(parts, o)))
+    let a_objs: Vec<Key> = a.objects.iter().filter(|o| is_content_obj(o)).map(|o| obj_key(parts, o)).collect();
+    b.objects.iter().filter(|o| is_content_obj(o)).any(|o| a_objs.contains(&obj_key(parts, o)))
 }
 
 /// Returns `true` if paragraph `p` contains any CJK character.

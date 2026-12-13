@@ -3525,3 +3525,196 @@ fn positional_paragraph_pair_without_shared_body_content_does_not_suppress_new_s
     run_case("shared-ctrl-word", "Shared intro old", "Shared intro new", "Shared Header", "Shared Header", "word");
     run_case("shared-ctrl-char", "Shared intro old", "Shared intro new", "Shared Header", "Shared Header", "character");
 }
+
+/// #6276 verify3: shared-body evidence preserves nonempty exact visible-text `Op::Same` matches
+/// when inline objects differ (`§` + image vs `§`), punctuation-only edits (`Introduction` vs
+/// `Introduction.`), and CJK edits (`序章甲` vs `序章乙`) without relying on matching header
+/// evidence; rejects structural range delimiters (`FieldEnd`) and CJK punctuation-only matches
+/// (`旧。` vs `新。`).
+#[test]
+fn shared_body_evidence_handles_exact_text_punctuation_cjk_and_excludes_field_delimiters() {
+    use wordcraft_doc::para::{Float, InlineObject};
+
+    let tmp = TempTestDir::new("wc-cmp-6276-shared-evidence");
+
+    // 1. Plain-text revised positive controls (no matching header evidence):
+    //    - exact nonempty non-alphanumeric text with removed inline image (`§` + image vs `§`)
+    //    - punctuation-only edit (`Introduction` vs `Introduction.`) in word and character modes
+    //    - CJK edit retaining text (`序章甲` vs `序章乙`)
+    //    - regular shared-word control with no header evidence
+    let check_plain_keeps_header_a = |label: &str, orig_text: &str, with_image: bool, rev_text: &str, level: &str| {
+        let mut base = Document::new();
+        let h_a = add_hf(&mut base, false, "Header A");
+        let h_b = add_hf(&mut base, false, "Header B");
+        let mut p0 = Paragraph::with_text(orig_text, CharProps::default());
+        if with_image {
+            let media_key = base.add_media(vec![1, 2, 3, 4], "png");
+            p0.insert_object(
+                p0.len(),
+                InlineObject::Image {
+                    media: media_key,
+                    w: 10.0,
+                    h: 10.0,
+                    alt: String::new(),
+                    float: Float::default(),
+                    crop: [0.0; 4],
+                    fx: Default::default(),
+                    ole: None,
+                },
+                &CharProps::default(),
+            )
+            .unwrap();
+        }
+        p0.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..Default::default() }));
+        base.body = vec![Arc::new(Block::Para(p0)), text_para("Drop")];
+        base.last_section.headers.default = Some(h_b);
+
+        let mut s = Session::new(base);
+        s.run("review.compare", &json!({"text": rev_text, "level": level, "showIn": "new"})).unwrap();
+        let acc = resolve_and_roundtrip(&tmp, label, s.doc.clone(), true);
+        assert_no_dangling_or_orphaned_hf(&acc, label);
+        assert_eq!(acc.sections().len(), 1, "{label}: single surviving section");
+        let kept = acc.last_section.headers.default.expect("surviving section keeps header");
+        assert_part_live(&acc, kept, "Header A", label);
+    };
+
+    check_plain_keeps_header_a("exact-symbol-with-image", "§", true, "§", "word");
+    check_plain_keeps_header_a("punct-edit-word", "Introduction", false, "Introduction.", "word");
+    check_plain_keeps_header_a("punct-edit-char", "Introduction", false, "Introduction.", "character");
+    check_plain_keeps_header_a("cjk-shared", "序章甲", false, "序章乙", "word");
+    check_plain_keeps_header_a("shared-word-no-header-evidence", "Shared intro old", false, "Shared intro new", "word");
+
+    // 2. Negative control: unrelated CJK replacement sharing only CJK punctuation (`旧。` vs `新。`)
+    //    must NOT count as shared body evidence (final-section tie-break keeps Header B).
+    {
+        let mut base = Document::new();
+        let h_a = add_hf(&mut base, false, "Header A");
+        let h_b = add_hf(&mut base, false, "Header B");
+        let mut p0 = Paragraph::with_text("旧。", CharProps::default());
+        p0.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..Default::default() }));
+        base.body = vec![Arc::new(Block::Para(p0)), text_para("Drop")];
+        base.last_section.headers.default = Some(h_b);
+
+        let mut s = Session::new(base);
+        s.run("review.compare", &json!({"text": "新。", "showIn": "new"})).unwrap();
+        let acc = resolve_and_roundtrip(&tmp, "cjk-punct-only", s.doc.clone(), true);
+        assert_part_live(&acc, acc.last_section.headers.default.expect("header"), "Header B", "cjk-punct-only");
+    }
+
+    // 3. Structural field delimiter (`InlineObject::FieldEnd`) must NOT count as shared body
+    //    evidence between unrelated range fields (`Old` vs `New`), so Accept All keeps `New Header`.
+    for (label, ext, instr_a, instr_b) in
+        [("field-end-native", "wcraft.json", "REF old", "REF new"), ("field-end-docx", "docx", r#"TOC \o "1-3" \h \z \u"#, "ADDIN ZOTERO_ITEM new")]
+    {
+        let mut base = Document::new();
+        let h_old = add_hf(&mut base, false, "Old Header");
+        let h_end = add_hf(&mut base, false, "End Header");
+        let mut p0 = Paragraph::with_text("Old", CharProps::default());
+        p0.insert_object(0, InlineObject::FieldStart { instr: instr_a.into(), locked: false, dirty: false }, &CharProps::default()).unwrap();
+        p0.insert_object(p0.len(), InlineObject::FieldEnd, &CharProps::default()).unwrap();
+        p0.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_old), ..Default::default() }, ..Default::default() }));
+        base.body = vec![Arc::new(Block::Para(p0)), text_para("Keep End")];
+        base.last_section.headers.default = Some(h_end);
+
+        let mut rev = Document::new();
+        let rh_new = add_hf(&mut rev, false, "New Header");
+        let rh_end = add_hf(&mut rev, false, "End Header");
+        let mut rp0 = Paragraph::with_text("New", CharProps::default());
+        rp0.insert_object(0, InlineObject::FieldStart { instr: instr_b.into(), locked: false, dirty: false }, &CharProps::default()).unwrap();
+        rp0.insert_object(rp0.len(), InlineObject::FieldEnd, &CharProps::default()).unwrap();
+        rev.body = vec![
+            Arc::new(Block::Para(rp0)),
+            break_para(SectionProps { headers: HeaderSet { default: Some(rh_new), ..Default::default() }, ..Default::default() }),
+            text_para("Keep End"),
+        ];
+        rev.last_section.headers.default = Some(rh_end);
+
+        let rev_path = tmp.path(&format!("{label}-rev.{ext}"));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+        let mut s = Session::new(base.clone());
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+        let compared = s.doc.clone();
+        let acc = resolve_and_roundtrip(&tmp, &format!("{label}-acc"), compared.clone(), true);
+        assert_no_dangling_or_orphaned_hf(&acc, label);
+        assert_eq!(acc.sections().len(), 2, "{label}: 2 sections after Accept All");
+        assert_part_live(&acc, acc.sections()[0].1.headers.default.expect("surviving header"), "New Header", label);
+        assert_part_live(&acc, acc.last_section.headers.default.expect("end header"), "End Header", label);
+
+        let rej = resolve_and_roundtrip(&tmp, &format!("{label}-rej"), compared, false);
+        assert_no_dangling_or_orphaned_hf(&rej, label);
+        assert_part_live(&rej, rej.sections()[0].1.headers.default.expect("restored header"), "Old Header", label);
+    }
+
+    // 4. Positive control: matching content-bearing inline object (identical image with empty text)
+    //    STILL counts as shared body evidence.
+    {
+        let img_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let mut base = Document::new();
+        let h_a = add_hf(&mut base, false, "Header A");
+        let h_b = add_hf(&mut base, false, "Header B");
+        let k_base = base.add_media(img_bytes.clone(), "png");
+        let mut p0 = Paragraph::new();
+        p0.insert_object(
+            0,
+            InlineObject::Image {
+                media: k_base.clone(),
+                w: 20.0,
+                h: 20.0,
+                alt: String::new(),
+                float: Float::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        p0.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..Default::default() }));
+        base.body = vec![Arc::new(Block::Para(p0)), text_para("Drop")];
+        base.last_section.headers.default = Some(h_b);
+
+        let mut rev = Document::new();
+        let k_rev = rev.add_media(img_bytes, "png");
+        let mut rp0 = Paragraph::new();
+        rp0.insert_object(
+            0,
+            InlineObject::Image {
+                media: k_rev,
+                w: 20.0,
+                h: 20.0,
+                alt: String::new(),
+                float: Float::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        // Add a second differing image so `!same_objects` sends the pair through the object scan.
+        let k_extra = rev.add_media(vec![9, 9, 9], "png");
+        rp0.insert_object(
+            rp0.len(),
+            InlineObject::Image {
+                media: k_extra,
+                w: 5.0,
+                h: 5.0,
+                alt: String::new(),
+                float: Float::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        rev.body = vec![Arc::new(Block::Para(rp0))];
+
+        let rev_path = tmp.path("img-evidence-rev.wcraft.json");
+        crate::io::save_path(&rev_path, &rev).unwrap();
+        let mut s = Session::new(base);
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+        let acc = resolve_and_roundtrip(&tmp, "img-evidence-acc", s.doc.clone(), true);
+        assert_part_live(&acc, acc.last_section.headers.default.expect("kept header"), "Header A", "img-evidence-acc");
+    }
+}
