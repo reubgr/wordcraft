@@ -8957,11 +8957,22 @@ mod budget_tests {
 
         // Per-entry pooled budget accounting in `ChartExternalDataAcc::record` still counts every
         // scanned chart variant (16 * 2 = 32 > 10), whereas the single-owner package stays under cap.
+        // With room for 10 retained IDs across 2 matches per variant, variants 1..=5 fill the pool
+        // and variants 6..=16 are fully capped out; both findings must attribute the fifth
+        // contributor (`Word/Charts/chart1.Xml`) rather than the final scanned twin.
         let tight = Limits { facts: 10, ..Limits::default() };
         let single_tight = validate_bytes_limited(&single_zip, tight);
         let multi_tight = validate_bytes_limited(&multi_zip, tight);
         assert!(!single_tight.coverage_notes.iter().any(|n| n.contains("c:externalData")), "{single_tight:?}");
         assert!(multi_tight.coverage_notes.iter().any(|n| n.contains("c:externalData")), "{multi_tight:?}");
+        let tight_chart_findings: Vec<&Finding> = multi_tight.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").collect();
+        assert_eq!(tight_chart_findings.len(), 2, "{tight_chart_findings:?}");
+        let expected_tight_owner = "Word/Charts/chart1.Xml";
+        assert_eq!(variant_names[4], expected_tight_owner);
+        for finding in &tight_chart_findings {
+            assert_eq!(finding.part.as_deref(), Some(expected_tight_owner), "{finding:?}");
+            assert!(finding.message.contains(&format!("c:externalData in {expected_tight_owner} ")), "{finding:?}");
+        }
     }
 
     /// Structural check (#10764): `Package` builds `entry_index` and `rels_index` once at load
