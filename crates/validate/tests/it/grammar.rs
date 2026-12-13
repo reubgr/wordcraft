@@ -1874,6 +1874,43 @@ fn grammar_ignorable_removes_foreign_subtree_and_suppresses_inner_warnings() {
     assert_eq!(note_hits.len(), 1, "expected removal note once per part: {:?}", report.coverage_notes);
 }
 
+fn assert_ignorable_alias_removed(root_attrs: &str, payload: &str) {
+    let mut d = Doc::minimal();
+    d.set(
+        "word/document.xml",
+        format!(
+            r#"<w:document xmlns:w="{W_NS}" xmlns:m="{M_NS}"
+                xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" {root_attrs}>
+                <w:body><w:p>{payload}</w:p></w:body></w:document>"#,
+        ),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(grammar_findings(&report).is_empty(), "{:?}", report.findings);
+    let note = "word/document.xml contains a non-modelled element in an mc:Ignorable namespace; grammar checks removed its subtree";
+    assert_eq!(report.coverage_notes.iter().filter(|n| n.as_str() == note).count(), 1, "{:?}", report.coverage_notes);
+}
+
+#[test]
+fn grammar_ignorable_uri_alias_removes_foreign_subtree() {
+    assert_ignorable_alias_removed(r#"xmlns:x="urn:example:alias" xmlns:z="urn:example:alias" mc:Ignorable="x""#, "<z:box><m:f/></z:box>");
+}
+
+#[test]
+fn grammar_ignorable_uri_alias_on_start_removes_self_and_descendants() {
+    assert_ignorable_alias_removed(r#"xmlns:x="urn:example:selfalias""#, r#"<x:box xmlns:j="urn:example:selfalias" mc:Ignorable="j"><m:f/></x:box>"#);
+}
+
+#[test]
+fn grammar_ignorable_uri_alias_on_empty_removes_self() {
+    assert_ignorable_alias_removed(r#"xmlns:x="urn:example:selfalias""#, r#"<x:box xmlns:j="urn:example:selfalias" mc:Ignorable="j"/>"#);
+}
+
+#[test]
+fn grammar_ignorable_uri_alias_removes_default_namespace_subtree() {
+    assert_ignorable_alias_removed(r#"xmlns:x="urn:example:defns" mc:Ignorable="x""#, r#"<box xmlns="urn:example:defns"><m:f/></box>"#);
+}
+
 #[test]
 fn grammar_ignorable_control_without_declaration_still_judges_descendants() {
     // Test 2: identical document WITHOUT mc:Ignorable still judges the inner m:f
