@@ -1286,20 +1286,50 @@ fn flush_dml_coordinate_warnings(deferred: Vec<DeferredDmlWarning>, acc: &mut Ac
     }
 }
 
+/// Cached first-binding `CHART-EXTERNAL-DATA` predicate results for one `.rels` part.
+struct ChartExternalDataRels<'a> {
+    has_external_package: bool,
+    by_id: HashMap<&'a str, bool>,
+}
+
+/// Build the first-binding `CHART-EXTERNAL-DATA` predicate table for one `.rels` part once.
+fn chart_external_data_rels(rp: &RelsPart) -> ChartExternalDataRels<'_> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1,field.rels*1,type.HashMap*2";
+        scope: "per relationships part and lexical ID; first XML declaration binds for CHART-EXTERNAL-DATA";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retained first bindings prove presence even in an incomplete suffix; incomplete parts conservatively report external package potential";
+        package_loss: "independent";
+    }
+
+    let mut by_id: HashMap<&str, bool> = HashMap::new();
+    let mut has_external_package = rp.incomplete;
+    for rel in &rp.rels {
+        by_id.entry(rel.id.as_str()).or_insert_with(|| {
+            let is_external = is_chart_external_data_rel(rel);
+            has_external_package |= is_external;
+            is_external
+        });
+    }
+    ChartExternalDataRels { has_external_package, by_id }
+}
+
 /// Pooled `c:externalData` collector restricted to established chart owners.
 #[derive(Default)]
-struct ChartExternalDataAcc {
+struct ChartExternalDataAcc<'a> {
     entries: Vec<(String, Vec<RelId>)>,
     total: usize,
     capped: bool,
+    rels_cache: HashMap<usize, ChartExternalDataRels<'a>>,
 }
 
-impl ChartExternalDataAcc {
+impl<'a> ChartExternalDataAcc<'a> {
     /// Retain and account for `c:externalData` references only for established chart owners.
-    fn record(&mut self, pkg: &Package, owner: &str, is_chart: bool, mut ids: Vec<RelId>, part_capped: bool, cap: usize) {
+    fn record(&mut self, pkg: &'a Package, owner: &str, is_chart: bool, mut ids: Vec<RelId>, part_capped: bool, cap: usize) {
         observation_contract! {
             rules: "-";
-            collections: "field.entries*1,type.Vec*1";
+            collections: "field.entries*1,field.rels_cache*1,type.Vec*1";
             scope: "chart-owner bounded c:externalData collection; non-chart owners excluded";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
             fallback: "retain proven prefix presence for chart owners; cap loss is recorded only when a chart's relationships can match CHART-EXTERNAL-DATA";
@@ -1309,7 +1339,7 @@ impl ChartExternalDataAcc {
         if !is_chart {
             return;
         }
-        let external_package_targets = retain_chart_external_data_refs(pkg, owner, &mut ids, part_capped);
+        let external_package_targets = retain_chart_external_data_refs(pkg, owner, &mut ids, part_capped, &mut self.rels_cache);
         let pooled_capped = append_content_parts(&mut self.entries, &mut self.total, owner, ids, cap);
         self.capped |= (part_capped && external_package_targets) | pooled_capped;
     }
@@ -1332,10 +1362,16 @@ fn is_chart_external_data_rel(rel: &package::Rel) -> bool {
 /// predicate for a chart owner and report whether its `.rels` can match `CHART-EXTERNAL-DATA`.
 /// A capped collection matters only for such a chart owner; charts without matching external
 /// package relationships neither consume the pooled budget nor mark the run incomplete.
-fn retain_chart_external_data_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capped: bool) -> bool {
+fn retain_chart_external_data_refs<'a>(
+    pkg: &'a Package,
+    owner: &str,
+    ids: &mut Vec<RelId>,
+    capped: bool,
+    rels_cache: &mut HashMap<usize, ChartExternalDataRels<'a>>,
+) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.incomplete*1,type.Vec*1";
+        collections: "field.by_id*1,type.HashMap*1,type.Vec*1";
         scope: "chart-owner c:externalData relationship references resolved against the chart's own .rels";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence of external package relationships; caps without external package targets leave the verdict unchanged";
@@ -1346,14 +1382,13 @@ fn retain_chart_external_data_refs(pkg: &Package, owner: &str, ids: &mut Vec<Rel
         return false;
     }
     let rels_name = rels_part_name(owner);
-    let Some(rp) = pkg.rels_part(&rels_name) else {
+    let Some((rp_idx, rp)) = pkg.rels_part_indexed(&rels_name) else {
         ids.clear();
         return false;
     };
-    let by_id = package::relationship_bindings(rp);
-    let has_external_package = rp.incomplete || by_id.values().any(is_chart_external_data_rel);
-    ids.retain(|id| matches!(by_id.resolve(id.as_str()), Resolution::One(rel) if is_chart_external_data_rel(rel)));
-    has_external_package
+    let rels = rels_cache.entry(rp_idx).or_insert_with(|| chart_external_data_rels(rp));
+    ids.retain(|id| rels.by_id.get(id.as_str()).copied().unwrap_or(false));
+    rels.has_external_package
 }
 
 /// Record a coverage note and mark the run incomplete when the `c:externalData` fact budget stopped collection.
@@ -1882,7 +1917,7 @@ fn chart_parts(pkg: &Package) -> HashMap<String, bool> {
 fn check_chart_external_data(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "CHART-EXTERNAL-DATA";
-        collections: "field.chart_external_data*1,field.charts*1,field.parts*1,lookup.canonical_entry*1,type.HashSet*2,type.Vec*1";
+        collections: "field.by_id*1,field.chart_external_data*1,field.charts*1,field.parts*1,lookup.canonical_entry*1,type.HashMap*2,type.HashSet*2,type.Vec*1";
         scope: "chart-part c:externalData relationship references resolved against each chart part's own .rels";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence; unresolved or unexamined relationships produce no finding here";
@@ -1916,20 +1951,20 @@ fn check_chart_external_data(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     let chart_external_data = xml.chart_external_data();
     let max_submissions = acc.limits.findings_per_rule.saturating_add(1);
     let mut submitted = 0usize;
+    let mut rels_cache: HashMap<usize, ChartExternalDataRels<'_>> = HashMap::new();
     'owners: for (owner, ids) in &chart_external_data {
         if !charts.get(&owner.to_ascii_lowercase()).copied().unwrap_or(false) {
             continue;
         }
         let rels_name = package::rels_part_name(owner);
-        let Some(rp) = pkg.rels_part(&rels_name) else { continue };
-        let by_id = package::relationship_bindings(rp);
+        let Some((rp_idx, rp)) = pkg.rels_part_indexed(&rels_name) else { continue };
+        let rels = rels_cache.entry(rp_idx).or_insert_with(|| chart_external_data_rels(rp));
         let mut seen: std::collections::HashSet<&RelId> = std::collections::HashSet::new();
         for id in ids {
             if !seen.insert(id) {
                 continue;
             }
-            let Resolution::One(rel) = by_id.resolve(id.as_str()) else { continue };
-            if is_chart_external_data_rel(rel) {
+            if rels.by_id.get(id.as_str()).copied().unwrap_or(false) {
                 submitted = submitted.saturating_add(1);
                 if submitted <= max_submissions {
                     acc.add(
@@ -8843,9 +8878,90 @@ mod budget_tests {
         assert_eq!(rel_only_large.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").count(), 1);
     }
 
+    /// Regression check (#10764): K case-variant chart entries sharing one `.rels` part with
+    /// external-data declarations produce the same findings (modulo `PKG-CASE-COLLISION`),
+    /// coverage notes, and verdict as the single-owner package, while preserving first-binding
+    /// duplicate-ID semantics and per-entry pooled fact-budget accounting.
+    #[test]
+    fn chart_external_data_case_variant_owners_match_single_owner_report() {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/charts/chart1.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::CHART_CONTENT_TYPE,
+        );
+        let doc_rels = rels(&format!(r#"<Relationship Id="rIdChart" Type="{}" Target="charts/chart1.xml"/>"#, package::CHART_REL_TYPE));
+        let chart_xml = format!(
+            r#"<?xml version="1.0"?><c:chartSpace xmlns:c="{NS_C}" xmlns:r="{NS_R}"><c:chart><c:plotArea/></c:chart><c:externalData r:id="rIdExt2006"/><c:externalData r:id="rIdDupInternalFirst"/><c:externalData r:id="rIdDupExternalFirst"/><c:externalData r:id="rIdInternal"/></c:chartSpace>"#
+        );
+        let mut chart_rel_items = format!(
+            r#"<Relationship Id="rIdExt2006" Type="{CHART_EXTERNAL_DATA_REL_TYPE_2006}" Target="file:///C:/workbooks/a.xlsx" TargetMode="External"/><Relationship Id="rIdDupInternalFirst" Type="{CHART_EXTERNAL_DATA_REL_TYPE_2006}" Target="../embeddings/book1.xlsx"/><Relationship Id="rIdDupInternalFirst" Type="{CHART_EXTERNAL_DATA_REL_TYPE_2006}" Target="file:///C:/workbooks/ignored.xlsx" TargetMode="External"/><Relationship Id="rIdDupExternalFirst" Type="{CHART_EXTERNAL_DATA_REL_TYPE_2011}" Target="file:///C:/workbooks/b.xlsx" TargetMode="External"/><Relationship Id="rIdDupExternalFirst" Type="{CHART_EXTERNAL_DATA_REL_TYPE_2011}" Target="../embeddings/book2.xlsx"/><Relationship Id="rIdInternal" Type="{CHART_EXTERNAL_DATA_REL_TYPE_2006}" Target="../embeddings/book3.xlsx"/>"#
+        );
+        for i in 0..26 {
+            chart_rel_items.push_str(&format!(
+                r#"<Relationship Id="rIdFiller{i}" Type="{CHART_EXTERNAL_DATA_REL_TYPE_2006}" Target="../embeddings/filler{i}.xlsx"/>"#
+            ));
+        }
+        let chart_rels = rels(&chart_rel_items);
+
+        // 16 distinct ASCII case variants of `word/charts/chart1.xml`, ending with the canonical
+        // lowercase spelling so the retained `PartFacts::name` matches the single-owner package.
+        let variant_names: Vec<String> = (0u8..16)
+            .rev()
+            .map(|mask| {
+                let w = if mask & 1 != 0 { 'W' } else { 'w' };
+                let c1 = if mask & 2 != 0 { 'C' } else { 'c' };
+                let c2 = if mask & 4 != 0 { 'C' } else { 'c' };
+                let x = if mask & 8 != 0 { 'X' } else { 'x' };
+                format!("{w}ord/{c1}harts/{c2}hart1.{x}ml")
+            })
+            .collect();
+        assert_eq!(variant_names.len(), 16);
+        assert_eq!(variant_names.last().map(String::as_str), Some("word/charts/chart1.xml"));
+
+        let build = |chart_names: &[String]| {
+            let mut owned: Vec<(String, Vec<u8>)> = vec![
+                ("[Content_Types].xml".to_string(), ct.clone().into_bytes()),
+                ("_rels/.rels".to_string(), package_rels()),
+                ("word/document.xml".to_string(), document()),
+                ("word/_rels/document.xml.rels".to_string(), doc_rels.clone()),
+            ];
+            for name in chart_names {
+                owned.push((name.clone(), chart_xml.clone().into_bytes()));
+            }
+            owned.push(("word/charts/_rels/chart1.xml.rels".to_string(), chart_rels.clone()));
+            let refs: Vec<(&str, Vec<u8>)> = owned.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            tiny_zip(&refs)
+        };
+
+        let single_zip = build(&["word/charts/chart1.xml".to_string()]);
+        let multi_zip = build(&variant_names);
+
+        let single = validate_bytes(&single_zip);
+        let multi = validate_bytes(&multi_zip);
+        assert_eq!(multi.verdict, single.verdict);
+        assert_eq!(multi.checks_run, single.checks_run);
+        assert_eq!(multi.coverage_notes, single.coverage_notes);
+        assert_eq!(single.findings.iter().filter(|f| f.rule == "PKG-CASE-COLLISION").count(), 0);
+        assert_eq!(multi.findings.iter().filter(|f| f.rule == "PKG-CASE-COLLISION").count(), 1);
+        let non_collision = |r: &Report| r.findings.iter().filter(|f| f.rule != "PKG-CASE-COLLISION").cloned().collect::<Vec<_>>();
+        assert_eq!(non_collision(&multi), non_collision(&single));
+        let chart_findings: Vec<&str> = multi.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").map(|f| f.message.as_str()).collect();
+        assert_eq!(chart_findings.len(), 2, "{chart_findings:?}");
+        assert!(chart_findings.iter().any(|m| m.contains("rIdExt2006")), "{chart_findings:?}");
+        assert!(chart_findings.iter().any(|m| m.contains("rIdDupExternalFirst")), "{chart_findings:?}");
+
+        // Per-entry pooled budget accounting in `ChartExternalDataAcc::record` still counts every
+        // scanned chart variant (16 * 2 = 32 > 10), whereas the single-owner package stays under cap.
+        let tight = Limits { facts: 10, ..Limits::default() };
+        let single_tight = validate_bytes_limited(&single_zip, tight);
+        let multi_tight = validate_bytes_limited(&multi_zip, tight);
+        assert!(!single_tight.coverage_notes.iter().any(|n| n.contains("c:externalData")), "{single_tight:?}");
+        assert!(multi_tight.coverage_notes.iter().any(|n| n.contains("c:externalData")), "{multi_tight:?}");
+    }
+
     /// Structural check (#10764): `Package` builds `entry_index` and `rels_index` once at load
-    /// time with first-entry semantics, and `canonical_entry`, `entry_by_name`, `rels_part`, and
-    /// `first_bindings` resolve through them consistently.
+    /// time with first-entry semantics, and `canonical_entry`, `entry_by_name`, `rels_part`,
+    /// `rels_part_indexed`, and `first_bindings` resolve through them consistently.
     #[test]
     fn package_indexes_match_first_entry_and_rels_lookup() {
         let doc_rels_bytes = rels(&format!(
@@ -8853,44 +8969,84 @@ mod budget_tests {
             package::CHART_REL_TYPE,
             package::CHART_REL_TYPE
         ));
-        let chart_rels_bytes =
-            rels(&format!(r#"<Relationship Id="rIdExt" Type="{NS_R}/package" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#));
-        let bytes = tiny_zip(&[
-            ("[Content_Types].xml", content_types()),
-            ("_rels/.rels", package_rels()),
-            ("word/document.xml", document()),
-            ("word/_rels/document.xml.rels", doc_rels_bytes),
-            ("word/Charts/Chart1.xml", b"<c:chartSpace/>".to_vec()),
-            ("word/charts/chart1.xml", b"<c:chartSpace/>".to_vec()),
-            ("word/Charts/_rels/Chart1.xml.rels", chart_rels_bytes),
-        ]);
+        let chart_rels_upper =
+            rels(&format!(r#"<Relationship Id="rIdUpper" Type="{NS_R}/package" Target="file:///C:/workbooks/upper.xlsx" TargetMode="External"/>"#));
+        let chart_rels_lower =
+            rels(&format!(r#"<Relationship Id="rIdLower" Type="{NS_R}/package" Target="file:///C:/workbooks/lower.xlsx" TargetMode="External"/>"#));
 
-        let mut acc = Acc::with_limits(Limits::default());
-        let pkg = package::load(&bytes, &mut acc).expect("package loads");
+        let build = |rels_entries: [(&str, Vec<u8>); 2]| {
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels_bytes.clone()),
+                ("word/Charts/Chart1.xml", b"<c:chartSpace/>".to_vec()),
+                ("word/charts/chart1.xml", b"<c:chartSpace/>".to_vec()),
+                rels_entries[0].clone(),
+                rels_entries[1].clone(),
+            ])
+        };
 
-        let expected_unique_entries: HashSet<String> = pkg.entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
-        let expected_unique_rels: HashSet<String> = pkg.rels.iter().map(|rp| rp.name.to_ascii_lowercase()).collect();
-        assert_eq!(pkg.entry_index.len(), expected_unique_entries.len());
-        assert_eq!(pkg.rels_index.len(), expected_unique_rels.len());
+        // Check both archive orders of two case-variant `.rels` parts with distinct declarations so
+        // a last-wins or sort-based lookup cannot pass.
+        let orders = [
+            (
+                [("word/Charts/_rels/Chart1.xml.rels", chart_rels_upper.clone()), ("word/charts/_rels/chart1.xml.rels", chart_rels_lower.clone())],
+                "word/Charts/_rels/Chart1.xml.rels",
+                "rIdUpper",
+            ),
+            (
+                [("word/charts/_rels/chart1.xml.rels", chart_rels_lower), ("word/Charts/_rels/Chart1.xml.rels", chart_rels_upper)],
+                "word/charts/_rels/chart1.xml.rels",
+                "rIdLower",
+            ),
+        ];
 
-        // First non-directory entry wins for case-variant duplicates, with leading `/` trimmed.
-        assert!(matches!(canonical_entry(&pkg, "/WORD/charts/chart1.xml"), Resolution::One(name) if name == "word/Charts/Chart1.xml"));
-        let expected_idx = pkg.entry_index["word/charts/chart1.xml"];
-        assert!(matches!(entry_by_name(&pkg, "/WORD/charts/chart1.xml"), Resolution::One(e) if std::ptr::eq(e, &pkg.entries[expected_idx])));
+        for (rels_entries, expected_rels_name, expected_rel_id) in orders {
+            let bytes = build(rels_entries);
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&bytes, &mut acc).expect("package loads");
 
-        // `rels_part` resolves case-insensitively via `rels_index`.
-        let expected_rp_idx = pkg.rels_index["word/charts/_rels/chart1.xml.rels"];
-        let rp = pkg.rels_part("WORD/Charts/_rels/Chart1.xml.RELS").expect("indexed rels part");
-        assert!(std::ptr::eq(rp, &pkg.rels[expected_rp_idx]));
-        assert!(pkg.rels_part("word/_rels/missing.xml.rels").is_none());
+            let expected_unique_entries: HashSet<String> = pkg.entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
+            let expected_unique_rels: HashSet<String> = pkg.rels.iter().map(|rp| rp.name.to_ascii_lowercase()).collect();
+            assert_eq!(pkg.entry_index.len(), expected_unique_entries.len());
+            assert_eq!(pkg.rels_index.len(), expected_unique_rels.len());
 
-        // `first_bindings` keeps only the first declaration per ID in XML declaration order.
-        let doc_rp = pkg.rels_part("word/_rels/document.xml.rels").expect("document rels");
-        let bound: Vec<(&str, &str)> = package::first_bindings(doc_rp).map(|r| (r.id.as_str(), r.kind.as_str())).collect();
-        assert_eq!(
-            bound,
-            vec![("rIdDup", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml"), ("rIdChart", package::CHART_REL_TYPE)]
-        );
+            // First non-directory entry wins for case-variant duplicates, with leading `/` trimmed.
+            assert!(matches!(canonical_entry(&pkg, "/WORD/charts/chart1.xml"), Resolution::One(name) if name == "word/Charts/Chart1.xml"));
+            let expected_idx = pkg.entry_index["word/charts/chart1.xml"];
+            assert!(matches!(entry_by_name(&pkg, "/WORD/charts/chart1.xml"), Resolution::One(e) if std::ptr::eq(e, &pkg.entries[expected_idx])));
+
+            // `rels_part` and `rels_part_indexed` resolve the FIRST case-variant `.rels` part.
+            let matching_indices: Vec<usize> = pkg
+                .rels
+                .iter()
+                .enumerate()
+                .filter_map(|(i, rp)| rp.name.eq_ignore_ascii_case("word/charts/_rels/chart1.xml.rels").then_some(i))
+                .collect();
+            assert_eq!(matching_indices.len(), 2);
+            let (rp_idx, rp_indexed) = pkg.rels_part_indexed("WORD/Charts/_rels/Chart1.xml.RELS").expect("indexed rels part");
+            assert_eq!(rp_idx, matching_indices[0]);
+            assert!(std::ptr::eq(rp_indexed, &pkg.rels[matching_indices[0]]));
+            let rp = pkg.rels_part("WORD/Charts/_rels/Chart1.xml.RELS").expect("rels part");
+            assert!(std::ptr::eq(rp, rp_indexed));
+            assert_eq!(rp.name, expected_rels_name);
+            let rel_ids: Vec<&str> = rp.rels.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(rel_ids, vec![expected_rel_id]);
+            assert!(pkg.rels_part("word/_rels/missing.xml.rels").is_none());
+            assert!(pkg.rels_part_indexed("word/_rels/missing.xml.rels").is_none());
+
+            // `first_bindings` keeps only the first declaration per ID in XML declaration order.
+            let doc_rp = pkg.rels_part("word/_rels/document.xml.rels").expect("document rels");
+            let bound: Vec<(&str, &str)> = package::first_bindings(doc_rp).map(|r| (r.id.as_str(), r.kind.as_str())).collect();
+            assert_eq!(
+                bound,
+                vec![
+                    ("rIdDup", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml"),
+                    ("rIdChart", package::CHART_REL_TYPE)
+                ]
+            );
+        }
     }
 
     /// The #5982 exemption is per-owner: when the MAIN part's

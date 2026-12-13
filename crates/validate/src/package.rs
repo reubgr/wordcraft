@@ -284,8 +284,8 @@ pub(crate) struct Package {
 }
 
 impl Package {
-    /// Look up the first loaded `.rels` part matching `name` case-insensitively.
-    pub(crate) fn rels_part(&self, name: &str) -> Option<&RelsPart> {
+    /// Look up the index and first loaded `.rels` part matching `name` case-insensitively.
+    pub(crate) fn rels_part_indexed(&self, name: &str) -> Option<(usize, &RelsPart)> {
         observation_contract! {
             rules: "-";
             collections: "field.rels*1,field.rels_index*1";
@@ -295,7 +295,14 @@ impl Package {
             package_loss: "independent";
         }
 
-        self.rels_index.get(&name.to_ascii_lowercase()).and_then(|&i| self.rels.get(i))
+        let &i = self.rels_index.get(&name.to_ascii_lowercase())?;
+        self.rels.get(i).map(|rp| (i, rp))
+    }
+
+    /// Look up the first loaded `.rels` part matching `name` case-insensitively.
+    #[cfg(test)]
+    pub(crate) fn rels_part(&self, name: &str) -> Option<&RelsPart> {
+        self.rels_part_indexed(name).map(|(_, rp)| rp)
     }
 }
 
@@ -547,7 +554,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
     let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
-    let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
+    let entry_index = build_entry_index(&entries);
+    let xml_parts = classified_xml_parts(&entries, &entry_index, &content_types, &rels, discovery_complete);
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
         if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
             continue;
@@ -600,7 +608,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
     let reachable = reachability(&rels, main_name);
-    let entry_index = build_entry_index(&entries);
     let rels_index = build_rels_index(&rels);
     Some(Package {
         entries,
@@ -804,10 +811,16 @@ fn is_xml_relationship_kind(kind: &str) -> bool {
 /// whose effective content type is XML (`+xml` / `text/xml` / `application/xml`), a `.rels`
 /// relationship part, or a part reached through a recognised XML relationship role. Returns the
 /// lowercased names.
-fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], discovery_complete: bool) -> HashSet<String> {
+fn classified_xml_parts(
+    entries: &[Entry],
+    entry_index: &HashMap<String, usize>,
+    ct: &ContentTypes,
+    rels: &[RelsPart],
+    discovery_complete: bool,
+) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1,field.incomplete*1,field.rels*3,type.HashSet*9";
+        collections: "field.bytes*1,field.incomplete*1,field.rels*3,type.HashMap*1,type.HashSet*9";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -870,7 +883,6 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
         }
     }
     if rels.iter().any(|rp| rp.rels.iter().any(|r| r.kind == CHART_REL_TYPE)) {
-        let entry_index = build_entry_index(entries);
         for rp in rels {
             if !rp.rels.iter().any(|r| r.kind == CHART_REL_TYPE) {
                 continue;
