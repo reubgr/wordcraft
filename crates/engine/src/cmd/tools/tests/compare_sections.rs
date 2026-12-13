@@ -3904,3 +3904,203 @@ fn adopted_numbered_header_imports_and_remaps_list_definitions() {
         assert!(compared.numbering.nums.is_empty(), "unnumbered header does not touch numbering");
     }
 }
+
+/// #6276 fix4 (finding 1): first-level text-box stories containing fields with distinct
+/// instructions (`REF f0`..`REF f299`) must hash into distinct buckets instead of colliding and
+/// exhausting the shared signature work budget. Round-trips original, revised, pending, Accept All,
+/// and Reject All through DOCX.
+#[test]
+fn flat_header_with_301_distinct_ref_textboxes_stays_within_budget_and_roundtrips() {
+    use wordcraft_doc::para::{Float, InlineObject, ShapeKind};
+
+    let tmp = TempTestDir::new("wc-cmp-6276-301-ref-boxes");
+
+    let shape_ref = |sid: u32| InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 40.0,
+        h: 20.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        story: Some(sid),
+        float: Float::default(),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+
+    let add_301_box_header = |d: &mut Document| -> u32 {
+        let leaf_sid = d.add_part(PartKind::TextBox, vec![text_para("leaf")]);
+        let mut p1 = Paragraph::new();
+        p1.insert_object(0, shape_ref(leaf_sid), &CharProps::default()).unwrap();
+
+        let mut p2 = Paragraph::new();
+        for i in 0..300 {
+            let mut fp = Paragraph::new();
+            fp.insert_object(
+                0,
+                InlineObject::Field { instr: format!("REF f{i}"), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() },
+                &CharProps::default(),
+            )
+            .unwrap();
+            let sid = d.add_part(PartKind::TextBox, vec![Arc::new(Block::Para(fp))]);
+            p2.insert_object(p2.len(), shape_ref(sid), &CharProps::default()).unwrap();
+        }
+        d.add_part(PartKind::Header, vec![Arc::new(Block::Para(p1)), Arc::new(Block::Para(p2))])
+    };
+
+    let count_header_boxes = |d: &Document, hid: u32| -> usize {
+        let Some(part) = d.parts.get(&hid) else { return 0 };
+        part.blocks.iter().filter_map(|b| b.as_para()).flat_map(|p| p.objects.iter()).filter(|o| o.text_box().is_some()).count()
+    };
+
+    let mut orig_raw = Document::new();
+    let h_orig = add_301_box_header(&mut orig_raw);
+    let h_wrong = add_hf(&mut orig_raw, false, "Wrong Header");
+    orig_raw.body = vec![
+        text_para("Cover"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_orig), ..Default::default() }, ..Default::default() }),
+        text_para("Body"),
+    ];
+    orig_raw.last_section.headers.default = Some(h_wrong);
+
+    let mut rev_raw = Document::new();
+    let h_rev = add_301_box_header(&mut rev_raw);
+    rev_raw.body = vec![text_para("Replacement")];
+    rev_raw.last_section.headers.default = Some(h_rev);
+
+    // Save and reopen both inputs through DOCX.
+    let orig_path = tmp.path("orig-301.docx");
+    let rev_path = tmp.path("rev-301.docx");
+    crate::io::save_path(&orig_path, &orig_raw).unwrap();
+    crate::io::save_path(&rev_path, &rev_raw).unwrap();
+    let orig = crate::io::open_path(&orig_path).unwrap();
+    let rev = crate::io::open_path(&rev_path).unwrap();
+
+    // Signature interning must match H across both sides with linear probes (no bucket collapse).
+    let stats = super::super::compare::test_section_sig_stats(&orig, &rev, false);
+    assert!(matches!(stats.orig_eff_sigs[0][0], Some(super::super::compare::HfSigId::Interned(_))));
+    assert_eq!(stats.orig_eff_sigs[0][0], stats.rev_eff_sigs[0][0], "301-box header H must match across DOCX round-trip");
+    assert!(stats.sig_eq_probes < 1_000, "distinct REF instructions must not collapse into one bucket (got {} probes)", stats.sig_eq_probes);
+
+    // Default Compare request must succeed with empty notHonoured.
+    let mut s = Session::new(orig);
+    let res = s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    assert_eq!(res["notHonoured"], json!([]), "301-box header comparison must not report notHonoured");
+
+    let cmp_path = tmp.path("pending-301.docx");
+    crate::io::save_path(&cmp_path, &s.doc).unwrap();
+    let pending_rt = crate::io::open_path(&cmp_path).unwrap();
+
+    for (label, doc) in [("pending-mem", &s.doc), ("pending-rt", &pending_rt)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let s0_h = doc.sections()[0].1.headers.default.expect("section 0 retains header H");
+        assert_eq!(count_header_boxes(doc, s0_h), 301, "{label}: section 0 header H retains all 301 boxes");
+        let s0_part = &doc.parts[&s0_h];
+        assert!(s0_part.blocks.iter().filter_map(|b| b.as_para()).all(|p| p.mark.del.is_none()), "{label}: surviving header H must stay live");
+        let wrong_id = doc.last_section.headers.default.expect("deleted final header slot");
+        assert_part_wholly_deleted(doc, wrong_id, label);
+    }
+
+    // Accept All on reopened pending DOCX (saved and reopened): "Wrong Header" must NOT survive live.
+    let acc = resolve_and_roundtrip(&tmp, "acc-301", pending_rt.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc, "acc-301");
+    assert_eq!(acc.sections().len(), 1);
+    assert_eq!(acc.plain_text(StoryRef::Body), "Replacement");
+    let acc_h = acc.last_section.headers.default.expect("resolved final header slot");
+    assert_ne!(live_part_text(&acc, acc_h), "Wrong Header", "Accept All must not keep Wrong Header live");
+    assert_part_live(&acc, acc_h, "", "acc-301-cleared-wrong");
+
+    // Reject All on reopened pending DOCX (saved and reopened): restores H (301 boxes) and "Wrong Header".
+    let rej = resolve_and_roundtrip(&tmp, "rej-301", pending_rt, false);
+    assert_no_dangling_or_orphaned_hf(&rej, "rej-301");
+    assert_eq!(rej.sections().len(), 2);
+    let rej_h = rej.sections()[0].1.headers.default.expect("restored H");
+    assert_eq!(count_header_boxes(&rej, rej_h), 301, "Reject All restores all 301 boxes in H");
+    let rej_wrong = rej.last_section.headers.default.expect("restored Wrong Header");
+    assert_part_live(&rej, rej_wrong, "Wrong Header", "rej-301-wrong");
+}
+
+/// #6276 fix4 (finding 1): when header/footer signature construction genuinely exhausts the shared
+/// work budget and the missing evidence could decide section ownership, reconciliation must decline
+/// rather than silently deleting the ambiguous header, and Compare must report `"headersFooters"`
+/// in `notHonoured`. Conversely, exhaustion on a header that cannot affect ownership proceeds
+/// normally without reporting `"headersFooters"`.
+#[test]
+fn forced_hf_signature_budget_exhaustion_declines_undecided_reconciliation_and_reports() {
+    let tmp = TempTestDir::new("wc-cmp-6276-hf-budget-exhaust");
+
+    // 1. Undecided ownership under forced budget exhaustion:
+    //    Original has Section 0 ("Cover", header H) and Section 1 ("Body", "Wrong Header");
+    //    Revised has "Replacement" with header H. With budget = 1, H becomes Incomplete so
+    //    reconciliation cannot decide whether section 0 or section 1 owns the surviving header.
+    let mut orig = Document::new();
+    let h_orig = add_hf(&mut orig, false, "Matching Header");
+    let h_wrong = add_hf(&mut orig, false, "Wrong Header");
+    orig.body = vec![
+        text_para("Cover"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_orig), ..Default::default() }, ..Default::default() }),
+        text_para("Body"),
+    ];
+    orig.last_section.headers.default = Some(h_wrong);
+
+    let mut rev = Document::new();
+    let h_rev = add_hf(&mut rev, false, "Matching Header");
+    rev.body = vec![text_para("Replacement")];
+    rev.last_section.headers.default = Some(h_rev);
+
+    let rev_path = tmp.path("exhaust-rev.docx");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+
+    let mut s = Session::new(orig);
+    let res = super::super::compare::test_compare_with_hf_budget(&mut s, &json!({"path": rev_path.to_string_lossy(), "showIn": "new"}), 1).unwrap();
+    let not_honoured = res["notHonoured"].as_array().expect("notHonoured array");
+    assert!(
+        not_honoured.iter().any(|v| v == "headersFooters"),
+        "forced exhaustion deciding ownership must report headersFooters in notHonoured (got {not_honoured:?})"
+    );
+
+    let cmp_path = tmp.path("exhaust-pending.docx");
+    crate::io::save_path(&cmp_path, &s.doc).unwrap();
+    let pending_rt = crate::io::open_path(&cmp_path).unwrap();
+    for (label, doc) in [("exhaust-mem", &s.doc), ("exhaust-rt", &pending_rt)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        // Declined reconciliation must NOT mark H wholly deleted on unknown evidence.
+        assert_part_live(doc, doc.sections()[0].1.headers.default.expect("H stays live"), "Matching Header", label);
+        assert_part_live(doc, doc.last_section.headers.default.expect("Wrong Header untouched"), "Wrong Header", label);
+    }
+
+    // Reject All restores both original sections intact.
+    let rej = resolve_and_roundtrip(&tmp, "exhaust-rej", pending_rt.clone(), false);
+    assert_no_dangling_or_orphaned_hf(&rej, "exhaust-rej");
+    assert_eq!(rej.sections().len(), 2);
+    assert_part_live(&rej, rej.sections()[0].1.headers.default.unwrap(), "Matching Header", "exhaust-rej-0");
+    assert_part_live(&rej, rej.last_section.headers.default.unwrap(), "Wrong Header", "exhaust-rej-1");
+
+    // Accept All still resolves cleanly without dangling or orphaned parts.
+    let acc = resolve_and_roundtrip(&tmp, "exhaust-acc", pending_rt, true);
+    assert_no_dangling_or_orphaned_hf(&acc, "exhaust-acc");
+    assert_eq!(acc.sections().len(), 1);
+    assert_eq!(acc.plain_text(StoryRef::Body), "Replacement");
+
+    // 2. Negative control: exhaustion on a deleted section's header when revised has NO headers
+    //    cannot decide ownership (`sig_pair_ambiguous(Some(Incomplete), None) == false`), so
+    //    reconciliation still marks the deleted header and reports empty `notHonoured`.
+    let mut orig2 = Document::new();
+    let h_del = add_hf(&mut orig2, false, "Deleted Cover Header");
+    orig2.body = vec![
+        text_para("Cover"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_del), ..Default::default() }, ..Default::default() }),
+        text_para("Keep Body"),
+    ];
+    let mut rev2 = Document::new();
+    rev2.body = vec![text_para("Keep Body")];
+    let rev2_path = tmp.path("exhaust-irrelevant-rev.docx");
+    crate::io::save_path(&rev2_path, &rev2).unwrap();
+
+    let mut s2 = Session::new(orig2);
+    let res2 =
+        super::super::compare::test_compare_with_hf_budget(&mut s2, &json!({"path": rev2_path.to_string_lossy(), "showIn": "new"}), 1).unwrap();
+    assert_eq!(res2["notHonoured"], json!([]), "irrelevant exhaustion must not report headersFooters");
+    assert_part_wholly_deleted(&s2.doc, s2.doc.sections()[0].1.headers.default.unwrap(), "exhaust-irrelevant");
+}

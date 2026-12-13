@@ -40,6 +40,8 @@ struct DiffCtx<'a> {
     budget: &'a mut u64,
     char_fallbacks: &'a mut usize,
     table_fallbacks: &'a mut usize,
+    hf_sig_budget: usize,
+    hf_sig_exhausted: &'a mut bool,
     changes: usize,
     plain_revised: bool,
 }
@@ -58,8 +60,20 @@ const MAX_CHAR_DIFF: usize = 2000;
 /// [`MAX_CHAR_DIFF`] characters, it falls back to word-level diff for that paragraph, surfaces the
 /// fallback count in `"characterFallback"`, and includes `"level"` in `"notHonoured"`. When a
 /// same-text table has media changes but an incompatible layout or exceeds [`wordcraft_doc::table::MAX_TABLE_DEPTH`],
-/// structural table replacement is deferred and `"tables"` is listed in `"notHonoured"`.
+/// structural table replacement is deferred and `"tables"` is listed in `"notHonoured"`. When
+/// header/footer signature construction exhausts [`MAX_HF_SIG_WORK`] and the missing evidence could
+/// decide section ownership, deleted-section header/footer reconciliation is declined and
+/// `"headersFooters"` is listed in `"notHonoured"`.
 pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
+    compare_with_hf_budget(s, v, MAX_HF_SIG_WORK)
+}
+
+#[cfg(test)]
+pub(super) fn test_compare_with_hf_budget(s: &mut Session, v: &Value, hf_sig_budget: usize) -> CmdResult {
+    compare_with_hf_budget(s, v, hf_sig_budget)
+}
+
+fn compare_with_hf_budget(s: &mut Session, v: &Value, hf_sig_budget: usize) -> CmdResult {
     // A revised side given as plain text carries no real runs or properties; one opened from a
     // path does. The diff takes the revised formatting only in the latter case.
     let (revised, plain_revised) = if let Some(t) = p::str(v, "text") {
@@ -126,6 +140,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let del = (s.doc.revisions.len() - 1) as u32;
     let mut char_fallbacks = 0usize;
     let mut table_fallbacks = 0usize;
+    let mut hf_sig_exhausted = false;
     let (out, changes) = {
         let mut ctx = DiffCtx {
             ins,
@@ -136,6 +151,8 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             budget: &mut budget,
             char_fallbacks: &mut char_fallbacks,
             table_fallbacks: &mut table_fallbacks,
+            hf_sig_budget,
+            hf_sig_exhausted: &mut hf_sig_exhausted,
             changes: 0,
             plain_revised,
         };
@@ -173,6 +190,12 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         );
         if !not_honoured.contains(&"tables") {
             not_honoured.push("tables");
+        }
+    }
+    if hf_sig_exhausted {
+        log::warn!("compare: header/footer signature work budget ({hf_sig_budget}) exhausted; deleted-section header/footer reconciliation skipped");
+        if !not_honoured.contains(&"headersFooters") {
+            not_honoured.push("headersFooters");
         }
     }
     s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
@@ -752,6 +775,18 @@ pub(super) enum HfSigId {
     Incomplete(u32),
 }
 
+impl HfSigId {
+    fn is_incomplete(self) -> bool {
+        matches!(self, Self::Incomplete(_))
+    }
+}
+
+/// Whether comparing two optional header/footer signatures is undecided because both sides have
+/// a part and at least one side hit the signature work budget.
+fn sig_pair_ambiguous(a: Option<HfSigId>, b: Option<HfSigId>) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if x.is_incomplete() || y.is_incomplete())
+}
+
 /// Which side of a comparison an [`HfMediaLookup`] resolves source media keys against.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HfMediaSide {
@@ -903,6 +938,10 @@ impl HfSigInterner {
         HfSigId::Incomplete(id)
     }
 
+    fn exhausted(&self) -> bool {
+        self.next_incomplete > 0
+    }
+
     fn intern_into(
         sigs: &mut Vec<HfPartSig>,
         buckets: &mut std::collections::HashMap<u64, Vec<u32>>,
@@ -1035,6 +1074,219 @@ fn hash_char_props<H: std::hash::Hasher>(h: &mut H, fmt: &CharProps) {
     fmt.link.hash(h);
 }
 
+/// Hashes discriminating content of an [`InlineObject`] compatibly with [`InlineObject::eq`],
+/// walking nested [`InlineObject::Group`] children iteratively and charging `budget`.
+fn hash_inline_object<H: std::hash::Hasher>(h: &mut H, root: &InlineObject, budget: &mut usize) -> Result<(), HfSigBudgetExceeded> {
+    use std::hash::Hash;
+    let mut todo: Vec<(Option<(f32, f32)>, &InlineObject)> = vec![(None, root)];
+    while let Some((offset, obj)) = todo.pop() {
+        charge_hf_work(budget, 1)?;
+        if let Some((x, y)) = offset {
+            hash_f32(h, x);
+            hash_f32(h, y);
+        }
+        match obj {
+            InlineObject::Image { media, w, h: ih, alt, crop, ole, .. } => {
+                0u8.hash(h);
+                charge_hf_work(budget, 1 + (media.len().saturating_add(alt.len())) / 256)?;
+                media.hash(h);
+                hash_f32(h, *w);
+                hash_f32(h, *ih);
+                alt.hash(h);
+                for &c in crop {
+                    hash_f32(h, c);
+                }
+                ole.is_some().hash(h);
+                if let Some(embedded) = ole {
+                    charge_hf_work(budget, 1 + embedded.xml.len() / 256)?;
+                    embedded.xml.hash(h);
+                    embedded.refs.len().hash(h);
+                }
+            }
+            InlineObject::Graphic { w, h: gh, alt, graphic, .. } => {
+                1u8.hash(h);
+                charge_hf_work(budget, 1 + alt.len() / 256)?;
+                hash_f32(h, *w);
+                hash_f32(h, *gh);
+                alt.hash(h);
+                graphic.kind.hash(h);
+                graphic.items.len().hash(h);
+                for item in &graphic.items {
+                    charge_hf_work(budget, 1)?;
+                    match item {
+                        wordcraft_doc::graphic::GraphicItem::Shape { rect, kind, stroke, stroke_width, .. } => {
+                            0u8.hash(h);
+                            for &r in rect {
+                                hash_f32(h, r);
+                            }
+                            std::mem::discriminant(kind).hash(h);
+                            stroke.hash(h);
+                            hash_f32(h, *stroke_width);
+                        }
+                        wordcraft_doc::graphic::GraphicItem::Path { segs, stroke, stroke_width, .. } => {
+                            1u8.hash(h);
+                            segs.len().hash(h);
+                            stroke.hash(h);
+                            hash_f32(h, *stroke_width);
+                        }
+                        wordcraft_doc::graphic::GraphicItem::Text { rect, text, size, color, bold, align, font, angle } => {
+                            2u8.hash(h);
+                            charge_hf_work(budget, 1 + text.len() / 256)?;
+                            for &r in rect {
+                                hash_f32(h, r);
+                            }
+                            text.hash(h);
+                            hash_f32(h, *size);
+                            color.hash(h);
+                            bold.hash(h);
+                            std::mem::discriminant(align).hash(h);
+                            font.hash(h);
+                            hash_f32(h, *angle);
+                        }
+                        wordcraft_doc::graphic::GraphicItem::Image { rect, media } => {
+                            3u8.hash(h);
+                            charge_hf_work(budget, 1 + media.len() / 256)?;
+                            for &r in rect {
+                                hash_f32(h, r);
+                            }
+                            media.hash(h);
+                        }
+                    }
+                }
+            }
+            InlineObject::Shape { kind, w, h: sh, fill, stroke, stroke_width, freeform, extra, .. } => {
+                2u8.hash(h);
+                std::mem::discriminant(kind).hash(h);
+                hash_f32(h, *w);
+                hash_f32(h, *sh);
+                fill.is_some().hash(h);
+                stroke.hash(h);
+                hash_f32(h, *stroke_width);
+                freeform.is_some().hash(h);
+                extra.id.hash(h);
+            }
+            InlineObject::Group { w, h: gh, ch_w, ch_h, children, canvas, .. } => {
+                3u8.hash(h);
+                hash_f32(h, *w);
+                hash_f32(h, *gh);
+                hash_f32(h, *ch_w);
+                hash_f32(h, *ch_h);
+                canvas.is_some().hash(h);
+                children.len().hash(h);
+                for child in children.iter().rev() {
+                    todo.push((Some((child.x, child.y)), &child.obj));
+                }
+            }
+            InlineObject::Field { instr, result, locked, dirty, code, form } => {
+                4u8.hash(h);
+                charge_hf_work(budget, 1 + (instr.len().saturating_add(result.len()).saturating_add(form.len())) / 256)?;
+                instr.hash(h);
+                result.hash(h);
+                locked.hash(h);
+                dirty.hash(h);
+                code.hash(h);
+                form.hash(h);
+            }
+            InlineObject::FieldStart { instr, locked, dirty } => {
+                5u8.hash(h);
+                charge_hf_work(budget, 1 + instr.len() / 256)?;
+                instr.hash(h);
+                locked.hash(h);
+                dirty.hash(h);
+            }
+            InlineObject::FieldEnd => 6u8.hash(h),
+            InlineObject::ControlStart { control } => {
+                7u8.hash(h);
+                let text_len = control
+                    .tag
+                    .len()
+                    .saturating_add(control.title.len())
+                    .saturating_add(control.placeholder.len())
+                    .saturating_add(control.placeholder_text.len());
+                charge_hf_work(budget, 1 + text_len / 256)?;
+                control.id.hash(h);
+                control.tag.hash(h);
+                control.title.hash(h);
+                std::mem::discriminant(&control.kind).hash(h);
+                control.placeholder.hash(h);
+                control.placeholder_text.hash(h);
+                control.showing_placeholder.hash(h);
+                control.temporary.hash(h);
+                control.block.hash(h);
+            }
+            InlineObject::ControlEnd => 8u8.hash(h),
+            InlineObject::NoteRef { kind, id, custom } => {
+                9u8.hash(h);
+                std::mem::discriminant(kind).hash(h);
+                id.hash(h);
+                charge_hf_work(budget, 1 + custom.len() / 256)?;
+                custom.hash(h);
+            }
+            InlineObject::BookmarkStart { name } => {
+                10u8.hash(h);
+                charge_hf_work(budget, 1 + name.len() / 256)?;
+                name.hash(h);
+            }
+            InlineObject::BookmarkEnd { name } => {
+                11u8.hash(h);
+                charge_hf_work(budget, 1 + name.len() / 256)?;
+                name.hash(h);
+            }
+            InlineObject::CommentStart { id } => {
+                12u8.hash(h);
+                id.hash(h);
+            }
+            InlineObject::CommentEnd { id } => {
+                13u8.hash(h);
+                id.hash(h);
+            }
+            InlineObject::PermStart { id, group, editor } => {
+                14u8.hash(h);
+                id.hash(h);
+                charge_hf_work(budget, 1 + group.len().saturating_add(editor.len()) / 256)?;
+                group.hash(h);
+                editor.hash(h);
+            }
+            InlineObject::PermEnd { id } => {
+                15u8.hash(h);
+                id.hash(h);
+            }
+            InlineObject::Equation { linear, display, .. } => {
+                16u8.hash(h);
+                charge_hf_work(budget, 1 + linear.len() / 256)?;
+                linear.hash(h);
+                display.hash(h);
+            }
+            InlineObject::Ruby { base, ruby, align, size, raise, base_size, lang, props } => {
+                17u8.hash(h);
+                charge_hf_work(budget, 1 + (base.len().saturating_add(ruby.len()).saturating_add(lang.len())) / 256)?;
+                base.hash(h);
+                ruby.hash(h);
+                std::mem::discriminant(align).hash(h);
+                hash_f32(h, *size);
+                hash_f32(h, *raise);
+                hash_f32(h, *base_size);
+                lang.hash(h);
+                hash_char_props(h, props);
+            }
+            InlineObject::PositionalTab { align, relative_to, leader } => {
+                18u8.hash(h);
+                std::mem::discriminant(align).hash(h);
+                std::mem::discriminant(relative_to).hash(h);
+                std::mem::discriminant(leader).hash(h);
+            }
+            InlineObject::Opaque { format, xml, text } => {
+                19u8.hash(h);
+                charge_hf_work(budget, 1 + (format.len().saturating_add(xml.len()).saturating_add(text.len())) / 256)?;
+                format.hash(h);
+                xml.hash(h);
+                text.hash(h);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Hashes structural and formatting fields of header/footer block signatures so `a == b` always
 /// implies `hash(a) == hash(b)`, charging every visited node against `budget`.
 fn hash_hf_blocks<H: std::hash::Hasher>(h: &mut H, blocks: &[HfBlockSig], budget: &mut usize) -> Result<(), HfSigBudgetExceeded> {
@@ -1061,12 +1313,8 @@ fn hash_hf_blocks<H: std::hash::Hasher>(h: &mut H, blocks: &[HfBlockSig], budget
                     hash_char_props(h, fmt);
                 }
                 p.objects.len().hash(h);
-                let mut media_keys = Vec::new();
                 for obj_sig in &p.objects {
-                    charge_hf_work(budget, 1)?;
-                    media_keys.clear();
-                    collect_object_media(&obj_sig.obj, &mut media_keys);
-                    media_keys.hash(h);
+                    hash_inline_object(h, &obj_sig.obj, budget)?;
                     obj_sig.stories.len().hash(h);
                     for (shape_idx, story) in &obj_sig.stories {
                         charge_hf_work(budget, 1)?;
@@ -1935,16 +2183,26 @@ impl OutBreakTopology {
 /// Scores pairing original section `o` with revised section `r` using effective header/footer
 /// signatures, `title_page`, matched body blocks, and matched section breaks. For plain-text
 /// revised input (`plain_revised == true`), excludes revised section formatting (`eff_sig` and
-/// `title_page`) because plain text carries no headers, footers, or section properties.
-fn section_pair_score(o: &SectionInfo, r: &SectionInfo, shared_blocks: usize, matched_break: bool, plain_revised: bool) -> i64 {
+/// `title_page`) because plain text carries no headers, footers, or section properties. When
+/// `optimistic_incomplete` is true, any slot pair where both sides have a part and at least one
+/// hit the signature work budget is scored as equal (used for sensitivity testing on exhaustion).
+fn section_pair_score(
+    o: &SectionInfo,
+    r: &SectionInfo,
+    shared_blocks: usize,
+    matched_break: bool,
+    plain_revised: bool,
+    optimistic_incomplete: bool,
+) -> i64 {
     let mut score: i64 = 0;
     if !plain_revised {
-        if o.eff_sig == r.eff_sig {
+        let slot_eq = |os: Option<HfSigId>, rs: Option<HfSigId>| os == rs || (optimistic_incomplete && sig_pair_ambiguous(os, rs));
+        if o.eff_sig.iter().zip(&r.eff_sig).all(|(&os, &rs)| slot_eq(os, rs)) {
             score += 1000;
         } else {
-            for (os, rs) in o.eff_sig.iter().zip(&r.eff_sig) {
+            for (&os, &rs) in o.eff_sig.iter().zip(&r.eff_sig) {
                 match (os, rs) {
-                    (Some(a), Some(b)) if a == b => score += 150,
+                    (Some(_), Some(_)) if slot_eq(os, rs) => score += 150,
                     (None, None) => score += 50,
                     (Some(_), Some(_)) => score -= 50,
                     (Some(_), None) | (None, Some(_)) => score -= 100,
@@ -2245,57 +2503,13 @@ enum AlignStep {
     Match,
 }
 
-/// Finds the maximum-weight order-preserving matching of required revised sections (and optional
-/// inserted revised sections) onto original sections (`n >= 1`, `m >= 1`). Works across net
-/// section decreases, equal section counts (delete+insert swaps), and net increases when deleted
-/// original breaks exist. Returns `(orig_sec_idx, rev_sec_idx)` pairs in order.
-fn align_sections(
-    (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
-    old: &[Arc<Block>],
-    matches: &[(usize, usize)],
-    topo: &OutBreakTopology,
-    plain_revised: bool,
-) -> Vec<(usize, usize)> {
-    let n = orig_secs.len();
-    let m = rev_secs.len();
+/// Runs either DP or greedy order-preserving section alignment for a supplied pair scorer.
+fn align_sections_with_scorer(n: usize, m: usize, topo: &OutBreakTopology, score_of: &impl Fn(usize, usize) -> i64) -> Vec<(usize, usize)> {
     if n == 0 || m == 0 {
         return Vec::new();
     }
-
-    // Count non-empty matched body blocks and exact break matches per `(orig_sec, rev_sec)`.
-    let mut shared_body: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    let mut matched_breaks: BTreeSet<(usize, usize)> = BTreeSet::new();
-    for &(oi, ni) in matches {
-        let u = section_index_for_block(orig_secs, oi);
-        let v = section_index_for_block(rev_secs, ni);
-        if orig_secs.get(u).and_then(|s| s.break_block) == Some(oi) && rev_secs.get(v).and_then(|s| s.break_block) == Some(ni) {
-            matched_breaks.insert((u, v));
-        } else if !is_empty_section_break(old.get(oi).map(|b| &**b)) {
-            let entry = shared_body.entry((u, v)).or_insert(0);
-            *entry = entry.saturating_add(1);
-        }
-    }
-
-    let score_of = |u: usize, v: usize| -> i64 {
-        let (Some(o), Some(r)) = (orig_secs.get(u), rev_secs.get(v)) else { return i64::MIN / 4 };
-        let shared = shared_body.get(&(u, v)).copied().unwrap_or(0);
-        let brk = matched_breaks.contains(&(u, v));
-        // An optional inserted break only claims a deleted original break in its merge window when
-        // there is positive section-identity evidence (shared body blocks, matched break, or a
-        // matching non-empty header/footer); agreement on empty slots alone must not prevent the
-        // deleted section's header from being marked deleted and the inserted section from adopting
-        // its own header.
-        if topo.is_optional_rev(v) {
-            let has_shared_hf = !plain_revised && o.eff_sig.iter().zip(&r.eff_sig).any(|(os, rs)| os.is_some() && os == rs);
-            if shared == 0 && !brk && !has_shared_hf {
-                return -1;
-            }
-        }
-        section_pair_score(o, r, shared, brk, plain_revised)
-    };
-
     if n.saturating_mul(m) > MAX_SECTION_ALIGN_CELLS {
-        return align_sections_greedy(n, m, topo, &score_of);
+        return align_sections_greedy(n, m, topo, score_of);
     }
 
     const NEG_INF: i64 = i64::MIN / 4;
@@ -2374,6 +2588,113 @@ fn align_sections(
     }
     pairs.reverse();
     pairs
+}
+
+/// Finds the maximum-weight order-preserving matching of required revised sections (and optional
+/// inserted revised sections) onto original sections (`n >= 1`, `m >= 1`). Works across net
+/// section decreases, equal section counts (delete+insert swaps), and net increases when deleted
+/// original breaks exist. Returns `(pairs, alignment_undecided_by_exhaustion)`.
+fn align_sections(
+    (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
+    old: &[Arc<Block>],
+    matches: &[(usize, usize)],
+    topo: &OutBreakTopology,
+    plain_revised: bool,
+    sig_budget_exhausted: bool,
+) -> (Vec<(usize, usize)>, bool) {
+    let n = orig_secs.len();
+    let m = rev_secs.len();
+    if n == 0 || m == 0 {
+        return (Vec::new(), false);
+    }
+
+    // Count non-empty matched body blocks and exact break matches per `(orig_sec, rev_sec)`.
+    let mut shared_body: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut matched_breaks: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for &(oi, ni) in matches {
+        let u = section_index_for_block(orig_secs, oi);
+        let v = section_index_for_block(rev_secs, ni);
+        if orig_secs.get(u).and_then(|s| s.break_block) == Some(oi) && rev_secs.get(v).and_then(|s| s.break_block) == Some(ni) {
+            matched_breaks.insert((u, v));
+        } else if !is_empty_section_break(old.get(oi).map(|b| &**b)) {
+            let entry = shared_body.entry((u, v)).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    let score_pair = |u: usize, v: usize, optimistic_incomplete: bool| -> i64 {
+        let (Some(o), Some(r)) = (orig_secs.get(u), rev_secs.get(v)) else { return i64::MIN / 4 };
+        let shared = shared_body.get(&(u, v)).copied().unwrap_or(0);
+        let brk = matched_breaks.contains(&(u, v));
+        // An optional inserted break only claims a deleted original break in its merge window when
+        // there is positive section-identity evidence (shared body blocks, matched break, or a
+        // matching non-empty header/footer); agreement on empty slots alone must not prevent the
+        // deleted section's header from being marked deleted and the inserted section from adopting
+        // its own header.
+        if topo.is_optional_rev(v) {
+            let has_shared_hf = !plain_revised
+                && o.eff_sig
+                    .iter()
+                    .zip(&r.eff_sig)
+                    .any(|(&os, &rs)| (os.is_some() && os == rs) || (optimistic_incomplete && sig_pair_ambiguous(os, rs)));
+            if shared == 0 && !brk && !has_shared_hf {
+                return -1;
+            }
+        }
+        section_pair_score(o, r, shared, brk, plain_revised, optimistic_incomplete)
+    };
+
+    let surviving = align_sections_with_scorer(n, m, topo, &|u, v| score_pair(u, v, false));
+    if !sig_budget_exhausted || plain_revised {
+        return (surviving, false);
+    }
+
+    // Sensitivity test: score every pair in `surviving` pessimistically (`Incomplete` != anything)
+    // and every rival pair optimistically (`Incomplete` matches any present slot). If any rival
+    // alignment wins under this adversarial assignment, the missing signature evidence could
+    // decide section ownership.
+    let surviving_set: BTreeSet<(usize, usize)> = surviving.iter().copied().collect();
+    let adversarial = align_sections_with_scorer(n, m, topo, &|u, v| score_pair(u, v, !surviving_set.contains(&(u, v))));
+    let undecided = adversarial != surviving;
+    (surviving, undecided)
+}
+
+/// Returns whether deleted-owner inheritance decisions in [`mark_deleted_section_parts`] depend on
+/// an ambiguous (`Incomplete`) signature comparison.
+fn has_ambiguous_deleted_owner_inheritance(
+    orig_secs: &[SectionInfo],
+    rev_secs: &[SectionInfo],
+    surviving: &[(usize, usize)],
+    is_surviving: &[bool],
+) -> bool {
+    let mut survivor_prefix = Vec::with_capacity(is_surviving.len().saturating_add(1));
+    survivor_prefix.push(0usize);
+    let mut survivor_count = 0usize;
+    for &s in is_surviving {
+        if s {
+            survivor_count = survivor_count.saturating_add(1);
+        }
+        survivor_prefix.push(survivor_count);
+    }
+    for &(u, v) in surviving {
+        let (Some(o), Some(r)) = (orig_secs.get(u), rev_secs.get(v)) else { continue };
+        let own = o.own_slots();
+        let rev_own = r.own_slots();
+        for slot in 0..6 {
+            if own.get(slot).copied().flatten().is_some() {
+                continue;
+            }
+            if let Some((owner_u, _)) = o.eff_slots.get(slot).copied().flatten()
+                && !is_surviving.get(owner_u).copied().unwrap_or(false)
+                && is_first_survivor_after_owner(&survivor_prefix, owner_u, u)
+                && rev_own.get(slot).copied().flatten().is_some()
+                && sig_pair_ambiguous(o.eff_sig.get(slot).copied().flatten(), r.eff_sig.get(slot).copied().flatten())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Reconciles degenerate adjacent empty section breaks within the same surviving-block gap where
@@ -2825,18 +3146,19 @@ fn reconcile_deleted_sections(
         return;
     }
 
-    let (orig_secs, rev_secs) = {
-        let mut interner = HfSigInterner::default();
+    let (orig_secs, rev_secs, sig_budget_exhausted) = {
+        let mut interner = HfSigInterner::with_budget(ctx.hf_sig_budget);
         let orig_media = HfMediaLookup::orig(&doc.media);
         let rev_media = HfMediaLookup::rev(media.0, Some((media.1, &doc.media)), Some(&revised.media));
         let orig = collect_section_info(old, &doc.last_section, &doc.parts, orig_media, ctx.opts, (!ctx.plain_revised).then_some(&mut interner));
         let rev =
             collect_section_info(new, &revised.last_section, &revised.parts, rev_media, ctx.opts, (!ctx.plain_revised).then_some(&mut interner));
-        (orig, rev)
+        (orig, rev, interner.exhausted())
     };
 
     let topo = OutBreakTopology::build(&orig_secs, rev_secs.len(), &trace.out_breaks, out);
-    let surviving = align_sections((&orig_secs, &rev_secs), old, &trace.block_matches, &topo, ctx.plain_revised);
+    let (surviving, align_undecided) =
+        align_sections((&orig_secs, &rev_secs), old, &trace.block_matches, &topo, ctx.plain_revised, sig_budget_exhausted);
     let mut is_surviving = vec![false; orig_secs.len()];
     let mut surv_to_rev: BTreeMap<usize, usize> = BTreeMap::new();
     for &(u, v) in &surviving {
@@ -2844,6 +3166,14 @@ fn reconcile_deleted_sections(
             *flag = true;
         }
         surv_to_rev.insert(u, v);
+    }
+
+    if sig_budget_exhausted
+        && !ctx.plain_revised
+        && (align_undecided || has_ambiguous_deleted_owner_inheritance(&orig_secs, &rev_secs, &surviving, &is_surviving))
+    {
+        *ctx.hf_sig_exhausted = true;
+        return;
     }
 
     reconcile_mismatched_empty_breaks(doc, (&orig_secs, &rev_secs), &surv_to_rev, (&trace.out_breaks, &topo), out, ctx);
