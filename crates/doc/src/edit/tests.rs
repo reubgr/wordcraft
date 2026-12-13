@@ -1703,6 +1703,101 @@ fn adopted_lists_stay_apart_take_free_ids_and_keep_a_missing_definition_missing(
     assert_eq!(nums(&blocks), [0], "no list, not this document's bullets");
 }
 
+/// #6276 fix4 (finding 3): `ListAdopter` reuses an indexed source->destination mapping across
+/// stories so adopting N distinct lists across N stories stays O(N) in definition equality probes
+/// (instead of quadratic/cubic), while preserving independent counters and same-ID preference.
+#[test]
+fn list_adopter_scales_linearly_across_many_distinct_list_stories_and_preserves_invariants() {
+    use crate::numbering::{AbstractNum, Counters, Level, ListKind, Num, Numbering};
+
+    let para = |num: u32| {
+        let mut p = Paragraph::with_text("item", Default::default());
+        p.props.numbering = Some(crate::props::NumRef { num, level: 0 });
+        crate::para_block(p)
+    };
+    let num_of = |b: &Block| b.as_para().and_then(|p| p.props.numbering).map_or(0, |n| n.num);
+
+    // 1. N distinct lists across N separate stories into an empty destination.
+    const N: usize = 1_000;
+    let mut src = Numbering::default();
+    for i in 1..=(N as u32) {
+        src.abstracts.push(AbstractNum { id: i, levels: vec![Level { start: i, ..Level::default() }], ..Default::default() });
+        src.nums.push(Num { id: i, abstract_id: i, ..Default::default() });
+    }
+    let mut here = doc(&["base"]);
+    let mut stories: Vec<Vec<Arc<Block>>> = (1..=(N as u32)).map(|i| vec![para(i)]).collect();
+    {
+        let mut adopter = ListAdopter::new(&src);
+        for story in &mut stories {
+            adopter.adopt_blocks(&mut here, story);
+        }
+        assert!(
+            adopter.definition_probes() <= 4 * N,
+            "distinct-list import must stay linear in definition probes (got {} for N={N})",
+            adopter.definition_probes()
+        );
+    }
+    assert_eq!(here.numbering.nums.len(), N, "all distinct lists imported");
+    assert_eq!(here.numbering.abstracts.len(), N, "all distinct abstracts imported");
+    for (idx, story) in stories.iter().enumerate() {
+        let mut counter = Counters::default();
+        let (lbl, _) = counter.next_label(&here.numbering, num_of(&story[0]), 0).expect("imported label");
+        assert_eq!(lbl, format!("{}.", idx + 1));
+    }
+
+    // 2. Re-adopting all N matching lists against a destination that already holds them stays linear
+    //    and reuses every existing ID without adding duplicates.
+    let mut stories2: Vec<Vec<Arc<Block>>> = (1..=(N as u32)).map(|i| vec![para(i)]).collect();
+    {
+        let mut adopter = ListAdopter::new(&src);
+        for story in &mut stories2 {
+            adopter.adopt_blocks(&mut here, story);
+        }
+        assert!(
+            adopter.definition_probes() <= 6 * N,
+            "matching-list reuse must stay linear in definition probes (got {} for N={N})",
+            adopter.definition_probes()
+        );
+    }
+    assert_eq!(here.numbering.nums.len(), N, "no duplicate nums added when definitions match");
+    assert_eq!(here.numbering.abstracts.len(), N, "no duplicate abstracts added when definitions match");
+
+    // 3. Cross-story same-ID preference and independent counters:
+    //    `dst` has list 2 (Numbered); `src` has list 1 (Numbered) and list 2 (Numbered).
+    //    Adopting list 1 in story A BEFORE list 2 in story B must still keep `dst` list 2 for
+    //    `src` list 2, give `src` list 1 an independent fresh ID, reuse that mapped ID in story C,
+    //    and keep a single shared abstract definition.
+    let mut dst = doc(&["base"]);
+    let mut dst_num = Numbering::default();
+    let tmp_id = dst_num.add_list(ListKind::Numbered);
+    let abs_def = dst_num.abstract_of(tmp_id).unwrap().clone();
+    let mut dst_clean = Numbering::default();
+    dst_clean.abstracts.push(AbstractNum { id: 0, ..abs_def.clone() });
+    dst_clean.nums.push(Num { id: 2, abstract_id: 0, ..Default::default() });
+    dst.numbering = Arc::new(dst_clean);
+
+    let mut src_two = Numbering::default();
+    src_two.abstracts.push(AbstractNum { id: 10, ..abs_def });
+    src_two.nums.push(Num { id: 1, abstract_id: 10, ..Default::default() });
+    src_two.nums.push(Num { id: 2, abstract_id: 10, ..Default::default() });
+
+    let mut story_a = vec![para(1)];
+    let mut story_b = vec![para(2)];
+    let mut story_c = vec![para(1)];
+    let mut adopter = ListAdopter::new(&src_two);
+    adopter.adopt_blocks(&mut dst, &mut story_a);
+    adopter.adopt_blocks(&mut dst, &mut story_b);
+    adopter.adopt_blocks(&mut dst, &mut story_c);
+
+    let id_a = num_of(&story_a[0]);
+    let id_b = num_of(&story_b[0]);
+    let id_c = num_of(&story_c[0]);
+    assert_eq!(id_b, 2, "source list 2 keeps same-ID match even when adopted after source list 1");
+    assert!(id_a != 0 && id_a != 2, "source list 1 gets an independent destination list ID (got {id_a})");
+    assert_eq!(id_c, id_a, "later story referencing source list 1 reuses its mapped destination ID");
+    assert_eq!(dst.numbering.abstracts.len(), 1, "equivalent abstract definition is reused rather than duplicated");
+}
+
 /// #5906: Copying a range spanning from inside a table to an outside paragraph preserves the table.
 #[test]
 fn copy_range_preserves_table_structure_across_blocks() {

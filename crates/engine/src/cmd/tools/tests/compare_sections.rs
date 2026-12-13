@@ -4204,3 +4204,78 @@ fn shared_word_normalization_preserves_combining_marks_and_rejects_sign_or_mark_
         }
     }
 }
+
+/// #6276 fix4 (finding 3): adopting a footer containing many independent text boxes, each on a
+/// distinct revised list definition, reuses one indexed `ListAdopter` across adopted stories so
+/// definition equality probes stay linear (no cubic scan) and every box keeps its distinct label.
+#[test]
+fn adopted_footer_with_many_distinct_list_textboxes_imports_linearly() {
+    use wordcraft_doc::numbering::{AbstractNum, Counters, Level, Num, Numbering};
+    use wordcraft_doc::para::{Float, InlineObject, ShapeKind};
+    use wordcraft_doc::props::{NumRef, ParaProps};
+
+    let tmp = TempTestDir::new("wc-cmp-6276-many-box-lists");
+    const N: usize = 800;
+
+    let mut base = Document::new();
+    let h_cov = add_hf(&mut base, false, "Cover Header");
+    base.body = vec![
+        text_para("Cover"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_cov), ..Default::default() }, ..Default::default() }),
+        text_para("Main body"),
+    ];
+
+    let mut rev = Document::new();
+    let mut rev_num = Numbering::default();
+    let mut fp = Paragraph::new();
+    for i in 1..=(N as u32) {
+        rev_num.abstracts.push(AbstractNum { id: i, levels: vec![Level { start: i, ..Level::default() }], ..Default::default() });
+        rev_num.nums.push(Num { id: i, abstract_id: i, ..Default::default() });
+        let mut bp = Paragraph::with_text("item", CharProps::default());
+        bp.props = ParaProps { numbering: Some(NumRef { num: i, level: 0 }), ..Default::default() };
+        let sid = rev.add_part(PartKind::TextBox, vec![Arc::new(Block::Para(bp))]);
+        fp.insert_object(
+            fp.len(),
+            InlineObject::Shape {
+                kind: ShapeKind::TextBox,
+                w: 30.0,
+                h: 15.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 0.0,
+                story: Some(sid),
+                float: Float::default(),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+    }
+    rev.numbering = Arc::new(rev_num);
+    let rf = rev.add_part(PartKind::Footer, vec![Arc::new(Block::Para(fp))]);
+    rev.body = vec![text_para("Main body")];
+    rev.last_section.footers.default = Some(rf);
+
+    let rev_path = tmp.path("many-box-lists-rev.wcraft.json");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+
+    let mut s = Session::new(base);
+    let (_, list_probes) =
+        super::super::compare::test_compare_with_list_probes(&mut s, &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    assert!(list_probes <= 4 * N, "800 distinct-list text boxes must stay linear in definition probes (got {list_probes})");
+
+    let acc = resolve_and_roundtrip(&tmp, "many-box-lists-acc", s.doc.clone(), true);
+    let ftr_id = acc.last_section.footers.default.expect("adopted footer");
+    let ftr_para = acc.parts[&ftr_id].blocks[0].as_para().unwrap();
+    let story_ids: Vec<u32> = ftr_para.objects.iter().filter_map(InlineObject::text_box).collect();
+    assert_eq!(story_ids.len(), N, "all {N} text-box stories survived Accept All");
+    for check_idx in [0usize, N / 2 - 1, N - 1] {
+        let sid = story_ids[check_idx];
+        let pn = acc.parts[&sid].blocks[0].as_para().unwrap().props.numbering.expect("box retains numbering");
+        let mut counter = Counters::default();
+        let (lbl, _) = counter.next_label(&acc.numbering, pn.num, pn.level).expect("imported list renders label");
+        assert_eq!(lbl, format!("{}.", check_idx + 1), "box {check_idx} renders its own distinct start");
+    }
+}

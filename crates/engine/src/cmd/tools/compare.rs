@@ -65,15 +65,20 @@ const MAX_CHAR_DIFF: usize = 2000;
 /// decide section ownership, deleted-section header/footer reconciliation is declined and
 /// `"headersFooters"` is listed in `"notHonoured"`.
 pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
-    compare_with_hf_budget(s, v, MAX_HF_SIG_WORK)
+    compare_with_hf_budget(s, v, MAX_HF_SIG_WORK).map(|(res, _)| res)
 }
 
 #[cfg(test)]
 pub(super) fn test_compare_with_hf_budget(s: &mut Session, v: &Value, hf_sig_budget: usize) -> CmdResult {
-    compare_with_hf_budget(s, v, hf_sig_budget)
+    compare_with_hf_budget(s, v, hf_sig_budget).map(|(res, _)| res)
 }
 
-fn compare_with_hf_budget(s: &mut Session, v: &Value, hf_sig_budget: usize) -> CmdResult {
+#[cfg(test)]
+pub(super) fn test_compare_with_list_probes(s: &mut Session, v: &Value) -> Result<(Value, usize), CmdError> {
+    compare_with_hf_budget(s, v, MAX_HF_SIG_WORK)
+}
+
+fn compare_with_hf_budget(s: &mut Session, v: &Value, hf_sig_budget: usize) -> Result<(Value, usize), CmdError> {
     // A revised side given as plain text carries no real runs or properties; one opened from a
     // path does. The diff takes the revised formatting only in the latter case.
     let (revised, plain_revised) = if let Some(t) = p::str(v, "text") {
@@ -108,18 +113,23 @@ fn compare_with_hf_budget(s: &mut Session, v: &Value, hf_sig_budget: usize) -> C
     let date = crate::cmd::now_iso();
     let mut budget = MAX_COMPARE_CELLS;
     let mut revised = revised;
-    let mut raw_media = std::mem::take(&mut revised.media);
-    let mut media_map = BTreeMap::new();
-    let notes = prepare_notes(&mut s.doc, &mut revised, &mut raw_media, &mut media_map, &opts, compare_notes);
+    let rev_numbering = Arc::clone(&revised.numbering);
+    let mut adopt = AdoptState {
+        raw_media: std::mem::take(&mut revised.media),
+        media_map: BTreeMap::new(),
+        lists: wordcraft_doc::edit::ListAdopter::new(&rev_numbering),
+    };
+    let notes = prepare_notes(&mut s.doc, &mut revised, &mut adopt, &opts, compare_notes);
     let old: Vec<Arc<Block>> = s.doc.body.clone();
-    let mut new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
+    let has_body_boxes = revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox);
+    let mut new: Vec<Arc<Block>> = if has_body_boxes {
         let mut frag = revised.body_fragment();
         for b in &mut frag.blocks {
-            remap_block_media(b, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
+            remap_block_media(b, &mut |k| adopt_media_key(&mut s.doc, &mut adopt.raw_media, &mut adopt.media_map, k));
         }
         for part in frag.parts.values_mut() {
             for b in &mut part.blocks {
-                remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
+                remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut adopt.raw_media, &mut adopt.media_map, k));
             }
         }
         // The revised document's text boxes get stories of their own in the result, so its
@@ -127,13 +137,14 @@ fn compare_with_hf_budget(s: &mut Session, v: &Value, hf_sig_budget: usize) -> C
         s.doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
     } else {
         for b in &mut revised.body {
-            remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
+            remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut adopt.raw_media, &mut adopt.media_map, k));
         }
         std::mem::take(&mut revised.body)
     };
+    let body_stories = if has_body_boxes { collect_adopted_text_box_ids(&s.doc, &new) } else { Vec::new() };
     // Its paragraphs name the revised document's lists: they name the result's (the original's
     // where the definitions match), so a copied paragraph keeps its list and its number (#6900).
-    s.doc.adopt_lists(&revised.numbering, &mut new);
+    adopt.lists.adopt_blocks_and_parts(&mut s.doc, &mut new, &body_stories);
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
     let ins = (s.doc.revisions.len() - 1) as u32;
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
@@ -158,12 +169,13 @@ fn compare_with_hf_budget(s: &mut Session, v: &Value, hf_sig_budget: usize) -> C
         };
         let mut body_trace = BodySectionTrace::default();
         let mut out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0, Some(&mut body_trace));
-        reconcile_deleted_sections(&mut s.doc, (&old, &new), &revised, (&mut raw_media, &mut media_map), &body_trace, &mut out, &mut ctx);
+        reconcile_deleted_sections(&mut s.doc, (&old, &new), &revised, &mut adopt, &body_trace, &mut out, &mut ctx);
         if compare_notes {
-            diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
+            diff_notes(&mut s.doc, &revised, &mut adopt, &notes, &mut ctx);
         }
         (out, ctx.changes)
     };
+    let list_probes = adopt.lists.definition_probes();
     s.doc.body = out;
     s.doc.ensure_nonempty();
     s.note_body_replaced();
@@ -199,12 +211,23 @@ fn compare_with_hf_budget(s: &mut Session, v: &Value, hf_sig_budget: usize) -> C
         }
     }
     s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
-    Ok(json!({
-        "changes": changes,
-        "author": author,
-        "notHonoured": not_honoured,
-        "characterFallback": char_fallbacks,
-    }))
+    Ok((
+        json!({
+            "changes": changes,
+            "author": author,
+            "notHonoured": not_honoured,
+            "characterFallback": char_fallbacks,
+        }),
+        list_probes,
+    ))
+}
+
+/// Shared media and list adoption state reused across body, notes, headers, footers, and text-box
+/// stories during one Compare run.
+struct AdoptState<'a> {
+    raw_media: BTreeMap<String, Arc<Vec<u8>>>,
+    media_map: BTreeMap<String, String>,
+    lists: wordcraft_doc::edit::ListAdopter<'a>,
 }
 
 /// Paired, inserted, and deleted footnote/endnote IDs resolved by [`prepare_notes`].
@@ -216,14 +239,7 @@ struct NotePlan {
 
 /// Aligns footnotes and endnotes between `doc` and `revised`, remaps note references in `revised`,
 /// and adopts newly inserted note parts (along with their text boxes and media) into `doc`.
-fn prepare_notes(
-    doc: &mut Document,
-    revised: &mut Document,
-    raw_media: &mut BTreeMap<String, Arc<Vec<u8>>>,
-    media_map: &mut BTreeMap<String, String>,
-    opts: &CompareOptions,
-    compare_notes: bool,
-) -> NotePlan {
+fn prepare_notes(doc: &mut Document, revised: &mut Document, adopt: &mut AdoptState<'_>, opts: &CompareOptions, compare_notes: bool) -> NotePlan {
     let mut note_budget = MAX_NOTE_ALIGN_BUDGET;
     let mut note_map = std::collections::HashMap::new();
     let mut paired_notes = Vec::new();
@@ -261,7 +277,7 @@ fn prepare_notes(
     }
     for (new_id, rev_id) in adopted_notes {
         let blocks = revised.parts.get(&rev_id).map(|p| p.blocks.clone()).unwrap_or_default();
-        let adopted = adopt_revised_blocks(doc, revised, raw_media, media_map, &blocks);
+        let adopted = adopt_revised_blocks(doc, revised, adopt, &blocks);
         if let Some(part) = doc.parts.get_mut(&new_id) {
             part.blocks = adopted;
         }
@@ -270,18 +286,11 @@ fn prepare_notes(
 }
 
 /// Diffs paired footnotes/endnotes and marks inserted or deleted note parts in `doc`.
-fn diff_notes(
-    doc: &mut Document,
-    revised: &Document,
-    raw_media: &mut BTreeMap<String, Arc<Vec<u8>>>,
-    media_map: &mut BTreeMap<String, String>,
-    notes: &NotePlan,
-    ctx: &mut DiffCtx<'_>,
-) {
+fn diff_notes(doc: &mut Document, revised: &Document, adopt: &mut AdoptState<'_>, notes: &NotePlan, ctx: &mut DiffCtx<'_>) {
     for &(orig_id, rev_id) in &notes.paired {
         let orig_blocks = doc.parts.get(&orig_id).map(|p| p.blocks.clone()).unwrap_or_default();
         let rev_blocks_raw = revised.parts.get(&rev_id).map(|p| p.blocks.clone()).unwrap_or_default();
-        let rev_blocks = adopt_revised_blocks(doc, revised, raw_media, media_map, &rev_blocks_raw);
+        let rev_blocks = adopt_revised_blocks(doc, revised, adopt, &rev_blocks_raw);
         let note_out = diff_blocks(doc, &orig_blocks, &rev_blocks, ctx, 0, None);
         if let Some(part) = doc.parts.get_mut(&orig_id) {
             part.blocks = note_out;
@@ -393,35 +402,51 @@ fn reachable_text_boxes(revised: &Document, blocks: &[Arc<Block>]) -> std::colle
     out
 }
 
-/// Adopts revised blocks into `doc`, stripping source revision metadata, remapping list numbering
-/// definitions from `revised`, and copying any reachable text-box stories and referenced media
-/// from `revised` / `raw_media`.
-fn adopt_revised_blocks(
-    doc: &mut Document,
-    revised: &Document,
-    raw_media: &mut BTreeMap<String, Arc<Vec<u8>>>,
-    media_map: &mut BTreeMap<String, String>,
-    blocks: &[Arc<Block>],
-) -> Vec<Arc<Block>> {
+/// Collects every `TextBox` part ID in `doc` reachable from `blocks` (including nested text
+/// boxes), guarding against cycles with a visited set.
+fn collect_adopted_text_box_ids(doc: &Document, blocks: &[Arc<Block>]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut todo = Vec::new();
+    collect_text_box_ids(blocks, &mut todo);
+    while let Some(id) = todo.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(part) = doc.parts.get(&id).filter(|p| p.kind == wordcraft_doc::PartKind::TextBox) else {
+            continue;
+        };
+        collect_text_box_ids(&part.blocks, &mut todo);
+        out.push(id);
+    }
+    out
+}
+
+/// Adopts revised blocks into `doc`, stripping source revision metadata, copying reachable
+/// text-box stories and referenced media from `revised` / `adopt`, and remapping list numbering
+/// definitions across the adopted blocks and surviving text-box stories via the shared indexed
+/// [`wordcraft_doc::edit::ListAdopter`].
+fn adopt_revised_blocks(doc: &mut Document, revised: &Document, adopt: &mut AdoptState<'_>, blocks: &[Arc<Block>]) -> Vec<Arc<Block>> {
     let mut frag_blocks: Vec<Block> = blocks.iter().map(|b| (**b).clone()).collect();
     for b in &mut frag_blocks {
         strip_block_revisions(b);
-        remap_block_media(b, &mut |k| adopt_media_key(doc, raw_media, media_map, k));
+        remap_block_media(b, &mut |k| adopt_media_key(doc, &mut adopt.raw_media, &mut adopt.media_map, k));
     }
     let mut parts = reachable_text_boxes(revised, blocks);
     for part in parts.values_mut() {
         for b in &mut part.blocks {
-            remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(doc, raw_media, media_map, k));
+            remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(doc, &mut adopt.raw_media, &mut adopt.media_map, k));
         }
-        doc.adopt_lists(&revised.numbering, &mut part.blocks);
     }
-    let mut adopted: Vec<Arc<Block>> = if parts.is_empty() {
+    let has_parts = !parts.is_empty();
+    let mut adopted: Vec<Arc<Block>> = if !has_parts {
         frag_blocks.into_iter().map(Arc::new).collect()
     } else {
         let frag = wordcraft_doc::edit::Fragment::new(frag_blocks, parts, BTreeMap::new());
         doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
     };
-    doc.adopt_lists(&revised.numbering, &mut adopted);
+    let adopted_stories = if has_parts { collect_adopted_text_box_ids(doc, &adopted) } else { Vec::new() };
+    adopt.lists.adopt_blocks_and_parts(doc, &mut adopted, &adopted_stories);
     adopted
 }
 
@@ -3066,7 +3091,7 @@ fn resolve_gained_target(
 fn adopt_gained_section_parts(
     doc: &mut Document,
     revised: &Document,
-    (raw_media, media_map): (&mut BTreeMap<String, Arc<Vec<u8>>>, &mut BTreeMap<String, String>),
+    adopt: &mut AdoptState<'_>,
     (orig_secs, rev_count, live_breaks, out_breaks): (&[SectionInfo], usize, &[usize], &[(usize, usize)]),
     out: &mut [Arc<Block>],
     gained_slots: &[GainedSlot],
@@ -3086,7 +3111,7 @@ fn adopt_gained_section_parts(
         } else {
             let Some(rev_part) = revised.parts.get(&g.rev_part_id) else { continue };
             let kind = if g.slot < 3 { wordcraft_doc::PartKind::Header } else { wordcraft_doc::PartKind::Footer };
-            let mut adopted = adopt_revised_blocks(doc, revised, raw_media, media_map, &rev_part.blocks);
+            let mut adopted = adopt_revised_blocks(doc, revised, adopt, &rev_part.blocks);
             if adopted.is_empty() {
                 adopted.push(para_block(Paragraph::new()));
             }
@@ -3134,7 +3159,7 @@ fn reconcile_deleted_sections(
     doc: &mut Document,
     (old, new): (&[Arc<Block>], &[Arc<Block>]),
     revised: &Document,
-    media: (&mut BTreeMap<String, Arc<Vec<u8>>>, &mut BTreeMap<String, String>),
+    adopt: &mut AdoptState<'_>,
     trace: &BodySectionTrace,
     out: &mut [Arc<Block>],
     ctx: &mut DiffCtx<'_>,
@@ -3148,7 +3173,7 @@ fn reconcile_deleted_sections(
     let (orig_secs, rev_secs, sig_budget_exhausted) = {
         let mut interner = HfSigInterner::with_budget(ctx.hf_sig_budget);
         let orig_media = HfMediaLookup::orig(&doc.media);
-        let rev_media = HfMediaLookup::rev(media.0, Some((media.1, &doc.media)), Some(&revised.media));
+        let rev_media = HfMediaLookup::rev(&adopt.raw_media, Some((&adopt.media_map, &doc.media)), Some(&revised.media));
         let orig = collect_section_info(old, &doc.last_section, &doc.parts, orig_media, ctx.opts, (!ctx.plain_revised).then_some(&mut interner));
         let rev =
             collect_section_info(new, &revised.last_section, &revised.parts, rev_media, ctx.opts, (!ctx.plain_revised).then_some(&mut interner));
@@ -3185,7 +3210,7 @@ fn reconcile_deleted_sections(
         ctx.del,
         ctx.plain_revised,
     );
-    adopt_gained_section_parts(doc, revised, media, (&orig_secs, rev_secs.len(), &live_breaks, &trace.out_breaks), out, &gained_slots, ctx);
+    adopt_gained_section_parts(doc, revised, adopt, (&orig_secs, rev_secs.len(), &live_breaks, &trace.out_breaks), out, &gained_slots, ctx);
 
     // When the original final section itself was deleted, `doc.last_section` will become the
     // surviving final section after Accept All removes the preceding break(s). Track any
