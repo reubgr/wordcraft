@@ -5,12 +5,11 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
 
 use crate::xml::{AttrValue, XmlReader};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, QName, ResolveResult};
+use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, PrefixDeclaration, QName, ResolveResult};
 
 use crate::grammar::{DtdTaint, ElementEvent, GrammarAttrValue, GrammarScope, GrammarWalk};
 use crate::observed::{CompleteSet, Completeness, Observed};
@@ -1234,7 +1233,6 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                 let mc_ignorable = ignorable.enter_start(
                     &attrs,
                     reader.resolver(),
-                    id.ns,
                     qname_prefix_key(e.name()),
                     !scope.is_active() || was_suppressed || grammar.is_attlist_tainted(),
                     (&state.declared, complete_entities.as_ref().map(|_| &entity_decls)),
@@ -1325,7 +1323,6 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                 let mc_ignorable = ignorable.check_empty(
                     &attrs,
                     reader.resolver(),
-                    id.ns,
                     qname_prefix_key(e.name()),
                     !scope.is_active() || was_suppressed || grammar.is_attlist_tainted(),
                     (&state.declared, &decls, complete_entities.as_ref().map(|_| &entity_decls)),
@@ -1350,7 +1347,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                 restore_branch(&mut state, branch_prev);
             }
             Ok(Event::End(_)) => {
-                ignorable.pop(&state.declared.pop().unwrap_or_default());
+                state.declared.pop();
+                ignorable.pop();
                 grammar.close(part, acc);
                 if let Some(f) = state.frames.pop() {
                     if f.alt {
@@ -1494,222 +1492,218 @@ fn mc_attr(
     if suppressed { GrammarAttrValue::Missing } else { attr_ns_grammar(attrs, res, NS_MC, name, context) }
 }
 
-/// Interned namespace URI identity with independent `mc:Ignorable` active count
-/// and namespace-binding lifetime refcount.
-struct UriEntry {
-    uri: Rc<[u8]>,
-    count: usize,
-    binding_refs: usize,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindingState {
+    Bound,
+    Reset,
+    Unresolved,
 }
 
-/// Per-depth namespace-binding frame for structural `xmlns:*` / `xmlns` tracking.
 struct BindingFrame {
     depth: usize,
-    has_default: bool,
-    /// Shadowed ids in declaration order. The current ids live in prefix_cache.
-    previous: Vec<Option<u32>>,
+    previous: Vec<(String, Option<u64>)>,
 }
 
-/// Tracks namespace URIs currently declared in `mc:Ignorable` scope with exact
-/// element-stack scoping and stable integer URI identities keyed by namespace
-/// binding lifetime.
-///
-/// URI bytes are hashed only when a namespace binding is created or released,
-/// or at first resolution (including local bindings on empty elements).
-/// Element events, `mc:Ignorable` count transitions, and positive or
-/// negative membership probes of bound prefixes are O(1) in URI length via the
-/// integer identity.
-#[derive(Default)]
+/// Each declaration has its own identity, even if another declaration has
+/// the same value. Only the current record for a slot can match an element.
 struct IgnorableScope {
-    /// Current element depth (incremented on every `Event::Start`, decremented
-    /// on every `Event::End`, independent of suppression).
     depth: usize,
-    /// Sum of active `mc:Ignorable` counts across all live URI identities;
-    /// zero means no `mc:Ignorable` URI is currently in scope.
     active_total: usize,
-    /// Stable identity map from interned namespace URI bytes to integer id.
-    ids: HashMap<Rc<[u8]>, u32>,
-    /// Live URI identity table indexed by integer id; released slots are `None`.
-    entries: Vec<Option<UriEntry>>,
-    /// Recycled ids from released `entries` slots.
-    free_ids: Vec<u32>,
-    /// Sparse stack of `(depth, ids)` pushed only for start elements whose own
-    /// `mc:Ignorable` attribute resolved at least one namespace URI.
-    frames: Vec<(usize, Vec<u32>)>,
-    /// Sparse stack of structural namespace-binding frames pushed only for
-    /// start elements that declare `xmlns:*` or default `xmlns`.
+    next_id: u64,
+    // Append-only for the part. Index zero is unused in both tables.
+    states: Vec<BindingState>,
+    counts: Vec<usize>,
+    current: HashMap<String, u64>,
+    frames: Vec<(usize, Vec<u64>)>,
     binding_frames: Vec<BindingFrame>,
-    /// Exact shadow map from active namespace prefix (and `""` for the active
-    /// default namespace) to its interned URI identity id.
-    prefix_cache: HashMap<String, u32>,
+}
+
+impl Default for IgnorableScope {
+    fn default() -> Self {
+        observation_contract! {
+            rules: "-";
+            collections: "type.HashMap*1,type.Vec*2";
+            scope: "initial binding and activation tables for one part";
+            loss: "none";
+            fallback: "reserve index zero and begin with no current bindings or frames";
+            package_loss: "independent";
+        }
+
+        Self {
+            depth: 0,
+            active_total: 0,
+            next_id: 1,
+            states: vec![BindingState::Unresolved],
+            counts: vec![0],
+            current: HashMap::new(),
+            frames: Vec::new(),
+            binding_frames: Vec::new(),
+        }
+    }
 }
 
 impl IgnorableScope {
-    /// Intern `ns` into the identity table (reusing any live identity shared by
-    /// an alias) and increment its namespace-binding refcount.
-    fn intern_binding(&mut self, ns: &[u8]) -> Option<u32> {
+    /// Mirror XmlReader::push in attribute order. Both xmlns and xmlns:
+    /// occupy the zero-length slot, but only repeated raw keys are duplicates.
+    fn apply_bindings(&mut self, attrs: &[Attribute]) -> Vec<(String, Option<u64>)> {
         observation_contract! {
             rules: "-";
-            collections: "field.entries*4,field.free_ids*1,field.ids*2";
-            scope: "stable integer URI identities keyed by active namespace-binding lifetime";
-            loss: "u32 identity table overflow";
-            fallback: "reuses an existing URI identity without copying URI bytes and returns None on u32 overflow";
+            collections: "field.counts*1,field.current*2,field.states*2,type.HashSet*1,type.Vec*2";
+            scope: "namespace declarations on one start or empty element in resolver order";
+            loss: "empty values reset the slot and unreadable values or duplicate keys poison it";
+            fallback: "retain the prior id once per slot even when different spellings shadow each other";
             package_loss: "independent";
         }
 
-        if let Some(&id) = self.ids.get(ns) {
-            self.entries.get_mut(id as usize)?.as_mut()?.binding_refs += 1;
-            return Some(id);
-        }
-        let uri: Rc<[u8]> = Rc::from(ns);
-        let entry = UriEntry { uri: Rc::clone(&uri), count: 0, binding_refs: 1 };
-        let id = if let Some(reused) = self.free_ids.pop() {
-            *self.entries.get_mut(reused as usize)? = Some(entry);
-            reused
-        } else {
-            let next = u32::try_from(self.entries.len()).ok()?;
-            self.entries.push(Some(entry));
-            next
-        };
-        self.ids.insert(uri, id);
-        Some(id)
-    }
-
-    /// Counts are popped before bindings. Each contribution was made through
-    /// a binding at the same depth or above, so the last binding outlives it.
-    fn release_binding(&mut self, id: u32) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.entries*1,field.free_ids*1,field.ids*1";
-            scope: "stable integer URI identities keyed by active namespace-binding lifetime";
-            loss: "none";
-            fallback: "recycles an identity only after the last binding and the last active count have gone";
-            package_loss: "independent";
-        }
-
-        let Some(slot) = self.entries.get_mut(id as usize) else { return };
-        let Some(entry) = slot.as_mut() else { return };
-        entry.binding_refs -= 1;
-        if entry.binding_refs == 0 && entry.count == 0 {
-            self.ids.remove(&entry.uri);
-            *slot = None;
-            self.free_ids.push(id);
-        }
-    }
-
-    /// Use the same keys on entry and exit, including resets. The resolver
-    /// treats unreadable or duplicate bindings as unknown (see XmlReader::push).
-    /// Skip suffixes like `u:t` in `xmlns:u:t` because the synthetic QName
-    /// `u:t:_` would resolve the unrelated prefix `u`.
-    fn binding_keys(decls: &[String], has_default: bool) -> impl Iterator<Item = &str> {
-        decls
-            .iter()
-            .map(String::as_str)
-            .filter(|p| !p.starts_with(UNRESOLVED_MARK) && !p.starts_with(RESET_MARK) && p.split_once(':').is_none())
-            .chain(has_default.then_some(""))
-    }
-
-    /// Record structural `xmlns:*` and default `xmlns` bindings opened on a start
-    /// element at the current `self.depth`, interning each resolved URI once for
-    /// its binding lifetime and updating `prefix_cache` with exact undo records.
-    fn enter_bindings(&mut self, attrs: &[Attribute], res: &NamespaceResolver, decls: &[String]) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.binding_frames*1,field.prefix_cache*2,type.Vec*1";
-            scope: "structural namespace-binding declarations opened on one start element";
-            loss: "unresolved, reset, or duplicate namespace declarations do not bind a URI and evict any shadowed prefix cache entry";
-            fallback: "no-op with zero allocation when the element declares no xmlns or xmlns:* attributes";
-            package_loss: "independent";
-        }
-
-        let has_default = attrs.iter().any(|a| a.key.as_ref() == b"xmlns");
-        if decls.is_empty() && !has_default {
-            return;
-        }
-        let mut previous = Vec::with_capacity(decls.len() + usize::from(has_default));
-        let mut qname = String::new();
-        for pfx in Self::binding_keys(decls, has_default) {
-            qname.clear();
-            if !pfx.is_empty() {
-                qname.push_str(pfx);
-                qname.push(':');
-            }
-            qname.push('_');
-            let binding = crate::xml::resolve_element(res, QName(qname.as_bytes())).0;
-            let id = match binding {
-                ResolveResult::Bound(Namespace(ns)) => self.intern_binding(ns),
-                _ => None,
+        let first_id = self.next_id;
+        let mut seen = HashSet::new();
+        let mut previous = Vec::new();
+        for attr in attrs {
+            let slot = match attr.key.as_namespace_binding() {
+                Some(PrefixDeclaration::Default) => String::new(),
+                Some(PrefixDeclaration::Named(p)) => lossy(p),
+                None => continue,
             };
-            previous.push(match id {
-                Some(id) => self.prefix_cache.insert(pfx.to_owned(), id),
-                None => self.prefix_cache.remove(pfx),
-            });
+            if !seen.insert(attr.key.as_ref())
+                && let Some(&id) = self.current.get(&slot)
+            {
+                self.states[id as usize] = BindingState::Unresolved;
+                continue;
+            }
+            let state = match crate::xml::attr_value(attr).as_ref().and_then(AttrValue::operative) {
+                Some("") => BindingState::Reset,
+                Some(_) => BindingState::Bound,
+                None => BindingState::Unresolved,
+            };
+            let id = self.next_id;
+            self.next_id += 1;
+            self.states.push(state);
+            self.counts.push(0);
+            let old = self.current.insert(slot.clone(), id);
+            // A record stamped on this element already has an undo entry.
+            if old.is_none_or(|prior| prior < first_id) {
+                previous.push((slot, old));
+            }
         }
-        self.binding_frames.push(BindingFrame { depth: self.depth, has_default, previous });
+        previous
     }
 
-    /// Enter a start element, recording its structural namespace bindings, pushing
-    /// its resolved `mc:Ignorable` URI ids, and returning whether this element's
-    /// own namespace is in active `mc:Ignorable` scope.
+    fn restore_bindings(&mut self, previous: Vec<(String, Option<u64>)>) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.current*2,type.Vec*1";
+            scope: "slots touched by one start or empty element";
+            loss: "none";
+            fallback: "restore inherited ids and remove slots absent on entry";
+            package_loss: "independent";
+        }
+
+        for (key, old) in previous {
+            if let Some(id) = old {
+                self.current.insert(key, id);
+            } else {
+                self.current.remove(&key);
+            }
+        }
+    }
+
+    fn enter_bindings(&mut self, attrs: &[Attribute]) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.binding_frames*1";
+            scope: "namespace declarations at the current start depth including suppressed elements";
+            loss: "none";
+            fallback: "omit the frame when no slots changed";
+            package_loss: "independent";
+        }
+
+        let previous = self.apply_bindings(attrs);
+        if !previous.is_empty() {
+            self.binding_frames.push(BindingFrame { depth: self.depth, previous });
+        }
+    }
+
+    fn bound_id(&self, key: &str) -> Option<u64> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.current*1,field.states*1";
+            scope: "current declaration for one prefix or the default slot";
+            loss: "reset or unresolved declarations hide inherited bindings";
+            fallback: "return no id for absent or unusable bindings";
+            package_loss: "independent";
+        }
+
+        let &id = self.current.get(key)?;
+        (self.states[id as usize] == BindingState::Bound).then_some(id)
+    }
+
+    fn is_active(&self, elem_prefix: Option<&str>) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.counts*1";
+            scope: "active count of the element's current binding";
+            loss: "missing prefix keys or unusable bindings cannot match";
+            fallback: "return false without looking up a slot when no activations exist";
+            package_loss: "independent";
+        }
+
+        self.active_total != 0 && elem_prefix.and_then(|key| self.bound_id(key)).is_some_and(|id| self.counts[id as usize] > 0)
+    }
+
     fn enter_start(
         &mut self,
         attrs: &[Attribute],
         res: &NamespaceResolver,
-        elem_ns: Option<&[u8]>,
         elem_prefix: Option<&str>,
         suppressed: bool,
         context: (&[Vec<String>], Option<&BTreeMap<String, String>>),
     ) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "type.BTreeMap*1,type.Vec*2";
-            scope: "one start element's structural namespace bindings, mc:Ignorable scope entry, and self-membership check";
-            loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values, unavailable entity tables, and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
-            fallback: "maintains exact depth and binding-lifetime balance on every start tag and returns false when suppressed or absent";
+            collections: "type.BTreeMap*1,type.Vec*1";
+            scope: "start element declarations, activation and self-membership in that order";
+            loss: "suppressed elements contribute no activations";
+            fallback: "maintain depth and bindings even when membership is suppressed";
             package_loss: "independent";
         }
 
         self.depth += 1;
-        let decls = context.0.last().map(Vec::as_slice).unwrap_or(&[]);
-        self.enter_bindings(attrs, res, decls);
+        self.enter_bindings(attrs);
         self.push_from_element(attrs, res, suppressed, context);
-        !suppressed && elem_ns.is_some_and(|ns| self.is_active(ns, elem_prefix))
+        !suppressed && self.is_active(elem_prefix)
     }
 
-    /// Check whether an empty element's namespace is in active `mc:Ignorable`
-    /// scope (inherited or declared on the empty element itself) without pushing
-    /// onto the element stack or copying URI bytes.
     fn check_empty(
         &mut self,
         attrs: &[Attribute],
         res: &NamespaceResolver,
-        elem_ns: Option<&[u8]>,
         elem_prefix: Option<&str>,
         suppressed: bool,
         context: (&[Vec<String>], &[String], Option<&BTreeMap<String, String>>),
     ) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.prefix_cache*1,type.BTreeMap*1,type.Vec*1";
-            scope: "one empty element's inherited or self-declared mc:Ignorable membership check";
-            loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values, unavailable entity tables, and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
-            fallback: "returns false with zero URI byte copying when suppressed, absent, or unmatched";
+            collections: "field.counts*1,type.BTreeMap*1,type.Vec*1";
+            scope: "inherited and local mc:Ignorable membership under one empty element's temporary declarations";
+            loss: "suppression, unusable bindings and invalid or unavailable values cannot contribute local membership";
+            fallback: "restore all slots without changing depth or activation counts";
             package_loss: "independent";
         }
 
         if suppressed {
             return false;
         }
-        let Some(ns) = elem_ns else {
-            return false;
-        };
-        let cached_key = elem_prefix.and_then(|key| inherited_empty_key(key, attrs, context.1));
-        self.is_active(ns, cached_key) || empty_element_has_own_ignorable(attrs, res, ns, cached_key, &self.prefix_cache, context)
+        let previous = self.apply_bindings(attrs);
+        let element_id = elem_prefix.and_then(|key| self.bound_id(key));
+        let active = element_id.is_some_and(|id| self.counts[id as usize] > 0);
+        let (declared, extra, entities) = context;
+        let own = find_mc_ignorable_attr(attrs, res, declared, extra)
+            .and_then(|attr| strict_ignorable_value(attr, entities))
+            .is_some_and(|value| ignorable_prefixes(&value).any(|p| self.bound_id(p).is_some_and(|id| Some(id) == element_id)));
+        self.restore_bindings(previous);
+        active || own
     }
 
-    /// Resolve any `mc:Ignorable` prefix tokens contributed at the current start
-    /// element depth into their interned integer URI identities and increment
-    /// their active counts in O(1) in URI length per token.
     fn push_from_element(
         &mut self,
         attrs: &[Attribute],
@@ -1719,10 +1713,10 @@ impl IgnorableScope {
     ) {
         observation_contract! {
             rules: "-";
-            collections: "field.entries*1,field.frames*1,field.prefix_cache*1,type.BTreeMap*1,type.HashSet*4,type.Vec*3";
-            scope: "in-scope mc:Ignorable namespace URI active counts across the active XML element stack";
-            loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values, unavailable entity tables, and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
-            fallback: "pushes only distinct resolved ids, with O(1) count updates in URI length and no URI hashing or copying";
+            collections: "field.counts*1,field.frames*1,type.BTreeMap*1,type.Vec*2";
+            scope: "current binding ids activated by a start element's mc:Ignorable attribute";
+            loss: "suppressed, ambiguous or unreadable attributes, unavailable entity tables and unusable bindings contribute nothing";
+            fallback: "increment once per distinct bound prefix and omit empty activation frames";
             package_loss: "independent";
         }
 
@@ -1733,25 +1727,14 @@ impl IgnorableScope {
         let Some(attr) = find_mc_ignorable_attr(attrs, res, declared, &[]) else {
             return;
         };
-        let Some(v) = strict_ignorable_value(attr, entities) else {
+        let Some(value) = strict_ignorable_value(attr, entities) else {
             return;
         };
-        let mut seen_prefixes: HashSet<&str> = HashSet::new();
-        let mut seen_ids: HashSet<u32> = HashSet::new();
-        let mut frame: Vec<u32> = Vec::new();
-        for pfx in v.split([' ', '\t', '\r', '\n']) {
-            if pfx.is_empty() || pfx == "xml" || !is_xml_ncname(pfx) || !seen_prefixes.insert(pfx) {
-                continue;
-            }
-            // Every declared binding is cached on entry and restored on exit.
-            // A miss cannot resolve to an inherited binding hidden by a reset.
-            let Some(&id) = self.prefix_cache.get(pfx) else {
-                continue;
-            };
-            if seen_ids.insert(id)
-                && let Some(entry) = self.entries.get_mut(id as usize).and_then(Option::as_mut)
-            {
-                entry.count += 1;
+        let mut frame = Vec::new();
+        // Distinct slots always have distinct ids, so deduplicating prefixes suffices.
+        for prefix in ignorable_prefixes(&value) {
+            if let Some(id) = self.bound_id(prefix) {
+                self.counts[id as usize] += 1;
                 self.active_total += 1;
                 frame.push(id);
             }
@@ -1761,16 +1744,13 @@ impl IgnorableScope {
         }
     }
 
-    /// Leave the current start element, decrementing `mc:Ignorable` active counts
-    /// in O(1) in URI length per id, then releasing any namespace
-    /// bindings closed at this depth and restoring shadowed `prefix_cache` entries.
-    fn pop(&mut self, decls: &[String]) {
+    fn pop(&mut self) {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_frames*2,field.entries*1,field.frames*2,field.prefix_cache*2,field.previous*1";
-            scope: "in-scope mc:Ignorable active counts and namespace-binding lifetimes across the active XML element stack";
+            collections: "field.binding_frames*2,field.counts*1,field.frames*2,field.previous*1";
+            scope: "activations and namespace slots opened at the closing depth";
             loss: "none";
-            fallback: "count drops are O(1) in URI length per id, hashing a URI only on final binding release when its active count is zero";
+            fallback: "drop activations before restoring shadowed slots and retain all stamped records";
             package_loss: "independent";
         }
 
@@ -1778,61 +1758,31 @@ impl IgnorableScope {
             && let Some((_, ids)) = self.frames.pop()
         {
             for id in ids {
-                if let Some(entry) = self.entries.get_mut(id as usize).and_then(Option::as_mut) {
-                    entry.count -= 1;
-                    self.active_total -= 1;
-                }
+                self.counts[id as usize] -= 1;
+                self.active_total -= 1;
             }
         }
         if self.binding_frames.last().is_some_and(|f| f.depth == self.depth)
             && let Some(frame) = self.binding_frames.pop()
         {
-            for (key, previous) in Self::binding_keys(decls, frame.has_default).zip(frame.previous) {
-                let current = match previous {
-                    Some(id) => self.prefix_cache.insert(key.to_owned(), id),
-                    None => self.prefix_cache.remove(key),
-                };
-                if let Some(id) = current {
-                    self.release_binding(id);
-                }
-            }
+            self.restore_bindings(frame.previous);
         }
         self.depth = self.depth.saturating_sub(1);
     }
+}
 
-    /// Whether `ns` currently has an active `mc:Ignorable` declaration in scope.
-    ///
-    /// Returns `false` immediately when no `mc:Ignorable` URI is active. For any
-    /// bound prefix (or default namespace `""`) present in `prefix_cache`, answers
-    /// both positive and negative checks in O(1) in URI length via its integer id.
-    /// Resolve the permanent implicit `xml` binding once on demand. Empty
-    /// elements with their own declaration only borrow the local URI.
-    fn is_active(&mut self, ns: &[u8], cached_prefix_key: Option<&str>) -> bool {
-        observation_contract! {
-            rules: "-";
-            collections: "field.entries*1,field.ids*1,field.prefix_cache*2";
-            scope: "in-scope mc:Ignorable namespace URI active counts across the active XML element stack";
-            loss: "unreadable mc:Ignorable values, unavailable entity tables, or unresolved/undeclared prefix tokens are absent";
-            fallback: "positive and negative probes of bound prefixes are O(1) in URI length via integer ids, hashing only on first resolution or for an uncached local binding";
-            package_loss: "independent";
-        }
-
-        if self.active_total == 0 {
-            return false;
-        }
-        let id = match cached_prefix_key {
-            Some(key) => self.prefix_cache.get(key).copied().or_else(|| {
-                if key != "xml" {
-                    return None;
-                }
-                let id = self.intern_binding(ns)?;
-                self.prefix_cache.insert(key.to_owned(), id);
-                Some(id)
-            }),
-            None => self.ids.get(ns).copied(),
-        };
-        id.and_then(|id| self.entries.get(id as usize)).and_then(Option::as_ref).is_some_and(|e| e.count > 0)
+fn ignorable_prefixes(value: &str) -> impl Iterator<Item = &str> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "distinct prefix tokens in one strictly parsed mc:Ignorable value";
+        loss: "empty tokens, xml and non-NCNames are excluded";
+        fallback: "split only on XML whitespace and yield each eligible prefix once";
+        package_loss: "independent";
     }
+
+    let mut seen = HashSet::new();
+    value.split([' ', '\t', '\r', '\n']).filter(move |&p| !p.is_empty() && p != "xml" && is_xml_ncname(p) && seen.insert(p))
 }
 
 /// Locate the single `mc:Ignorable` attribute on an element for grammar subtree
@@ -1995,7 +1945,7 @@ fn strict_ignorable_value(attr: &Attribute, entities: Option<&BTreeMap<String, S
     strict_expand_ignorable_entities(&attr.value, decls)
 }
 
-/// Return the namespace prefix key for `prefix_cache`: `Some("")` for an
+/// Return the namespace prefix key for binding lookup: `Some("")` for an
 /// unprefixed element name (default namespace), `Some(pfx)` for a valid UTF-8
 /// prefix before `:`, or `None` if a prefix before `:` is not valid UTF-8.
 fn qname_prefix_key<'a>(name: QName<'a>) -> Option<&'a str> {
@@ -2004,70 +1954,6 @@ fn qname_prefix_key<'a>(name: QName<'a>) -> Option<&'a str> {
         None => Some(""),
         Some(colon) => std::str::from_utf8(raw.get(..colon)?).ok(),
     }
-}
-
-/// A local binding on an Empty shadows the inherited id for that key only.
-fn inherited_empty_key<'a>(key: &'a str, attrs: &[Attribute], extra: &[String]) -> Option<&'a str> {
-    match key {
-        "" if attrs.iter().any(|a| a.key.as_ref() == b"xmlns") => None,
-        _ if extra.iter().any(|d| d == key) => None,
-        _ => Some(key),
-    }
-}
-
-/// Check whether an `Event::Empty` element's own `mc:Ignorable` attribute
-/// resolves any prefix token to `target_ns`. Compare inherited ids directly,
-/// borrowing URI slices when a local declaration overrides either binding.
-fn empty_element_has_own_ignorable(
-    attrs: &[Attribute],
-    res: &NamespaceResolver,
-    target_ns: &[u8],
-    cached_key: Option<&str>,
-    prefix_cache: &HashMap<String, u32>,
-    context: (&[Vec<String>], &[String], Option<&BTreeMap<String, String>>),
-) -> bool {
-    observation_contract! {
-        rules: "-";
-        collections: "type.BTreeMap*1,type.HashMap*1,type.HashSet*2,type.Vec*1";
-        scope: "one empty element's own mc:Ignorable attribute checked by inherited identity or borrowed local namespace URI";
-        loss: "XML-1.0-illegal, >8192-byte, duplicate, or unresolved mc:Ignorable values, unavailable entity tables, and undeclared/unresolved/non-NCName prefix tokens contribute nothing";
-        fallback: "returns false with zero URI byte copying when absent, unreadable, or no prefix resolves to target_ns";
-        package_loss: "independent";
-    }
-
-    let (declared, extra, entities) = context;
-    let Some(attr) = find_mc_ignorable_attr(attrs, res, declared, extra) else {
-        return false;
-    };
-    let Some(v) = strict_ignorable_value(attr, entities) else {
-        return false;
-    };
-    let target_id = cached_key.and_then(|key| prefix_cache.get(key));
-    let mut seen_prefixes: HashSet<&str> = HashSet::new();
-    for pfx in v.split([' ', '\t', '\r', '\n']) {
-        if pfx.is_empty() || pfx == "xml" || !is_xml_ncname(pfx) || !seen_prefixes.insert(pfx) {
-            continue;
-        }
-        if let Some(id) = target_id
-            && let Some(key) = inherited_empty_key(pfx, attrs, extra)
-            && let Some(token_id) = prefix_cache.get(key)
-        {
-            if token_id == id {
-                return true;
-            }
-            continue;
-        }
-        if nearest_binding(declared, extra, pfx) != Binding::Resolved {
-            continue;
-        }
-        let qname = format!("{pfx}:_");
-        if let ResolveResult::Bound(Namespace(ns)) = res.resolve_attribute(QName(qname.as_bytes())).0
-            && ((ns.as_ptr() == target_ns.as_ptr() && ns.len() == target_ns.len()) || ns == target_ns)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// Whether one element's `mc:ProcessContent` attribute activates conservative
