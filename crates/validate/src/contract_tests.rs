@@ -491,14 +491,24 @@ fn withheld_seal_closed_shape_rejects_named_mutations() {
         "r#Withheld(self._brand)",
         "raw Withheld ctor",
     );
-    let raw_authority = replace_authority_use_link(
-        &replace_authority_mod_link(&orig_authority, "mod r#withheld_seal;", "raw mod link"),
-        "pub use r#withheld_seal::r#Withheld;",
-        "raw use link",
-    );
+    let raw_authority_from = |src: &str| {
+        replace_authority_use_link(
+            &replace_authority_mod_link(src, "mod r#withheld_seal;", "raw mod link", true),
+            "pub use r#withheld_seal::r#Withheld;",
+            "raw use link",
+            true,
+        )
+    };
+    let raw_authority = raw_authority_from(&orig_authority);
     fs::write(&seal_path, &raw_seal).unwrap();
     fs::write(&authority_path, &raw_authority).unwrap();
     audit_crate_boundary(&tmp.root).expect("raw-identifier spellings of ordinary seal identifiers must pass the Withheld seal audit");
+
+    // Reapplying the positive-control setup to already-raw links must be idempotent.
+    let reapplied_raw_authority = raw_authority_from(&raw_authority);
+    assert_eq!(reapplied_raw_authority, raw_authority, "raw seal-link positive controls must be idempotent");
+    fs::write(&authority_path, &reapplied_raw_authority).unwrap();
+    audit_crate_boundary(&tmp.root).expect("reapplying raw seal-link positive controls must still pass the Withheld seal audit");
     assert_withheld_seal_mutations_fail(&tmp.root);
 
     fs::write(&seal_path, &orig_seal).unwrap();
@@ -513,11 +523,12 @@ fn replace_once(base: &str, needle: &str, replacement: &str, label: &str) -> Str
     mutated
 }
 
-fn replace_authority_mod_link(src: &str, replacement: &str, label: &str) -> String {
+fn replace_authority_mod_link(src: &str, replacement: &str, label: &str, allow_already_applied: bool) -> String {
     let tokens = parse_tokens(src, "authority.rs");
     let rep_tokens = parse_tokens(replacement, label);
     let mut out = Vec::with_capacity(tokens.len() + rep_tokens.len());
     let mut matches = 0usize;
+    let mut already_applied = false;
     let mut i = 0;
     while i < tokens.len() {
         if is_keyword(&tokens, i, "mod")
@@ -525,6 +536,8 @@ fn replace_authority_mod_link(src: &str, replacement: &str, label: &str) -> Stri
             && matches!(tokens.get(i + 2), Some(TokenTree::Punct(p)) if p.as_char() == ';')
         {
             matches += 1;
+            already_applied = tokens[i..i + 3].iter().cloned().collect::<TokenStream>().to_string()
+                == rep_tokens.iter().cloned().collect::<TokenStream>().to_string();
             out.extend(rep_tokens.iter().cloned());
             i += 3;
             continue;
@@ -534,15 +547,18 @@ fn replace_authority_mod_link(src: &str, replacement: &str, label: &str) -> Stri
     }
     assert_eq!(matches, 1, "mutation `{label}` must match exactly one `mod withheld_seal;` link in authority.rs");
     let mutated = out.into_iter().collect::<TokenStream>().to_string();
-    assert_ne!(mutated, src, "mutation `{label}` must change authority.rs");
+    if !(allow_already_applied && already_applied) {
+        assert_ne!(mutated, src, "mutation `{label}` must change authority.rs");
+    }
     mutated
 }
 
-fn replace_authority_use_link(src: &str, replacement: &str, label: &str) -> String {
+fn replace_authority_use_link(src: &str, replacement: &str, label: &str, allow_already_applied: bool) -> String {
     let tokens = parse_tokens(src, "authority.rs");
     let rep_tokens = parse_tokens(replacement, label);
     let mut out = Vec::with_capacity(tokens.len() + rep_tokens.len());
     let mut matches = 0usize;
+    let mut already_applied = false;
     let mut i = 0;
     while i < tokens.len() {
         if is_keyword(&tokens, i, "pub")
@@ -553,6 +569,8 @@ fn replace_authority_use_link(src: &str, replacement: &str, label: &str) -> Stri
             && matches!(tokens.get(i + 6), Some(TokenTree::Punct(p)) if p.as_char() == ';')
         {
             matches += 1;
+            already_applied = tokens[i..i + 7].iter().cloned().collect::<TokenStream>().to_string()
+                == rep_tokens.iter().cloned().collect::<TokenStream>().to_string();
             out.extend(rep_tokens.iter().cloned());
             i += 7;
             continue;
@@ -562,7 +580,9 @@ fn replace_authority_use_link(src: &str, replacement: &str, label: &str) -> Stri
     }
     assert_eq!(matches, 1, "mutation `{label}` must match exactly one `pub use withheld_seal::Withheld;` link in authority.rs");
     let mutated = out.into_iter().collect::<TokenStream>().to_string();
-    assert_ne!(mutated, src, "mutation `{label}` must change authority.rs");
+    if !(allow_already_applied && already_applied) {
+        assert_ne!(mutated, src, "mutation `{label}` must change authority.rs");
+    }
     mutated
 }
 
@@ -638,25 +658,29 @@ fn build_authority_mutations(orig_authority: &str) -> Vec<(&'static str, String)
             format!("{orig_authority}\n#[cfg(test)] const _: bool = 1 < 2;\nstruct Withheld;\nconst _: bool = 2 > 1;\n"),
         ),
         // m4: non-private or inline seal module link.
-        ("m4a pub mod", replace_authority_mod_link(orig_authority, "pub mod withheld_seal;", "m4a")),
-        ("m4b pub(crate) mod", replace_authority_mod_link(orig_authority, "pub(crate) mod withheld_seal;", "m4b")),
-        ("m4c inline mod", replace_authority_mod_link(orig_authority, "mod withheld_seal {}", "m4c")),
+        ("m4a pub mod", replace_authority_mod_link(orig_authority, "pub mod withheld_seal;", "m4a", false)),
+        ("m4b pub(crate) mod", replace_authority_mod_link(orig_authority, "pub(crate) mod withheld_seal;", "m4b", false)),
+        ("m4c inline mod", replace_authority_mod_link(orig_authority, "mod withheld_seal {}", "m4c", false)),
         // m5: seal detachment (re-export removed, narrowed, or cfg-disabled).
-        ("m5a re-export removed", replace_authority_use_link(orig_authority, "", "m5a")),
-        ("m5b re-export narrowed", replace_authority_use_link(orig_authority, "pub(crate) use withheld_seal::Withheld;", "m5b")),
+        ("m5a re-export removed", replace_authority_use_link(orig_authority, "", "m5a", false)),
+        ("m5b re-export narrowed", replace_authority_use_link(orig_authority, "pub(crate) use withheld_seal::Withheld;", "m5b", false)),
         (
             "m5c cfg-disabled re-export paired with pub(crate)",
             replace_authority_use_link(
                 orig_authority,
                 "#[cfg(any())]\npub use withheld_seal::Withheld;\npub(crate) use withheld_seal::Withheld;",
                 "m5c",
+                false,
             ),
         ),
-        ("m5d cfg(test) re-export", replace_authority_use_link(orig_authority, "#[cfg(test)]\npub use withheld_seal::Withheld;", "m5d")),
+        ("m5d cfg(test) re-export", replace_authority_use_link(orig_authority, "#[cfg(test)]\npub use withheld_seal::Withheld;", "m5d", false)),
         // m9: unauthorized attributes on the seal module link or re-export.
-        ("m9c attr on mod link", replace_authority_mod_link(orig_authority, "#[allow(dead_code)]\nmod withheld_seal;", "m9c")),
-        ("m9e doc(hidden) on mod link", replace_authority_mod_link(orig_authority, "#[doc(hidden)]\nmod withheld_seal;", "m9e")),
-        ("m9g doc(hidden) on re-export", replace_authority_use_link(orig_authority, "#[doc(hidden)]\npub use withheld_seal::Withheld;", "m9g")),
+        ("m9c attr on mod link", replace_authority_mod_link(orig_authority, "#[allow(dead_code)]\nmod withheld_seal;", "m9c", false)),
+        ("m9e doc(hidden) on mod link", replace_authority_mod_link(orig_authority, "#[doc(hidden)]\nmod withheld_seal;", "m9e", false)),
+        (
+            "m9g doc(hidden) on re-export",
+            replace_authority_use_link(orig_authority, "#[doc(hidden)]\npub use withheld_seal::Withheld;", "m9g", false),
+        ),
         // m12 (authority half): extra module declarations, including hidden behind `<` traps and
         // non-exempt `#[cfg(test)]` modules.
         ("m12a second mod decl", format!("{orig_authority}\nmod other;\n")),
@@ -667,7 +691,7 @@ fn build_authority_mutations(orig_authority: &str) -> Vec<(&'static str, String)
         ("m12d mod decl after unbalanced comparison trap", format!("{orig_authority}\n#[cfg(test)] const _: bool = 1 < 2;\nmod other;\n")),
         ("m12e cfg(test) non-exempt mod", format!("{orig_authority}\n#[cfg(test)]\nmod other {{}}\n")),
         // Lexical fidelity (Finding 5): split `::` in parent re-export path.
-        ("f5c split path :: in re-export", replace_authority_use_link(orig_authority, "pub use withheld_seal: :Withheld;", "f5c")),
+        ("f5c split path :: in re-export", replace_authority_use_link(orig_authority, "pub use withheld_seal: :Withheld;", "f5c", false)),
     ]
 }
 
