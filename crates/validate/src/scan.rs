@@ -1856,7 +1856,15 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     entities: complete_entities.as_ref().map(|_| &entity_decls),
                 };
                 let Some(attrs) = open_checked_attributes(&e, part, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
-                    scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
+                    scan_general_ref(
+                        part,
+                        EntityRef::Attribute(name),
+                        complete_entities.as_ref(),
+                        &entity_decls,
+                        &mut entity_status,
+                        &mut entity_work,
+                        acc,
+                    )
                 }) else {
                     break;
                 };
@@ -1919,7 +1927,15 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     entities: complete_entities.as_ref().map(|_| &entity_decls),
                 };
                 let Some(attrs) = open_checked_attributes(&e, part, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
-                    scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
+                    scan_general_ref(
+                        part,
+                        EntityRef::Attribute(name),
+                        complete_entities.as_ref(),
+                        &entity_decls,
+                        &mut entity_status,
+                        &mut entity_work,
+                        acc,
+                    )
                 }) else {
                     break;
                 };
@@ -2010,7 +2026,15 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     None
                 };
                 if handle_general_ref_event(part, outside_err, &mut entity_refs, &mut state, &mut out, acc, |acc| {
-                    scan_general_ref(part, e.as_ref(), complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
+                    scan_general_ref(
+                        part,
+                        EntityRef::Content(e.as_ref()),
+                        complete_entities.as_ref(),
+                        &entity_decls,
+                        &mut entity_status,
+                        &mut entity_work,
+                        acc,
+                    )
                 }) {
                     break;
                 }
@@ -5578,8 +5602,8 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
 /// (used for legacy `.rels` loading and `scan_part`'s `rels_content_modelled` check).
 /// `None` (the part is left as it is) when anything lies outside what this models: an external or parameter
 /// entity, a declaration other than `<!ENTITY>`, a reference inside a tag, an undeclared entity, a replacement
-/// text with a character reference, unbalanced element markup inside an entity, recursion, or an expansion past
-/// the bound.
+/// text with a character reference, forbidden `]]>` in replacement CharData, unbalanced element markup inside
+/// an entity, recursion, or an expansion past the bound.
 pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
     observation_contract! {
         rules: "-";
@@ -5724,7 +5748,11 @@ fn expand_into(
             }
             semi + 1
         } else {
-            rest.find(['<', '&']).unwrap_or(rest.len())
+            let len = rest.find(['<', '&']).unwrap_or(rest.len());
+            if depth > 0 && rest.get(..len)?.find("]]>").is_some() {
+                return None;
+            }
+            len
         };
         out.push_str(rest.get(..span)?);
         // Charge work for bytes walked in source.
@@ -5791,45 +5819,54 @@ fn next_named_entity_ref(text: &str, mut offset: usize) -> Option<(&str, usize)>
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntityValueStatus {
     Plain,
+    ContentOnly,
+    AttributeOnly,
     Unchecked,
     Recursive,
 }
 
-/// Whether an internal entity's declaration value can deliver only character data in content.
-fn entity_content_text_only_scan(value: &str) -> bool {
+struct EntityTextScan {
+    content_plain: bool,
+    has_reference: bool,
+}
+
+/// Check replacement text in both contexts. A literal `]]>` rules out CharData, but is legal in
+/// an attribute. `None` means neither use was verified as plain text.
+fn entity_content_text_only_scan(value: &str) -> Option<EntityTextScan> {
     let mut chars = value.chars();
     let mut closing_brackets = 0;
+    let mut content_plain = true;
+    let mut has_reference = false;
     while let Some(mut ch) = chars.next() {
         // XML 1.0 §4.5: decode character references, but bypass general entity references.
         if ch == '&' {
-            let Some((reference, rest)) = chars.as_str().split_once(';') else {
-                return false;
-            };
+            has_reference = true;
+            let (reference, rest) = chars.as_str().split_once(';')?;
             chars = rest.chars();
             if matches!(reference, "lt" | "gt" | "amp" | "apos" | "quot") {
                 // §2.4: a bypassed predefined reference separates two CharData runs.
                 closing_brackets = 0;
                 continue;
             }
-            let Some(decoded) = reference.strip_prefix('#').and_then(decode_char_ref) else {
-                return false;
-            };
-            ch = decoded;
-        } else if ch == '%' || !craft_xml::is_xml_char(ch) {
-            // Parameter entity references in declaration values are not modelled.
-            return false;
+            ch = reference.strip_prefix('#').and_then(decode_char_ref)?;
+        } else if !craft_xml::is_xml_char(ch) {
+            return None;
         }
 
         // §2.4: literal and decoded characters share a CharData run. A decoded '<' or '&'
         // can introduce markup or a new reference, so leave that replacement unchecked.
         match ch {
-            '<' | '&' => return false,
-            '>' if closing_brackets == 2 => return false,
-            ']' => closing_brackets = (closing_brackets + 1).min(2),
-            _ => closing_brackets = 0,
+            '<' | '&' => return None,
+            ']' => {
+                closing_brackets = (closing_brackets + 1).min(2);
+                continue;
+            }
+            '>' if closing_brackets == 2 => content_plain = false,
+            _ => {}
         }
+        closing_brackets = 0;
     }
-    true
+    Some(EntityTextScan { content_plain, has_reference })
 }
 
 /// Check an entity's replacement text for direct/indirect recursion and unexpanded markup/references,
@@ -5888,21 +5925,30 @@ fn check_entity_value(
             let finished = *cur;
             stack.pop();
             visit_state.insert(finished, false);
-            // This cache is also used for attribute references. Keep the coverage barrier for
-            // those unexpanded values even when the replacement is known to be text in content.
-            let status =
-                if val.find('&').is_none() && entity_content_text_only_scan(val) { EntityValueStatus::Plain } else { EntityValueStatus::Unchecked };
+            // Attribute readers still see the unexpanded value, so keep their coverage barrier
+            // for replacements with references.
+            let status = match entity_content_text_only_scan(val).map(|scan| (scan.content_plain, scan.has_reference)) {
+                Some((true, false)) => EntityValueStatus::Plain,
+                Some((true, true)) => EntityValueStatus::ContentOnly,
+                Some((false, false)) => EntityValueStatus::AttributeOnly,
+                _ => EntityValueStatus::Unchecked,
+            };
             entity_status.insert(finished.to_string(), status);
         }
     }
     entity_status.get(start).copied().unwrap_or(EntityValueStatus::Unchecked)
 }
 
+enum EntityRef<'a> {
+    Content(&'a [u8]),
+    Attribute(&'a [u8]),
+}
+
 /// Check a general entity reference: numeric character references for `XML-INVALID-CHAR`, and named
 /// references against the five predefined XML 1.0 entities and complete DOCTYPE internal subset declarations.
 fn scan_general_ref(
     part: &str,
-    content: &[u8],
+    reference: EntityRef<'_>,
     entities: Option<&CompleteSet<String>>,
     decl_texts: &BTreeMap<String, String>,
     entity_status: &mut HashMap<String, EntityValueStatus>,
@@ -5918,6 +5964,9 @@ fn scan_general_ref(
         package_loss: "independent";
     }
 
+    let content = match reference {
+        EntityRef::Content(content) | EntityRef::Attribute(content) => content,
+    };
     let body = String::from_utf8_lossy(content);
     if content.first() == Some(&b'#') {
         if let Some(desc) = bad_char_ref(&format!("&{body};")) {
@@ -5930,10 +5979,12 @@ fn scan_general_ref(
     }
     let name = body.into_owned();
     if decl_texts.get(&name).is_some() {
-        return match check_entity_value(&name, decl_texts, entity_status, work_remaining) {
-            EntityValueStatus::Plain => GeneralRefOutcome::Ok,
-            EntityValueStatus::Unchecked => GeneralRefOutcome::UncheckedReplacement,
-            EntityValueStatus::Recursive => GeneralRefOutcome::Malformed(format!("recursive entity reference `&{name};`")),
+        return match (reference, check_entity_value(&name, decl_texts, entity_status, work_remaining)) {
+            (_, EntityValueStatus::Plain)
+            | (EntityRef::Content(_), EntityValueStatus::ContentOnly)
+            | (EntityRef::Attribute(_), EntityValueStatus::AttributeOnly) => GeneralRefOutcome::Ok,
+            (_, EntityValueStatus::Recursive) => GeneralRefOutcome::Malformed(format!("recursive entity reference `&{name};`")),
+            _ => GeneralRefOutcome::UncheckedReplacement,
         };
     }
     let Some(declared) = entities else {
@@ -6897,10 +6948,10 @@ pub(crate) struct CommentEx {
 /// delivered definitions, classifying each declaration once rather than rescanning per reference.
 #[derive(Default)]
 struct AuxEntities {
-    /// Cached per-entity classification (`Plain` vs `Unchecked`), computed once when the DOCTYPE
+    /// Cached per-entity content classification, computed once when the DOCTYPE
     /// subset is parsed. Any entity absent from this map (unresolvable subset or undeclared) is
     /// treated as unexamined.
-    status: HashMap<String, EntityValueStatus>,
+    status: HashMap<String, bool>,
     /// Retained first internal general entity declarations from the DOCTYPE subset, used by
     /// bounded `AlternateContent` namespace classification.
     decls: BTreeMap<String, String>,
@@ -6922,8 +6973,8 @@ impl AuxEntities {
         self.status.clear();
         self.status.reserve(decl_texts.len());
         for (name, val) in &decl_texts {
-            let kind = if entity_content_text_only_scan(val) { EntityValueStatus::Plain } else { EntityValueStatus::Unchecked };
-            self.status.insert(name.clone(), kind);
+            let content_plain = entity_content_text_only_scan(val).is_some_and(|scan| scan.content_plain);
+            self.status.insert(name.clone(), content_plain);
         }
         self.decls = decl_texts;
     }
@@ -6950,7 +7001,7 @@ impl AuxEntities {
         let Ok(name) = std::str::from_utf8(content) else {
             return true;
         };
-        !matches!(self.status.get(name), Some(EntityValueStatus::Plain))
+        !matches!(self.status.get(name), Some(true))
     }
 }
 
@@ -7288,7 +7339,8 @@ mod tests {
             ("&#0;", false),
             ("&#x+3E;", false),
             ("&gt", false),
-            ("%other;", false),
+            // Preserve the pre-classifier treatment of literal percent in entity values.
+            ("%other;", true),
         ];
         let mut mismatches = Vec::new();
         for (value, text_only) in cases {

@@ -4842,6 +4842,65 @@ mod budget_tests {
         ])
     }
 
+    #[test]
+    fn entity_replacement_char_data_in_footnotes_relationships() {
+        let ns_rel = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let path = "word/_rels/footnotes.xml.rels";
+        let mut mismatches = Vec::new();
+        for (value, expected) in
+            [("]]>", Verdict::Incomplete), ("]]>&gt;", Verdict::Incomplete), ("]]&#62;", Verdict::Incomplete), ("]]&gt;", Verdict::Pass)]
+        {
+            let bytes = tiny_zip(&[
+                ("[Content_Types].xml", content_types_with_override("word/footnotes.xml", package::FOOTNOTES_CONTENT_TYPE)),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="rF" Type="{NS_R}/footnotes" Target="footnotes.xml"/>"#))),
+                ("word/footnotes.xml", format!(r#"<w:footnotes xmlns:w="{NS_W}"/>"#).into_bytes()),
+                (
+                    path,
+                    format!(r#"<!DOCTYPE Relationships [<!ENTITY t "{value}">]><Relationships xmlns="{ns_rel}">&t;</Relationships>"#).into_bytes(),
+                ),
+            ]);
+            let report = validate_bytes(&bytes);
+            assert!(report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(path)), "{report:?}");
+            if report.verdict != expected {
+                mismatches.push((value, expected, report.verdict));
+            }
+        }
+        assert!(mismatches.is_empty(), "(value, expected verdict, actual verdict): {mismatches:?}");
+    }
+
+    fn extra_xml_entity_report(value: &str, root: &str) -> Report {
+        validate_bytes(&tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("extra.xml", format!(r#"<!DOCTYPE r [<!ENTITY t "{value}">]>{root}"#).into_bytes()),
+        ]))
+    }
+
+    #[test]
+    fn entity_replacement_raw_percent_preserves_coverage() {
+        for value in ["100%", "%p;"] {
+            for root in ["<r>&t;</r>", r#"<r a="&t;"/>"#, "<r/>"] {
+                let report = extra_xml_entity_report(value, root);
+                assert_eq!(report.verdict, Verdict::Pass, "{value:?}, {root}: {report:?}");
+                assert!(report.coverage_notes.is_empty(), "{report:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn entity_replacement_attribute_allows_literal_terminator_but_keeps_reference_barrier() {
+        // The CharData delimiter is legal in an attribute, but a later reference still
+        // prevents the scanner from claiming coverage for the unexpanded attribute value.
+        for (value, expected) in [("]]>&gt;", Verdict::Incomplete), ("]]>", Verdict::Pass)] {
+            let report = extra_xml_entity_report(value, r#"<r a="&t;"/>"#);
+            assert_eq!(report.verdict, expected, "{value:?}: {report:?}");
+        }
+    }
+
     fn media_zip(files: &[(&str, &[u8])], body: &str, kind: &str) -> Vec<u8> {
         let main = package::MAIN_CONTENT_TYPE;
         let types = format!(
@@ -11350,6 +11409,26 @@ mod entity_spelling_8183_tests {
             r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
         );
         commentex_package_with_comments(&default_comments, comments_ext, comments_ids)
+    }
+
+    #[test]
+    fn entity_replacement_plain_content_keeps_comment_parent_check_in_both_use_orders() {
+        let mut mismatches = Vec::new();
+        for value in ["]]&gt;", "&#104;ello"] {
+            for (body, attribute_used) in [("&t;", false), (r#"&t;<vendor a="&t;"/>"#, true), (r#"<vendor a="&t;"/>&t;"#, true)] {
+                let ext = format!(
+                    r#"<!DOCTYPE e:commentsEx [<!ENTITY t "{value}">]><e:commentsEx xmlns:e="{NS_W15}">{body}<e:commentEx e:paraId="00000001" e:paraIdParent="00000099"/></e:commentsEx>"#
+                );
+                let report = validate_bytes(&commentex_package(&ext, None));
+                assert!(report.findings.iter().any(|f| f.rule == "XML-DOCTYPE"), "{report:?}");
+                let missing_parent = report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099"));
+                let unexpanded = report.coverage_notes.iter().any(|note| note.contains("replacement text was not verified as plain text"));
+                if !missing_parent || unexpanded != attribute_used {
+                    mismatches.push((value, body, missing_parent, unexpanded));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "(value, body, missing parent reported, coverage note): {mismatches:?}");
     }
 
     fn table_cell_package(doctype: &str, cell_body: &str) -> Vec<u8> {
