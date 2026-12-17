@@ -6945,6 +6945,23 @@ mod tests {
     }
 
     #[test]
+    fn dtd_default_coverage_reaches_the_ordinary_part_fold() {
+        let doc = |subset: &str| {
+            format!(
+                r#"<!DOCTYPE w:document [{subset}]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#
+            )
+        };
+        let scan = |subset: &str| {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            scan_part("word/document.xml", &doc(subset), PartRole::Main, &mut acc).syntax_complete
+        };
+        let a = r#"<!ATTLIST w:document dd CDATA "&t;">"#;
+        assert!(scan(&format!(r#"<!ENTITY t "v">{a}"#)), "backward default keeps coverage");
+        assert!(!scan(&format!(r#"{a}<!ENTITY t "v">"#)), "forward default loses coverage");
+        assert!(!scan(&format!(r#"<!ENTITY t "&t;">{a}"#)), "bare self alias default loses coverage");
+    }
+
+    #[test]
     fn entity_chain_memoization_and_work_budget_scale_linearly() {
         let mut decls = String::new();
         for i in 0..9_999usize {

@@ -1687,24 +1687,92 @@ impl Caps {
 }
 
 #[cfg(test)]
-mod scratch {
+mod table_tests {
+    //! Direct assertions on the table for DTD-default cells (Amendment 4 section 2.7 and
+    //! Amendment 6): the rels cells are otherwise masked by the relationship reader's own
+    //! unsupported-subset result, so these keep them from being vacuous.
     use super::*;
+
     fn table(subset: &str) -> EntityTable {
         let d = format!("DOCTYPE r [{subset}]");
         EntityTable::from_internal_subset(d.as_bytes(), Caps { decls: 100, work: 100_000 })
     }
-    fn show(c: Coverage) -> String {
-        match c {
-            Coverage::Verified { facts_ok } => format!("V{facts_ok}"),
-            Coverage::Unverified(r) => format!("U{}", r as u8),
-            Coverage::CycleOnlyAlias => "C".into(),
+
+    const A: &str = r#"<!ATTLIST r dd CDATA "&t;">"#;
+
+    fn ok(subset: &str) -> bool {
+        table(subset).dtd_use_coverage().is_verified()
+    }
+
+    fn reason(subset: &str) -> Option<Reason> {
+        table(subset).dtd_use_coverage().reason()
+    }
+
+    #[test]
+    fn backward_defaults_verify() {
+        assert!(ok(&format!(r#"<!ENTITY t "v">{A}"#)), "D1");
+        assert!(ok(r#"<!ENTITY t "v"><!ENTITY a "&t;"><!ATTLIST r dd CDATA "&a;">"#), "D2");
+        assert!(ok(r#"<!ATTLIST r dd CDATA "100%">"#), "no named reference");
+        assert!(ok(r#"<!ENTITY lt "<b/>"><!ATTLIST r dd CDATA "&lt;">"#), "D14 predefined stays predefined");
+    }
+
+    #[test]
+    fn forward_defaults_are_not_yet_declared() {
+        for subset in [
+            format!(r#"{A}<!ENTITY t "v">"#),
+            r#"<!ENTITY a "&t;"><!ATTLIST r dd CDATA "&a;"><!ENTITY t "v">"#.to_string(),
+            r#"<!ATTLIST r dd CDATA #FIXED "&t;"><!ENTITY t "v">"#.to_string(),
+        ] {
+            assert!(reason(&subset) == Some(Reason::DtdDefaultNotYetDeclared), "{subset}");
         }
     }
+
     #[test]
-    fn dbg() {
-        for (v, o) in [("]]>&t;", ""), ("&t;", ""), ("&u;", "<!ENTITY u \"&t;\">"), ("&u;", "<!ENTITY u \"]]>&t;\">")] {
-            let t = table(&format!("<!ENTITY a \"&#65;\"><!ENTITY t \"{v}\">{o}"));
-            eprintln!("{v:?} {o:?} -> {} retained={}", show(t.verify("t", UseContext::Content, &NsScope::none())), t.is_retained("t"));
+    fn taint_and_unmodelled_sources() {
+        assert!(reason(&format!(r#"<!ENTITY % p ""> %p; <!ENTITY t "v">{A}"#)) == Some(Reason::DtdDefaultTainted));
+        assert!(table(&format!(r#"<!ENTITY % p ""><!ENTITY t "v">{A}%p;"#)).dtd_use_coverage().is_verified());
+    }
+
+    #[test]
+    fn defect_kind_defaults_are_unverified() {
+        for entity in [
+            r#"<!ENTITY t "<a/>">"#,
+            r#"<!ENTITY t "&#60;">"#,
+            r#"<!ENTITY t "x&t;">"#,
+            r#"<!ENTITY t "x&u;"><!ENTITY u "&t;">"#,
+            "",
+            r#"<!ENTITY t SYSTEM "x.ent">"#,
+        ] {
+            assert!(reason(&format!("{entity}{A}")).is_some(), "{entity}");
         }
+    }
+
+    #[test]
+    fn bare_alias_cycles_in_defaults_are_recursive() {
+        // Amendment 6: CycleOnlyAlias converts to Unverified(Recursive) inside dtd_use_coverage only.
+        for entity in [r#"<!ENTITY t "&t;">"#, r#"<!ENTITY t "&u;"><!ENTITY u "&t;">"#] {
+            let t = table(&format!("{entity}{A}"));
+            assert!(t.dtd_use_coverage() == Coverage::Unverified(Reason::Recursive), "{entity}");
+            // verify() itself is unchanged: the same cycle at an ordinary use site preserves coverage.
+            assert!(t.verify("t", UseContext::Content, &NsScope::none()) == Coverage::CycleOnlyAlias, "{entity}");
+            assert!(t.verify("t", UseContext::AttributeValue, &NsScope::none()) == Coverage::CycleOnlyAlias, "{entity}");
+        }
+        // A cycle whose members carry text stays Recursive on both paths.
+        let t = table(&format!(r#"<!ENTITY t "x&t;">{A}"#));
+        assert!(t.dtd_use_coverage() == Coverage::Unverified(Reason::Recursive));
+    }
+
+    #[test]
+    fn rels_fold_loses_coverage_for_defaults() {
+        let rels = |subset: &str| {
+            let text = format!(
+                r#"<!DOCTYPE Relationships [{subset}]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+            );
+            let (view, fold) = rels_view(&text, Caps { decls: 100, work: 100_000 });
+            (view.is_some(), fold.complete())
+        };
+        let a = r#"<!ATTLIST Relationships dd CDATA "&t;">"#;
+        assert_eq!(rels(&format!(r#"{a}<!ENTITY t "v">"#)), (false, false), "forward default");
+        assert_eq!(rels(&format!(r#"<!ENTITY t "&t;">{a}"#)), (false, false), "bare self alias default");
     }
 }
