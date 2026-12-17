@@ -1563,8 +1563,12 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
         // A relationships part is read as expat delivers it: an internal entity whose replacement text is a
         // declaration is that declaration. The expansion is a read-only view for this walk; the part's decoded
         // source (what the XML diagnostics and the duplicate-DOCTYPE check read) stays the original.
-        let expanded = crate::scan::expand_content_entities(text);
+        let (expanded, coverage) = crate::entity_coverage::rels_view(text, crate::entity_coverage::Caps { decls: limits.facts, work: limits.events });
         let (parsed, c, complete, inventory_complete) = parse_rels(&dir, expanded.as_deref().unwrap_or(text), cap, &mut guard);
+        if !coverage.complete() {
+            acc.note(format!("{} has entity references or declarations whose replacement coverage could not be verified", e.name));
+            acc.set_incomplete();
+        }
         if c {
             acc.note(format!("{} declares more than {cap} relationships; later ones were not recorded", e.name));
             acc.set_incomplete();

@@ -28,6 +28,8 @@ mod evidence_audit_tests;
 
 // Step 0 of the grammar work: the tables land before any check reads them. This allow is
 // removed when the first grammar rule uses the module.
+#[allow(dead_code)]
+mod entity_coverage;
 #[cfg(test)]
 mod glossary_descendant_tests;
 #[cfg(test)]
@@ -11671,7 +11673,7 @@ mod entity_spelling_8183_tests {
 
     #[test]
     fn case2_cell_entity_non_paragraph_markup_and_known_block_variants() {
-        // Non-paragraph markup (<w:r/>) is classified UncheckedReplacement (scanner does not examine
+        // Non-paragraph markup (<w:r/>) is classified as unexamined replacement (scanner does not examine
         // replacement markup), so STRUCT-TC-NO-P is withheld (Incomplete, NOT Fail).
         let run_markup = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY run "<w:r/>">]>"#, "&run;"));
         assert!(!run_markup.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{run_markup:?}");
@@ -12105,13 +12107,13 @@ mod entity_spelling_8183_tests {
         let ext_ent_full_links: Vec<_> = ext_ent_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
         assert_eq!(ext_ent_full_links.len(), 2, "full validation must keep both ID 3 warnings: {ext_ent_full:?}");
 
-        // Pure markup entity without <!ELEMENT> (UncheckedReplacement) must preserve readable ID 3 identically.
+        // Pure markup entity without <!ELEMENT> (unexamined replacement) must preserve readable ID 3 identically.
         let ext_markup = format!(
             r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY entry '<e:commentEx e:paraId="00000001"/>'>]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000003"/>&entry;</e:commentsEx>"#
         );
         let ext_markup_rep = doc_check(&commentex_package_with_comments(&two_para_comments, &ext_markup, Some(&cids_only_1)));
         let ext_markup_links: Vec<_> = ext_markup_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
-        assert_eq!(ext_markup_links.len(), 2, "UncheckedReplacement &entry; must keep both ID 3 warnings: {ext_markup_rep:?}");
+        assert_eq!(ext_markup_links.len(), 2, "unexamined-replacement &entry; must keep both ID 3 warnings: {ext_markup_rep:?}");
         assert!(!ext_markup_links.iter().any(|f| f.message.contains("00000001")), "{ext_markup_rep:?}");
         assert_eq!(ext_markup_rep.verdict, Verdict::Incomplete, "{ext_markup_rep:?}");
 

@@ -1,0 +1,1237 @@
+{
+ "expat": "expat_2.11.0",
+ "rows": [
+  {
+   "id": "start-before-xmldecl",
+   "template": "{T}<?xml version='1.0'?><!DOCTYPE r [{D}]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 0",
+    "decl-space": "not well-formed (invalid token): line 1, column 0",
+    "decl-x": "not well-formed (invalid token): line 1, column 0",
+    "decl-markup": "not well-formed (invalid token): line 1, column 0"
+   },
+   "literal": {
+    "space": "XML or text declaration not at start of entity: line 1, column 1",
+    "comment": "XML or text declaration not at start of entity: line 1, column 8",
+    "x": "not well-formed (invalid token): line 1, column 1",
+    "name-n": "not well-formed (invalid token): line 1, column 1"
+   }
+  },
+  {
+   "id": "xmldecl-version-value",
+   "template": "<?xml version='1.0{T}'?><!DOCTYPE r [{D}]><r/>",
+   "ref": {
+    "undeclared": "XML declaration not well-formed: line 1, column 18",
+    "decl-space": "XML declaration not well-formed: line 1, column 18",
+    "decl-x": "XML declaration not well-formed: line 1, column 18",
+    "decl-markup": "XML declaration not well-formed: line 1, column 18"
+   },
+   "literal": {
+    "space": "XML declaration not well-formed: line 1, column 18",
+    "comment": "XML declaration not well-formed: line 1, column 18",
+    "x": "XML declaration not well-formed: line 1, column 15",
+    "name-n": "XML declaration not well-formed: line 1, column 15"
+   }
+  },
+  {
+   "id": "xmldecl-encoding-value",
+   "template": "<?xml version='1.0' encoding='UTF-8{T}'?><!DOCTYPE r [{D}]><r/>",
+   "ref": {
+    "undeclared": "XML declaration not well-formed: line 1, column 35",
+    "decl-space": "XML declaration not well-formed: line 1, column 35",
+    "decl-x": "XML declaration not well-formed: line 1, column 35",
+    "decl-markup": "XML declaration not well-formed: line 1, column 35"
+   },
+   "literal": {
+    "space": "XML declaration not well-formed: line 1, column 35",
+    "comment": "XML declaration not well-formed: line 1, column 35",
+    "x": "unknown encoding: UTF-8x",
+    "name-n": "unknown encoding: UTF-8n"
+   }
+  },
+  {
+   "id": "misc-before-doctype",
+   "template": "<?xml version='1.0'?>{T}<!DOCTYPE r [{D}]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 21",
+    "decl-space": "not well-formed (invalid token): line 1, column 21",
+    "decl-x": "not well-formed (invalid token): line 1, column 21",
+    "decl-markup": "not well-formed (invalid token): line 1, column 21"
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": "not well-formed (invalid token): line 1, column 22",
+    "name-n": "not well-formed (invalid token): line 1, column 22"
+   }
+  },
+  {
+   "id": "comment-before-doctype",
+   "template": "<!--{T}--><!DOCTYPE r [{D}]><r/>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 8",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "pi-before-doctype",
+   "template": "<?p {T}?><!DOCTYPE r [{D}]><r/>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "doctype-name",
+   "template": "<!DOCTYPE {T} [{D}]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 10",
+    "decl-space": "not well-formed (invalid token): line 1, column 10",
+    "decl-x": "not well-formed (invalid token): line 1, column 10",
+    "decl-markup": "not well-formed (invalid token): line 1, column 10"
+   },
+   "literal": {
+    "space": "syntax error: line 1, column 12",
+    "comment": "syntax error: line 1, column 10",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "doctype-after-name-ws",
+   "template": "<!DOCTYPE r{T}[{D}]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 11",
+    "decl-space": "not well-formed (invalid token): line 1, column 11",
+    "decl-x": "not well-formed (invalid token): line 1, column 11",
+    "decl-markup": "not well-formed (invalid token): line 1, column 11"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 11",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "doctype-systemliteral",
+   "template": "<!DOCTYPE r SYSTEM '{T}' [{D}]><r/>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "doctype-pubidliteral",
+   "template": "<!DOCTYPE r PUBLIC '{T}' 'x' [{D}]><r/>",
+   "ref": {
+    "undeclared": "illegal character(s) in public id: line 1, column 20",
+    "decl-space": "illegal character(s) in public id: line 1, column 20",
+    "decl-x": "illegal character(s) in public id: line 1, column 20",
+    "decl-markup": "illegal character(s) in public id: line 1, column 20"
+   },
+   "literal": {
+    "space": true,
+    "comment": "illegal character(s) in public id: line 1, column 20",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "doctype-before-subset",
+   "template": "<!DOCTYPE r SYSTEM 'x' {T}[{D}]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 23",
+    "decl-space": "not well-formed (invalid token): line 1, column 23",
+    "decl-x": "not well-formed (invalid token): line 1, column 23",
+    "decl-markup": "not well-formed (invalid token): line 1, column 23"
+   },
+   "literal": {
+    "space": true,
+    "comment": "syntax error: line 1, column 23",
+    "x": "syntax error: line 1, column 23",
+    "name-n": "syntax error: line 1, column 23"
+   }
+  },
+  {
+   "id": "doctype-after-subset",
+   "template": "<!DOCTYPE r [{D}]{T}><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 14",
+    "decl-space": "not well-formed (invalid token): line 1, column 29",
+    "decl-x": "not well-formed (invalid token): line 1, column 29",
+    "decl-markup": "not well-formed (invalid token): line 1, column 32"
+   },
+   "literal": {
+    "space": true,
+    "comment": "syntax error: line 1, column 29",
+    "x": "syntax error: line 1, column 29",
+    "name-n": "syntax error: line 1, column 29"
+   }
+  },
+  {
+   "id": "subset-between-decls",
+   "template": "<!DOCTYPE r [{D}{T}]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 13",
+    "decl-space": "not well-formed (invalid token): line 1, column 28",
+    "decl-x": "not well-formed (invalid token): line 1, column 28",
+    "decl-markup": "not well-formed (invalid token): line 1, column 31"
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": "not well-formed (invalid token): line 1, column 29",
+    "name-n": "not well-formed (invalid token): line 1, column 29"
+   }
+  },
+  {
+   "id": "subset-comment",
+   "template": "<!DOCTYPE r [{D}<!--{T}-->]><r/>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 36",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-pi",
+   "template": "<!DOCTYPE r [{D}<?p {T}?>]><r/>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-entity-name",
+   "template": "<!DOCTYPE r [{D}<!ENTITY {T} 'v'>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 22",
+    "decl-space": "not well-formed (invalid token): line 1, column 37",
+    "decl-x": "not well-formed (invalid token): line 1, column 37",
+    "decl-markup": "not well-formed (invalid token): line 1, column 40"
+   },
+   "literal": {
+    "space": "syntax error: line 1, column 39",
+    "comment": "syntax error: line 1, column 37",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-entity-value-ref",
+   "template": "<!DOCTYPE r [{D}<!ENTITY e 'a{T}b'>]><r>&e;</r>",
+   "ref": {
+    "undeclared": "undefined entity: line 1, column 37",
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-entity-value-ref-unused",
+   "template": "<!DOCTYPE r [{D}<!ENTITY e 'a{T}b'>]><r/>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-pe-value-ref",
+   "template": "<!DOCTYPE r [{D}<!ENTITY % p 'a{T}b'>]><r/>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-entity-systemliteral",
+   "template": "<!DOCTYPE r [{D}<!ENTITY e SYSTEM '{T}'>]><r/>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-entity-ndata-name",
+   "template": "<!DOCTYPE r [{D}<!ENTITY e SYSTEM 'u' NDATA {T}>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 41",
+    "decl-space": "not well-formed (invalid token): line 1, column 56",
+    "decl-x": "not well-formed (invalid token): line 1, column 56",
+    "decl-markup": "not well-formed (invalid token): line 1, column 59"
+   },
+   "literal": {
+    "space": "syntax error: line 1, column 57",
+    "comment": "syntax error: line 1, column 56",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-element-name",
+   "template": "<!DOCTYPE r [{D}<!ELEMENT {T} ANY>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 23",
+    "decl-space": "not well-formed (invalid token): line 1, column 38",
+    "decl-x": "not well-formed (invalid token): line 1, column 38",
+    "decl-markup": "not well-formed (invalid token): line 1, column 41"
+   },
+   "literal": {
+    "space": "syntax error: line 1, column 43",
+    "comment": "syntax error: line 1, column 38",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-element-content-model",
+   "template": "<!DOCTYPE r [{D}<!ELEMENT r ({T})>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 26",
+    "decl-space": "not well-formed (invalid token): line 1, column 41",
+    "decl-x": "not well-formed (invalid token): line 1, column 41",
+    "decl-markup": "not well-formed (invalid token): line 1, column 44"
+   },
+   "literal": {
+    "space": "syntax error: line 1, column 42",
+    "comment": "syntax error: line 1, column 41",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-attlist-element-name",
+   "template": "<!DOCTYPE r [{D}<!ATTLIST {T} a CDATA #IMPLIED>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 23",
+    "decl-space": "not well-formed (invalid token): line 1, column 38",
+    "decl-x": "not well-formed (invalid token): line 1, column 38",
+    "decl-markup": "not well-formed (invalid token): line 1, column 41"
+   },
+   "literal": {
+    "space": "syntax error: line 1, column 48",
+    "comment": "syntax error: line 1, column 38",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-attlist-attr-name",
+   "template": "<!DOCTYPE r [{D}<!ATTLIST r {T} CDATA #IMPLIED>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 25",
+    "decl-space": "not well-formed (invalid token): line 1, column 40",
+    "decl-x": "not well-formed (invalid token): line 1, column 40",
+    "decl-markup": "not well-formed (invalid token): line 1, column 43"
+   },
+   "literal": {
+    "space": "syntax error: line 1, column 48",
+    "comment": "syntax error: line 1, column 40",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-attlist-type",
+   "template": "<!DOCTYPE r [{D}<!ATTLIST r a {T} #IMPLIED>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 27",
+    "decl-space": "not well-formed (invalid token): line 1, column 42",
+    "decl-x": "not well-formed (invalid token): line 1, column 42",
+    "decl-markup": "not well-formed (invalid token): line 1, column 45"
+   },
+   "literal": {
+    "space": "syntax error: line 1, column 44",
+    "comment": "syntax error: line 1, column 42",
+    "x": "syntax error: line 1, column 42",
+    "name-n": "syntax error: line 1, column 42"
+   }
+  },
+  {
+   "id": "subset-attlist-enum",
+   "template": "<!DOCTYPE r [{D}<!ATTLIST r a ({T}|y) #IMPLIED>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 28",
+    "decl-space": "not well-formed (invalid token): line 1, column 43",
+    "decl-x": "not well-formed (invalid token): line 1, column 43",
+    "decl-markup": "not well-formed (invalid token): line 1, column 46"
+   },
+   "literal": {
+    "space": "syntax error: line 1, column 44",
+    "comment": "syntax error: line 1, column 43",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-attlist-default",
+   "template": "<!DOCTYPE r [{D}<!ATTLIST r a CDATA '{T}'>]><r/>",
+   "ref": {
+    "undeclared": "undefined entity: line 1, column 33",
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": "not well-formed (invalid token): line 1, column 51"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 49",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-attlist-fixed-default",
+   "template": "<!DOCTYPE r [{D}<!ATTLIST r a CDATA #FIXED '{T}'>]><r/>",
+   "ref": {
+    "undeclared": "undefined entity: line 1, column 40",
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": "not well-formed (invalid token): line 1, column 58"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 56",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-attlist-between-tokens",
+   "template": "<!DOCTYPE r [{D}<!ATTLIST r a CDATA {T}#IMPLIED>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 33",
+    "decl-space": "not well-formed (invalid token): line 1, column 48",
+    "decl-x": "not well-formed (invalid token): line 1, column 48",
+    "decl-markup": "not well-formed (invalid token): line 1, column 51"
+   },
+   "literal": {
+    "space": true,
+    "comment": "syntax error: line 1, column 48",
+    "x": "not well-formed (invalid token): line 1, column 49",
+    "name-n": "not well-formed (invalid token): line 1, column 49"
+   }
+  },
+  {
+   "id": "subset-notation-name",
+   "template": "<!DOCTYPE r [{D}<!NOTATION {T} SYSTEM 'u'>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 24",
+    "decl-space": "not well-formed (invalid token): line 1, column 39",
+    "decl-x": "not well-formed (invalid token): line 1, column 39",
+    "decl-markup": "not well-formed (invalid token): line 1, column 42"
+   },
+   "literal": {
+    "space": "syntax error: line 1, column 48",
+    "comment": "syntax error: line 1, column 39",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-notation-literal",
+   "template": "<!DOCTYPE r [{D}<!NOTATION n SYSTEM '{T}'>]><r/>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-cond-section",
+   "template": "<!DOCTYPE r [{D}<![INCLUDE[{T}]]>]><r/>",
+   "ref": {
+    "undeclared": "syntax error: line 1, column 13",
+    "decl-space": "syntax error: line 1, column 28",
+    "decl-x": "syntax error: line 1, column 28",
+    "decl-markup": "syntax error: line 1, column 31"
+   },
+   "literal": {
+    "space": "syntax error: line 1, column 28",
+    "comment": "syntax error: line 1, column 28",
+    "x": "syntax error: line 1, column 28",
+    "name-n": "syntax error: line 1, column 28"
+   }
+  },
+  {
+   "id": "subset-before-decl-keyword",
+   "template": "<!DOCTYPE r [{D}<!{T}ENTITY e 'v'>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 15",
+    "decl-space": "not well-formed (invalid token): line 1, column 30",
+    "decl-x": "not well-formed (invalid token): line 1, column 30",
+    "decl-markup": "not well-formed (invalid token): line 1, column 33"
+   },
+   "literal": {
+    "space": "not well-formed (invalid token): line 1, column 30",
+    "comment": "not well-formed (invalid token): line 1, column 30",
+    "x": "syntax error: line 1, column 28",
+    "name-n": "syntax error: line 1, column 28"
+   }
+  },
+  {
+   "id": "misc-after-doctype",
+   "template": "<!DOCTYPE r [{D}]>{T}<r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 15",
+    "decl-space": "not well-formed (invalid token): line 1, column 30",
+    "decl-x": "not well-formed (invalid token): line 1, column 30",
+    "decl-markup": "not well-formed (invalid token): line 1, column 33"
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": "not well-formed (invalid token): line 1, column 31",
+    "name-n": "not well-formed (invalid token): line 1, column 31"
+   }
+  },
+  {
+   "id": "comment-after-doctype",
+   "template": "<!DOCTYPE r [{D}]><!--{T}--><r/>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 38",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "pi-after-doctype",
+   "template": "<!DOCTYPE r [{D}]><?p {T}?><r/>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "starttag-name",
+   "template": "<!DOCTYPE r [{D}]><{T}/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 16",
+    "decl-space": "not well-formed (invalid token): line 1, column 31",
+    "decl-x": "not well-formed (invalid token): line 1, column 31",
+    "decl-markup": "not well-formed (invalid token): line 1, column 34"
+   },
+   "literal": {
+    "space": "not well-formed (invalid token): line 1, column 31",
+    "comment": "not well-formed (invalid token): line 1, column 31",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "starttag-before-attr-ws",
+   "template": "<!DOCTYPE r [{D}]><r{T}/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 17",
+    "decl-space": "not well-formed (invalid token): line 1, column 32",
+    "decl-x": "not well-formed (invalid token): line 1, column 32",
+    "decl-markup": "not well-formed (invalid token): line 1, column 35"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 32",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "starttag-attr-name",
+   "template": "<!DOCTYPE r [{D}]><r {T}='v'/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 18",
+    "decl-space": "not well-formed (invalid token): line 1, column 33",
+    "decl-x": "not well-formed (invalid token): line 1, column 33",
+    "decl-markup": "not well-formed (invalid token): line 1, column 36"
+   },
+   "literal": {
+    "space": "not well-formed (invalid token): line 1, column 34",
+    "comment": "not well-formed (invalid token): line 1, column 33",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "starttag-before-eq",
+   "template": "<!DOCTYPE r [{D}]><r a{T}='v'/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 19",
+    "decl-space": "not well-formed (invalid token): line 1, column 34",
+    "decl-x": "not well-formed (invalid token): line 1, column 34",
+    "decl-markup": "not well-formed (invalid token): line 1, column 37"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 34",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "starttag-attr-value",
+   "template": "<!DOCTYPE r [{D}]><r a='{T}'/>",
+   "ref": {
+    "undeclared": "undefined entity: line 1, column 15",
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": "not well-formed (invalid token): line 1, column 33"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 36",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "starttag-after-attr",
+   "template": "<!DOCTYPE r [{D}]><r a='v'{T}/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 23",
+    "decl-space": "not well-formed (invalid token): line 1, column 38",
+    "decl-x": "not well-formed (invalid token): line 1, column 38",
+    "decl-markup": "not well-formed (invalid token): line 1, column 41"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 38",
+    "x": "not well-formed (invalid token): line 1, column 38",
+    "name-n": "not well-formed (invalid token): line 1, column 38"
+   }
+  },
+  {
+   "id": "starttag-xmlns-value",
+   "template": "<!DOCTYPE r [{D}]><r xmlns:p='{T}'/>",
+   "ref": {
+    "undeclared": "undefined entity: line 1, column 15",
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": "not well-formed (invalid token): line 1, column 33"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 42",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "content",
+   "template": "<!DOCTYPE r [{D}]><r>{T}</r>",
+   "ref": {
+    "undeclared": "undefined entity: line 1, column 18",
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "content-nested",
+   "template": "<!DOCTYPE r [{D}]><r><a>{T}</a></r>",
+   "ref": {
+    "undeclared": "undefined entity: line 1, column 21",
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "content-in-cdata",
+   "template": "<!DOCTYPE r [{D}]><r><![CDATA[{T}]]></r>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "content-in-comment",
+   "template": "<!DOCTYPE r [{D}]><r><!--{T}--></r>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 41",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "content-in-pi",
+   "template": "<!DOCTYPE r [{D}]><r><?p {T}?></r>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "content-pi-target",
+   "template": "<!DOCTYPE r [{D}]><r><?{T} d?></r>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 20",
+    "decl-space": "not well-formed (invalid token): line 1, column 35",
+    "decl-x": "not well-formed (invalid token): line 1, column 35",
+    "decl-markup": "not well-formed (invalid token): line 1, column 38"
+   },
+   "literal": {
+    "space": "not well-formed (invalid token): line 1, column 35",
+    "comment": "not well-formed (invalid token): line 1, column 35",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "endtag-name",
+   "template": "<!DOCTYPE r [{D}]><r></{T}>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 20",
+    "decl-space": "not well-formed (invalid token): line 1, column 35",
+    "decl-x": "not well-formed (invalid token): line 1, column 35",
+    "decl-markup": "not well-formed (invalid token): line 1, column 38"
+   },
+   "literal": {
+    "space": "not well-formed (invalid token): line 1, column 35",
+    "comment": "not well-formed (invalid token): line 1, column 35",
+    "x": "mismatched tag: line 1, column 35",
+    "name-n": "mismatched tag: line 1, column 35"
+   }
+  },
+  {
+   "id": "endtag-trailing-ws",
+   "template": "<!DOCTYPE r [{D}]><r></r{T}>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 21",
+    "decl-space": "not well-formed (invalid token): line 1, column 36",
+    "decl-x": "not well-formed (invalid token): line 1, column 36",
+    "decl-markup": "not well-formed (invalid token): line 1, column 39"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 36",
+    "x": "mismatched tag: line 1, column 35",
+    "name-n": "mismatched tag: line 1, column 35"
+   }
+  },
+  {
+   "id": "epilog-misc",
+   "template": "<!DOCTYPE r [{D}]><r/>{T}",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 19",
+    "decl-space": "not well-formed (invalid token): line 1, column 34",
+    "decl-x": "not well-formed (invalid token): line 1, column 34",
+    "decl-markup": "not well-formed (invalid token): line 1, column 37"
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": "junk after document element: line 1, column 34",
+    "name-n": "junk after document element: line 1, column 34"
+   }
+  },
+  {
+   "id": "epilog-comment",
+   "template": "<!DOCTYPE r [{D}]><r/><!--{T}-->",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 42",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "epilog-pi",
+   "template": "<!DOCTYPE r [{D}]><r/><?p {T}?>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-pe-entity-name",
+   "template": "<!DOCTYPE r [{D}<!ENTITY % {T} 'v'>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 24",
+    "decl-space": "not well-formed (invalid token): line 1, column 39",
+    "decl-x": "not well-formed (invalid token): line 1, column 39",
+    "decl-markup": "not well-formed (invalid token): line 1, column 42"
+   },
+   "literal": {
+    "space": "syntax error: line 1, column 41",
+    "comment": "syntax error: line 1, column 39",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-entity-public-literal",
+   "template": "<!DOCTYPE r [{D}<!ENTITY e PUBLIC '{T}' 'u'>]><r/>",
+   "ref": {
+    "undeclared": "illegal character(s) in public id: line 1, column 32",
+    "decl-space": "illegal character(s) in public id: line 1, column 47",
+    "decl-x": "illegal character(s) in public id: line 1, column 47",
+    "decl-markup": "illegal character(s) in public id: line 1, column 50"
+   },
+   "literal": {
+    "space": true,
+    "comment": "illegal character(s) in public id: line 1, column 47",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-entity-system-after-public",
+   "template": "<!DOCTYPE r [{D}<!ENTITY e PUBLIC 'p' '{T}'>]><r/>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-element-between",
+   "template": "<!DOCTYPE r [{D}<!ELEMENT r{T}ANY>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 24",
+    "decl-space": "not well-formed (invalid token): line 1, column 39",
+    "decl-x": "not well-formed (invalid token): line 1, column 39",
+    "decl-markup": "not well-formed (invalid token): line 1, column 42"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 39",
+    "x": "syntax error: line 1, column 43",
+    "name-n": "syntax error: line 1, column 43"
+   }
+  },
+  {
+   "id": "subset-attlist-before-close",
+   "template": "<!DOCTYPE r [{D}<!ATTLIST r a CDATA #IMPLIED{T}>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 41",
+    "decl-space": "not well-formed (invalid token): line 1, column 56",
+    "decl-x": "not well-formed (invalid token): line 1, column 56",
+    "decl-markup": "not well-formed (invalid token): line 1, column 59"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 56",
+    "x": "syntax error: line 1, column 48",
+    "name-n": "syntax error: line 1, column 48"
+   }
+  },
+  {
+   "id": "subset-entity-before-close",
+   "template": "<!DOCTYPE r [{D}<!ENTITY e 'v'{T}>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 27",
+    "decl-space": "not well-formed (invalid token): line 1, column 42",
+    "decl-x": "not well-formed (invalid token): line 1, column 42",
+    "decl-markup": "not well-formed (invalid token): line 1, column 45"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 42",
+    "x": "not well-formed (invalid token): line 1, column 42",
+    "name-n": "not well-formed (invalid token): line 1, column 42"
+   }
+  },
+  {
+   "id": "subset-entity-after-name",
+   "template": "<!DOCTYPE r [{D}<!ENTITY e{T}'v'>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 23",
+    "decl-space": "not well-formed (invalid token): line 1, column 38",
+    "decl-x": "not well-formed (invalid token): line 1, column 38",
+    "decl-markup": "not well-formed (invalid token): line 1, column 41"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 38",
+    "x": "not well-formed (invalid token): line 1, column 39",
+    "name-n": "not well-formed (invalid token): line 1, column 39"
+   }
+  },
+  {
+   "id": "subset-notation-public",
+   "template": "<!DOCTYPE r [{D}<!NOTATION n PUBLIC '{T}'>]><r/>",
+   "ref": {
+    "undeclared": "illegal character(s) in public id: line 1, column 34",
+    "decl-space": "illegal character(s) in public id: line 1, column 49",
+    "decl-x": "illegal character(s) in public id: line 1, column 49",
+    "decl-markup": "illegal character(s) in public id: line 1, column 52"
+   },
+   "literal": {
+    "space": true,
+    "comment": "illegal character(s) in public id: line 1, column 49",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "subset-notation-after-name",
+   "template": "<!DOCTYPE r [{D}<!NOTATION n{T}SYSTEM 'u'>]><r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 25",
+    "decl-space": "not well-formed (invalid token): line 1, column 40",
+    "decl-x": "not well-formed (invalid token): line 1, column 40",
+    "decl-markup": "not well-formed (invalid token): line 1, column 43"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 40",
+    "x": "syntax error: line 1, column 48",
+    "name-n": "syntax error: line 1, column 48"
+   }
+  },
+  {
+   "id": "doctype-system-after-public",
+   "template": "<!DOCTYPE r PUBLIC 'x' '{T}' [{D}]><r/>",
+   "ref": {
+    "undeclared": true,
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "xmldecl-standalone-value",
+   "template": "<?xml version='1.0' standalone='{T}'?><!DOCTYPE r [{D}]><r/>",
+   "ref": {
+    "undeclared": "XML declaration not well-formed: line 1, column 32",
+    "decl-space": "XML declaration not well-formed: line 1, column 32",
+    "decl-x": "XML declaration not well-formed: line 1, column 32",
+    "decl-markup": "XML declaration not well-formed: line 1, column 32"
+   },
+   "literal": {
+    "space": "XML declaration not well-formed: line 1, column 32",
+    "comment": "XML declaration not well-formed: line 1, column 32",
+    "x": "XML declaration not well-formed: line 1, column 32",
+    "name-n": "XML declaration not well-formed: line 1, column 32"
+   }
+  },
+  {
+   "id": "xmldecl-between",
+   "template": "<?xml version='1.0'{T}?><!DOCTYPE r [{D}]><r/>",
+   "ref": {
+    "undeclared": "XML declaration not well-formed: line 1, column 19",
+    "decl-space": "XML declaration not well-formed: line 1, column 19",
+    "decl-x": "XML declaration not well-formed: line 1, column 19",
+    "decl-markup": "XML declaration not well-formed: line 1, column 19"
+   },
+   "literal": {
+    "space": true,
+    "comment": "XML declaration not well-formed: line 1, column 19",
+    "x": "XML declaration not well-formed: line 1, column 19",
+    "name-n": "XML declaration not well-formed: line 1, column 19"
+   }
+  },
+  {
+   "id": "emptytag-before-gt",
+   "template": "<!DOCTYPE r [{D}]><r/{T}>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 18",
+    "decl-space": "not well-formed (invalid token): line 1, column 33",
+    "decl-x": "not well-formed (invalid token): line 1, column 33",
+    "decl-markup": "not well-formed (invalid token): line 1, column 36"
+   },
+   "literal": {
+    "space": "not well-formed (invalid token): line 1, column 33",
+    "comment": "not well-formed (invalid token): line 1, column 33",
+    "x": "not well-formed (invalid token): line 1, column 33",
+    "name-n": "not well-formed (invalid token): line 1, column 33"
+   }
+  },
+  {
+   "id": "endtag-inner-ws",
+   "template": "<!DOCTYPE r [{D}]><r></r {T}>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 22",
+    "decl-space": "not well-formed (invalid token): line 1, column 37",
+    "decl-x": "not well-formed (invalid token): line 1, column 37",
+    "decl-markup": "not well-formed (invalid token): line 1, column 40"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 37",
+    "x": "not well-formed (invalid token): line 1, column 37",
+    "name-n": "not well-formed (invalid token): line 1, column 37"
+   }
+  },
+  {
+   "id": "starttag-xmlns-prefix",
+   "template": "<!DOCTYPE r [{D}]><r xmlns:{T}='u'/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 24",
+    "decl-space": "not well-formed (invalid token): line 1, column 39",
+    "decl-x": "not well-formed (invalid token): line 1, column 39",
+    "decl-markup": "not well-formed (invalid token): line 1, column 42"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 39",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "content-after-cdata",
+   "template": "<!DOCTYPE r [{D}]><r><![CDATA[x]]>{T}</r>",
+   "ref": {
+    "undeclared": "undefined entity: line 1, column 31",
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "content-before-endtag-open",
+   "template": "<!DOCTYPE r [{D}]><r>{T}<a/></r>",
+   "ref": {
+    "undeclared": "undefined entity: line 1, column 18",
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "expansion-in-replacement-text",
+   "template": "<!DOCTYPE r [{D}<!ENTITY e 'x{T}y'>]><r>&e;</r>",
+   "ref": {
+    "undeclared": "undefined entity: line 1, column 37",
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": true
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "expansion-in-replacement-attr",
+   "template": "<!DOCTYPE r [{D}<!ENTITY e '<a b=\"{T}\"/>'>]><r>&e;</r>",
+   "ref": {
+    "undeclared": "undefined entity: line 1, column 44",
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": "not well-formed (invalid token): line 1, column 62"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 64",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "expansion-in-attr-via-entity",
+   "template": "<!DOCTYPE r [{D}<!ENTITY e 'x{T}y'>]><r a='&e;'/>",
+   "ref": {
+    "undeclared": "undefined entity: line 1, column 34",
+    "decl-space": true,
+    "decl-x": true,
+    "decl-markup": "not well-formed (invalid token): line 1, column 52"
+   },
+   "literal": {
+    "space": true,
+    "comment": "not well-formed (invalid token): line 1, column 54",
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "no-doctype-content",
+   "template": "<r>{T}</r>",
+   "ref": {
+    "undeclared": "undefined entity: line 1, column 3",
+    "decl-space": "undefined entity: line 1, column 3",
+    "decl-x": "undefined entity: line 1, column 3",
+    "decl-markup": "undefined entity: line 1, column 3"
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": true,
+    "name-n": true
+   }
+  },
+  {
+   "id": "no-doctype-prolog",
+   "template": "{T}<r/>",
+   "ref": {
+    "undeclared": "not well-formed (invalid token): line 1, column 0",
+    "decl-space": "not well-formed (invalid token): line 1, column 0",
+    "decl-x": "not well-formed (invalid token): line 1, column 0",
+    "decl-markup": "not well-formed (invalid token): line 1, column 0"
+   },
+   "literal": {
+    "space": true,
+    "comment": true,
+    "x": "not well-formed (invalid token): line 1, column 1",
+    "name-n": "not well-formed (invalid token): line 1, column 1"
+   }
+  }
+ ]
+}

@@ -2,6 +2,7 @@
 mod common;
 
 mod ambiguous_sources;
+mod entity_coverage_golden;
 mod entry_point_profiles;
 mod owner_roles;
 mod partial_glossary_discovery;
