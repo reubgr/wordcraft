@@ -1762,6 +1762,49 @@ mod table_tests {
         assert!(t.dtd_use_coverage() == Coverage::Unverified(Reason::Recursive));
     }
 
+    fn content_cov(subset: &str, caps: Caps) -> Coverage {
+        let d = format!("DOCTYPE r [{subset}]");
+        EntityTable::from_internal_subset(d.as_bytes(), caps).verify("t", UseContext::Content, &NsScope::none())
+    }
+
+    fn small() -> Caps {
+        Caps { decls: 100, work: 100_000 }
+    }
+
+    #[test]
+    fn replacement_text_rules_are_each_decided_in_stage_b() {
+        // Each defect is rejected on its own; the matching well-formed text is verified.
+        for (bad, good) in
+            [(r#"<a></b>"#, r#"<a></a>"#), (r#"<a>"#, r#"<a/>"#), (r#"<a b='1' b='2'/>"#, r#"<a b='1' c='2'/>"#), (r#"<a b='<'/>"#, r#"<a b='>'/>"#)]
+        {
+            assert!(content_cov(&format!(r#"<!ENTITY t "{bad}">"#), small()).reason().is_some(), "{bad}");
+            assert!(content_cov(&format!(r#"<!ENTITY t "{good}">"#), small()).is_verified(), "{good}");
+        }
+    }
+
+    #[test]
+    fn declared_literals_must_be_xml_chars() {
+        let bad = format!("<!ENTITY t \"a{}b\">", '\u{1}');
+        let d = format!("DOCTYPE r [{bad}]");
+        let table = EntityTable::from_internal_subset(d.as_bytes(), small());
+        assert!(matches!(table.declaration_coverage(), Coverage::Unverified(_)));
+        assert!(content_cov(&bad, small()).reason().is_some());
+    }
+
+    #[test]
+    fn use_site_rule_withholds_entities_declared_after_unsupported_constructs() {
+        assert!(content_cov(r#"<!ELEMENT r ANY><!ENTITY t "v">"#, small()).reason() == Some(Reason::UnresolvedSubset));
+        assert!(content_cov(r#"<!ENTITY t "v"><!ELEMENT r ANY>"#, small()).is_verified());
+    }
+
+    #[test]
+    fn expansion_size_is_bounded_independently_of_work() {
+        let big = "x".repeat(600_000);
+        let caps = Caps { decls: 100, work: 50_000_000 };
+        assert!(content_cov(&format!(r#"<!ENTITY l0 "{big}"><!ENTITY t "&l0;">"#), caps).is_verified());
+        assert!(content_cov(&format!(r#"<!ENTITY l0 "{big}"><!ENTITY t "&l0;&l0;">"#), caps).reason() == Some(Reason::Budget));
+    }
+
     #[test]
     fn rels_fold_loses_coverage_for_defaults() {
         let rels = |subset: &str| {

@@ -424,15 +424,22 @@ SEEN = set()
 OBSERVED_OUT_OF_SCOPE = []
 
 
-def add(cid, role, spec, kind="matrix", required_override=None, note_expect=None, extra_attr="", note_only=False):
+def expand_text(text, expand):
+    """Expand a repeat template: `expand` = {token, unit, count}; `{i}` in the unit is the index."""
+    if not expand:
+        return text
+    return text.replace(expand["token"], "".join(expand["unit"].replace("{i}", str(i)) for i in range(expand["count"])))
+
+
+def add(cid, role, spec, kind="matrix", required_override=None, note_expect=None, extra_attr="", note_only=False, expand=None):
     assert cid not in SEEN, cid
     SEEN.add(cid)
     attr = (" " + spec.attr if spec.attr else "") + extra_attr
     doc = spec.doctype(role)
     host = host_text(role, doc, attr, spec.content)
     oracle_body = spec.content.replace(spec.junk, "") if spec.junk else spec.content
-    accept = oracle(host_text(role, doc, attr, oracle_body), role == "rels")
-    host_accepts = oracle(host, role == "rels")
+    accept = oracle(expand_text(host_text(role, doc, attr, oracle_body), expand), role == "rels")
+    host_accepts = oracle(expand_text(host, expand), role == "rels")
     full = Spec(spec.decls, oracle_body, spec.attr, spec.ext_id)
     req, reason = required(role, full, accept["accept"], host_len=len(host), accepts=lambda sp: oracle(host_text(role, sp.doctype(role), attr, oracle_body), role == "rels")["accept"])
     if spec.junk and role == "rels" and req == "Pass" and spec.junk != "]]>":
@@ -444,7 +451,7 @@ def add(cid, role, spec, kind="matrix", required_override=None, note_expect=None
     CASES.append({
         "id": cid, "role": role, "host": host_name, "parts": parts, "expat": accept, "host_expat_accept": host_accepts["accept"],
         "required": req, "reason": reason, "kind": kind,
-        **({"ext": True} if spec.ext_id else {}), **({"note_only": True} if note_only else {}),
+        **({"ext": True} if spec.ext_id else {}), **({"note_only": True} if note_only else {}), **({"expand": expand} if expand else {}),
     })
 
 
@@ -533,6 +540,11 @@ def gen_a1():
     }
     for name, decls in decoys.items():
         sweep(f"A1.decoy.{name}", decls, uses=[("content", "&t;", ""), ("attr", "", attr_use("t")), ("other", "&u;", "")])
+    # a quoted literal that is not an ATTLIST default is not a default use (forward `t`, nothing consumes it)
+    for role in ("extra", "rels"):
+        ovr = ("Incomplete", "rels-unsupported-declaration") if role == "rels" else None
+        add(f"A1.decoy.notation-literal-forward.{role}", role, Spec([("other", '<!NOTATION n SYSTEM "&t;">'), ent("t", "safe")], "", ""), kind="control", required_override=ovr)
+        add(f"A1.decoy.external-entity-literal-forward.{role}", role, Spec([("other", '<!ENTITY x SYSTEM "&t;">'), ent("t", "safe")], "", ""), kind="control", required_override=ovr)
     # predefined-name redeclaration
     for label, decls in [("plain", [ent("lt", "x")]), ("charref", [ent("lt", "&#38;#60;")]), ("markup", [ent("lt", "<b/>")]),
                          ("amp-markup", [ent("amp", "<b/>")]), ("gt-markup", [ent("gt", "<b/>")])]:
@@ -582,7 +594,12 @@ def gen_a1():
     for role in ("extra", "rels"):
         add(f"A1.charref-amp.data-expanded.{role}", role, Spec([ent("t", "x"), ent("a", "&amp;t;")], "&a;", ""), kind="control")
         add(f"A1.charref-amp.data-unexpanded.{role}", role, Spec([ent("a", "&amp;t;")], "", ""), kind="control")
-    # past the cap: lots of declarations (cap is the fact budget, so use the dedicated test); placeholder class
+    # declaration cap (Limits::default().facts = 200_000 entity declarations): at the cap and one past it
+    cap = 200_000
+    for role in ("extra",):  # rels has its own, lower declaration-examination limit (pre-existing; not this cell)
+        for label, count, req in (("at-cap", cap - 1, ("Pass", "cap-ok")), ("past-cap", cap, ("Incomplete", "declaration-cap"))):
+            add(f"A1.declkind.cap.{label}.{role}", role, Spec([("raw", "{{N}}"), ent("t", "safe")], "&t;", ""), required_override=req,
+                expand={"token": "{{N}}", "unit": '<!ENTITY e{i} "x">', "count": count})
     sweep("A1.declkind.after-unsupported", [("other", "<!ELEMENT r ANY>"), ent("t", "safe")])
 
 
@@ -714,6 +731,13 @@ def gen_a3():
             decls_amp = [ent("l0", "x")] + [ent(f"l{i}", f"&l{i-1};" * width) for i in range(1, depth + 1)]
             for role in ("extra", "rels"):
                 add(f"A3.amplification.w{width}.d{depth}.content.{role}", role, Spec(decls_amp, f"&l{depth};", ""))
+    # expansion-size budget boundary through fan-out: size = replacement bytes of f (3 per `&w;`) + 1 per
+    # expansion = 4 * count against MAX_EXPANSION = 1 MiB. (The work budget scales with the subset and
+    # cannot be exceeded by one fan-out; its own boundary is the lib test with a 5-unit budget.)
+    for role in ("extra", "rels"):
+        for label, count, req in (("at-size-budget", 262_144, ("Pass", "ok") if role == "rels" else ("Incomplete", "facts-unexamined")), ("past-size-budget", 262_145, ("Incomplete", "budget"))):
+            add(f"A3.fanout.{label}.{role}", role, Spec([ent("w", "y"), ("raw", '<!ENTITY f "{{N}}">')], "&f;", ""), required_override=req,
+                expand={"token": "{{N}}", "unit": "&w;", "count": count})
     for count in (10, 100, 1000):
         wide = [ent("w", "y")] + [ent("f", "&w;" * count)]
         add(f"A3.fanout.{count}.content.extra", "extra", Spec(wide, "&f;", ""))

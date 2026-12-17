@@ -30,11 +30,22 @@ use wordcraft_validate::{Verdict, validate_bytes};
 
 const GOLDEN: &str = include_str!("../entity_coverage/golden.jsonl");
 
-fn zip_parts(parts: &serde_json::Map<String, Value>) -> Vec<u8> {
+/// Expand a repeat template (`{token, unit, count}`; `{i}` in the unit is the index) in a part's text.
+fn expand_text(text: &str, expand: Option<&Value>) -> String {
+    let Some(ex) = expand else { return text.to_string() };
+    let (token, unit, count) = (ex["token"].as_str().unwrap(), ex["unit"].as_str().unwrap(), ex["count"].as_u64().unwrap());
+    let mut body = String::new();
+    for i in 0..count {
+        body.push_str(&unit.replace("{i}", &i.to_string()));
+    }
+    text.replace(token, &body)
+}
+
+fn zip_parts(parts: &serde_json::Map<String, Value>, expand: Option<&Value>) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, text) in parts {
         zip.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
-        zip.write_all(text.as_str().unwrap().as_bytes()).unwrap();
+        zip.write_all(expand_text(text.as_str().unwrap(), expand).as_bytes()).unwrap();
     }
     zip.finish().unwrap().into_inner()
 }
@@ -51,7 +62,7 @@ pub fn run_group(group: &str) {
             continue;
         }
         ran += 1;
-        let report = validate_bytes(&zip_parts(case["parts"].as_object().unwrap()));
+        let report = validate_bytes(&zip_parts(case["parts"].as_object().unwrap(), case.get("expand")));
         let required = case["required"].as_str().unwrap();
         let ok = if let Some(note_required) = case.get("note_required").and_then(Value::as_bool) {
             let noted = report.coverage_notes.iter().any(|n| n.contains("entity") || n.contains("replacement"));
