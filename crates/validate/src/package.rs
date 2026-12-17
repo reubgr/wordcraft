@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Cursor, Read};
 
-use crate::xml::XmlReader;
+use crate::xml::{XmlReader, attribute_tail, is_space as xml_space};
 use quick_xml::events::{BytesDecl, BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, PrefixDeclaration, ResolveResult};
 
@@ -2059,26 +2059,6 @@ fn illegal_binding(prefix: &PrefixDeclaration<'_>, value: &str) -> bool {
     }
 }
 
-/// quick-xml reports malformed attributes but accepts adjacent quoted attributes.
-/// Consume the corresponding XML grammar from the original bytes as well, so
-/// even the ignored attributes of foreign elements count towards inventory loss.
-fn opc_attribute_tail<'a>(raw: &'a [u8], attr: &quick_xml::events::attributes::Attribute<'_>) -> Option<&'a [u8]> {
-    let trim = |bytes: &'a [u8]| bytes.get(bytes.iter().position(|byte| !xml_space(byte)).unwrap_or(bytes.len())..);
-    if !matches!(raw, [b' ' | b'\t' | b'\r' | b'\n', ..]) {
-        return None;
-    }
-    let rest = trim(trim(raw)?.strip_prefix(attr.key.as_ref())?)?.strip_prefix(b"=")?;
-    let (&quote, rest) = trim(rest)?.split_first()?;
-    if !matches!(quote, b'\'' | b'"') {
-        return None;
-    }
-    rest.strip_prefix(attr.value.as_ref())?.strip_prefix(&[quote])
-}
-
-fn xml_space(byte: &u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
-}
-
 /// Ensure raw, unqualified and expanded names are unique and all values are observable.
 fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mut usize) -> bool {
     observation_contract! {
@@ -2094,7 +2074,7 @@ fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mu
     let mut raw = element.attributes_raw();
     for attr in element.attributes().with_checks(false) {
         let Ok(attr) = attr else { return false };
-        let Some(tail) = opc_attribute_tail(raw, &attr) else { return false };
+        let Some(tail) = attribute_tail(raw, &attr) else { return false };
         raw = tail;
         let key = attr.key.into_inner();
         if !valid_qname(key) || attr.value.split(|&byte| byte == b'<').nth(1).is_some() {
@@ -2133,7 +2113,7 @@ fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
     let mut tail = declaration.attributes_raw();
     for attr in declaration.attributes().take(3) {
         let Ok(attr) = attr else { return false };
-        let Some(rest) = opc_attribute_tail(tail, &attr) else { return false };
+        let Some(rest) = attribute_tail(tail, &attr) else { return false };
         tail = rest;
     }
     if !tail.iter().all(xml_space) {

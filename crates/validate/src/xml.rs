@@ -8,6 +8,25 @@ use quick_xml::{
     name::{LocalName, Namespace, NamespaceError, NamespaceResolver, PrefixDeclaration, QName, ResolveResult},
 };
 
+/// Consume one parsed attribute from its original spelling. quick-xml accepts adjacent
+/// quoted attributes; XML requires whitespace before each one.
+pub(crate) fn attribute_tail<'a>(raw: &'a [u8], attr: &Attribute<'_>) -> Option<&'a [u8]> {
+    let trim = |bytes: &'a [u8]| bytes.get(bytes.iter().position(|byte| !is_space(byte)).unwrap_or(bytes.len())..);
+    if !matches!(raw, [b' ' | b'\t' | b'\r' | b'\n', ..]) {
+        return None;
+    }
+    let rest = trim(trim(raw)?.strip_prefix(attr.key.as_ref())?)?.strip_prefix(b"=")?;
+    let (&quote, rest) = trim(rest)?.split_first()?;
+    if !matches!(quote, b'\'' | b'"') {
+        return None;
+    }
+    rest.strip_prefix(attr.value.as_ref())?.strip_prefix(&[quote])
+}
+
+pub(crate) fn is_space(byte: &u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
 /// Bitmask of XML reference kinds present in a raw attribute value.
 ///
 /// Measured semantics (Windows Word):

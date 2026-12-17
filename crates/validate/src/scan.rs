@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::xml::{AttrValue, XmlReader, decode_char_ref};
+use crate::xml::{AttrValue, XmlReader, attribute_tail, decode_char_ref};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, PrefixDeclaration, QName, ResolveResult};
@@ -1802,8 +1802,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     let mut entity_decls = BTreeMap::new();
     let mut entity_status = HashMap::new();
     let mut entity_work = acc.limits.events;
-    // A relationships part's entity-wrapped content is examined by the relationship walk, which reads the
-    // expansion (`package::load_rels`); the markup it delivers is not unexamined here.
+    // A relationships part's entity-wrapped content is examined by the relationship walk
+    // (`package::load_rels`) only if its replacement markup passed the expansion's XML checks.
     let rels_content_modelled = part.to_ascii_lowercase().ends_with(".rels") && expand_content_entities(text).is_some();
     let mut entity_refs = EntityRefNotes {
         unresolved_subset: false,
@@ -2014,7 +2014,12 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 }
                 doctype_seen = true;
-                let (declared, decl_texts) = parse_doctype_entities(e.as_ref(), acc.limits.facts);
+                let (declared, decl_texts, raw_percent) = parse_doctype_entities(e.as_ref(), acc.limits.facts);
+                if raw_percent {
+                    acc.note(format!("{part} declares an entity replacement containing a raw `%`; replacement coverage could not be verified"));
+                    acc.set_incomplete();
+                    entity_refs.unchecked_replacement = true;
+                }
                 complete_entities = declared.into_complete_set();
                 entity_decls = decl_texts;
                 state.entity_decls.clone_from(&entity_decls);
@@ -2230,8 +2235,7 @@ struct EntityRefNotes {
     /// An unresolvable-subset general entity reference occurred in element content (so its
     /// unexpanded replacement text may deliver elements such as definitions or paragraphs).
     unresolved_subset_content: bool,
-    /// Whether an entity reference whose replacement was not verified as plain text was seen
-    /// (in element content or in an attribute value) and its coverage note emitted.
+    /// Whether a coverage note was emitted for an unchecked replacement in a declaration or reference.
     unchecked_replacement: bool,
     /// An entity reference whose replacement was not verified as plain text occurred in
     /// element content (never set for attribute references, which cannot deliver elements).
@@ -5486,12 +5490,12 @@ fn find_decl_end(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 /// Extract declared general entities and their replacement text from a part's DOCTYPE internal subset.
-/// Returns an incomplete `Observed` when an external subset, parameter entity,
-/// external general entity, or declaration budget prevents full resolution.
-pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSet<String>>, BTreeMap<String, String>) {
+/// Returns the verified declaration set, retained replacement texts, and whether a declaration
+/// contained a raw percent. Unsupported subsets and declaration budgets leave the set incomplete.
+pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSet<String>>, BTreeMap<String, String>, bool) {
     observation_contract! {
         rules: "-";
-        collections: "access.invalidate*2,parser.parse_doctype_entities*1,type.BTreeMap*5,type.HashSet*5,type.Observed*6";
+        collections: "access.invalidate*2,field.bytes*1,parser.parse_doctype_entities*1,type.BTreeMap*5,type.HashSet*5,type.Observed*6";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -5517,24 +5521,27 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
         i += 1;
     }
     let header = open_bracket.and_then(|idx| text.get(..idx)).unwrap_or(text.as_ref());
-    if quote.is_some() || has_unquoted_keyword(header, "SYSTEM") || has_unquoted_keyword(header, "PUBLIC") {
+    let external = quote.is_some() || has_unquoted_keyword(header, "SYSTEM") || has_unquoted_keyword(header, "PUBLIC");
+    if external && open_bracket.is_none() {
         let mut obs = Observed::complete(HashSet::new());
         obs.invalidate("external DOCTYPE subset");
-        return (obs, BTreeMap::new());
+        return (obs, BTreeMap::new(), false);
     }
     let Some(open) = open_bracket else {
-        return (Observed::complete(HashSet::new()), BTreeMap::new());
+        return (Observed::complete(HashSet::new()), BTreeMap::new(), false);
     };
     let Some(close) = text.rfind(']').filter(|&c| c > open) else {
         let mut obs = Observed::complete(HashSet::new());
         obs.invalidate("unterminated DOCTYPE internal subset");
-        return (obs, BTreeMap::new());
+        return (obs, BTreeMap::new(), false);
     };
     let subset = text.get(open + 1..close).unwrap_or_default();
     let sb = subset.as_bytes();
     let mut set = HashSet::new();
     let mut decl_texts = BTreeMap::new();
-    let mut unresolved = false;
+    let mut unresolved = external;
+    let mut raw_percent = false;
+    let has_raw_percent = |replacement: &str| replacement.bytes().any(|byte| byte == b'%');
     let mut pos = 0;
     while let Some(&b) = sb.get(pos) {
         if b.is_ascii_whitespace() {
@@ -5557,44 +5564,56 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
             pos += 2 + rel_end + 2;
             continue;
         }
-        if b == b'%' {
-            unresolved = true;
-            break;
-        }
         if sb.get(pos..pos + 2) == Some(b"<!") {
             let Some(decl_end) = find_decl_end(sb, pos + 2) else {
                 unresolved = true;
                 break;
             };
             let decl = subset.get(pos + 2..decl_end).unwrap_or_default();
-            if let Some(rest) = decl.strip_prefix("ENTITY")
-                && rest.starts_with(|c: char| c.is_ascii_whitespace())
-            {
-                let Some((name, replacement)) = internal_general_entity(rest) else {
-                    unresolved = true;
-                    break;
-                };
-                if set.len() >= cap {
-                    unresolved = true;
-                    break;
+            let entity = decl.strip_prefix("ENTITY").filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()));
+            if let Some((name, replacement)) = entity.and_then(internal_general_entity) {
+                // XML 1.0 EntityValue forbids raw `%` in the internal subset, even for an
+                // unused declaration. Intentionally withhold coverage where these used to Pass.
+                // `&#37;` has no raw `%` and remains legal.
+                let invalid_value = has_raw_percent(replacement);
+                raw_percent |= invalid_value;
+                unresolved |= invalid_value || set.len() >= cap;
+                if !unresolved {
+                    set.insert(name.to_string());
+                    decl_texts.entry(name.to_string()).or_insert_with(|| replacement.to_string());
                 }
-                set.insert(name.to_string());
-                decl_texts.entry(name.to_string()).or_insert_with(|| replacement.to_string());
             } else {
                 // Any declaration other than <!ENTITY> makes the subset unresolvable
                 // (ATTLIST defaults, parameter entities, etc. are not modelled).
                 unresolved = true;
-                break;
+                if let Some(parameter) = entity.and_then(|rest| rest.trim_start_matches(xml_space).strip_prefix('%')) {
+                    raw_percent |= internal_general_entity(parameter).is_some_and(|(_, replacement)| has_raw_percent(replacement));
+                }
             }
             pos = decl_end + 1;
+            continue;
+        }
+        // Skip a parameter reference without resolving it. As with unsupported declarations and
+        // the cap above, retain only the proven prefix, but still check later literal declarations.
+        if let Some(tail) = subset.get(pos..).and_then(|tail| tail.strip_prefix('%'))
+            && let Some(end) = tail.find(|c: char| xml_space(c) || matches!(c, '<' | '%' | ';'))
+            && tail.as_bytes().get(end) == Some(&b';')
+            && craft_xml::is_name(&tail[..end])
+        {
+            unresolved = true;
+            pos += end + 2;
             continue;
         }
         unresolved = true;
         break;
     }
-    let declared =
-        if unresolved { Observed::with_status(set, Completeness::Incomplete("unresolvable DOCTYPE subset")) } else { Observed::complete(set) };
-    (declared, decl_texts)
+    let declared = if unresolved {
+        let reason = if external { "external DOCTYPE subset" } else { "unresolvable DOCTYPE subset" };
+        Observed::with_status(set, Completeness::Incomplete(reason))
+    } else {
+        Observed::complete(set)
+    };
+    (declared, decl_texts, raw_percent)
 }
 
 /// Expand the internal general entities a part references in element CONTENT, so a part whose declarations are
@@ -5602,7 +5621,7 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
 /// (used for legacy `.rels` loading and `scan_part`'s `rels_content_modelled` check).
 /// `None` (the part is left as it is) when anything lies outside what this models: an external or parameter
 /// entity, a declaration other than `<!ENTITY>`, a reference inside a tag, an undeclared entity, a replacement
-/// text with a character reference, forbidden `]]>` in replacement CharData, unbalanced element markup inside
+/// text with a character reference, forbidden `]]>` in replacement CharData, malformed or unbalanced markup inside
 /// an entity, recursion, or an expansion past the bound.
 pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
     observation_contract! {
@@ -5620,7 +5639,7 @@ pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
         let at = usize::try_from(reader.buffer_position()).ok()?;
         match reader.read_event_into(&mut buf).ok()? {
             Event::DocType(e) => {
-                let (declared, entities) = parse_doctype_entities(e.as_ref(), 4096);
+                let (declared, entities, _) = parse_doctype_entities(e.as_ref(), 4096);
                 if !declared.is_complete() {
                     return None;
                 }
@@ -5645,27 +5664,63 @@ enum EntityTag<'a> {
     Empty,
 }
 
-/// Classify a tag inside an internal general entity's replacement text (`depth > 0`) for
-/// XML 1.0 §4.3.2 balanced-element enforcement, rejecting markup declarations (`<!...`).
+/// Require XML 1.0 tag and attribute syntax before using the tag for the replacement's
+/// balanced-element check (§4.3.2). This check is independent of the OPC inventory.
 fn classify_entity_tag(tag: &str) -> Option<EntityTag<'_>> {
-    if tag.starts_with("<!") {
-        return None;
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "one tag in a work-bounded entity replacement";
+        loss: "malformed tags, duplicate attributes, or unmodelled attribute references";
+        fallback: "withhold expansion coverage";
+        package_loss: "independent";
     }
+
+    let inner = tag.strip_prefix('<')?.strip_suffix('>')?;
     if let Some(close_rest) = tag.strip_prefix("</") {
         let close_name = close_rest.strip_suffix('>')?.trim_end_matches([' ', '\t', '\r', '\n']);
-        return Some(EntityTag::Close(close_name));
+        return craft_xml::is_name(close_name).then_some(EntityTag::Close(close_name));
     }
-    if tag.ends_with("/>") {
-        return Some(EntityTag::Empty);
+    let content = inner.strip_suffix('/').unwrap_or(inner);
+    let name = content.split(xml_space).next()?;
+    if !craft_xml::is_name(name) {
+        return None;
     }
-    let inner = tag.get(1..tag.len().saturating_sub(1))?;
-    let name = inner.split([' ', '\t', '\r', '\n', '/']).next()?;
-    (!name.is_empty()).then_some(EntityTag::Open(name))
+    let element = BytesStart::from_content(content, name.len());
+    let mut raw = element.attributes_raw();
+    let mut names = HashSet::new();
+    for attr in element.attributes().with_checks(false) {
+        let attr = attr.ok()?;
+        raw = attribute_tail(raw, &attr)?;
+        let key = attr.key.into_inner();
+        if !std::str::from_utf8(key).is_ok_and(craft_xml::is_name)
+            || !names.insert(key)
+            || !crate::xml::attr_value(&attr).is_some_and(|value| value.is_operative())
+        {
+            return None;
+        }
+    }
+    if !raw.iter().all(crate::xml::is_space) {
+        return None;
+    }
+    Some(if content == inner { EntityTag::Open(name) } else { EntityTag::Empty })
+}
+
+/// Measure a processing instruction after its opening delimiter, checking its target in replacements.
+fn processing_instruction_span(body: &str, in_replacement: bool) -> Option<usize> {
+    let end = body.find("?>")?;
+    if in_replacement {
+        let target = body.get(..end)?.split(xml_space).next()?;
+        if target.eq_ignore_ascii_case("xml") || !craft_xml::is_name(target) {
+            return None;
+        }
+    }
+    Some(end + 4)
 }
 
 /// Append `src` with its entity references in content replaced by their replacement text (see
 /// [`expand_content_entities`]); `None` when it cannot be done within the bounds or when an
-/// entity replacement text contains unbalanced element markup.
+/// entity replacement text contains malformed or unbalanced markup.
 /// `work_done` is incremented by the total bytes walked (source + intermediate expansions),
 /// and must not exceed `work_limit`.
 fn expand_into(
@@ -5694,13 +5749,20 @@ fn expand_into(
     while at < src.len() {
         let rest = src.get(at..)?;
         let span = if let Some(body) = rest.strip_prefix("<!--") {
-            body.find("-->")? + 7
+            if depth > 0 {
+                // The first `--` must be the start of the closing delimiter.
+                let end = body.find("--")?;
+                body.get(end..)?.starts_with("-->").then_some(end + 7)?
+            } else {
+                body.find("-->")? + 7
+            }
         } else if let Some(body) = rest.strip_prefix("<![CDATA[") {
             body.find("]]>")? + 12
         } else if let Some(body) = rest.strip_prefix("<?") {
-            body.find("?>")? + 4
+            processing_instruction_span(body, depth > 0)?
         } else if rest.starts_with('<') {
-            // A tag: a reference in an attribute value is not modelled.
+            // Find the tag boundary. For source tags, keep the existing check for unexpanded
+            // attribute references. Replacement tags get the full lexical check below.
             let mut quote = None;
             let mut length = None;
             for (index, byte) in rest.bytes().enumerate().skip(1) {
@@ -5711,7 +5773,7 @@ fn expand_into(
                     }
                     (None, b'"' | b'\'') => quote = Some(byte),
                     (Some(q), _) if q == byte => quote = None,
-                    (Some(_), b'&') => {
+                    (Some(_), b'&') if depth == 0 => {
                         let name = rest.get(index + 1..)?.split(';').next()?;
                         if !predefined(name) {
                             return None;
@@ -5734,7 +5796,7 @@ fn expand_into(
             let name = rest.get(1..semi)?;
             if !predefined(name) {
                 let value = entities.get(name)?;
-                if value.contains('%') || value.contains("&#") {
+                if value.contains("&#") {
                     return None;
                 }
                 // Charge work for the source reference and the replacement text.
@@ -5822,7 +5884,7 @@ enum EntityValueStatus {
     ContentOnly,
     AttributeOnly,
     Unchecked,
-    Recursive,
+    Recursive(bool), // whether recursion left replacement text other than bare aliases unchecked
 }
 
 struct EntityTextScan {
@@ -5894,6 +5956,7 @@ fn check_entity_value(
     };
     let mut stack: Vec<(&str, usize)> = vec![(start_key.as_str(), 0)];
     let mut visit_state: HashMap<&str, bool> = HashMap::from([(start_key.as_str(), true)]);
+    let mut unchecked_replacement = false;
     while let Some((cur, offset)) = stack.last_mut() {
         let Some(val) = decl_texts.get(*cur) else {
             visit_state.insert(*cur, false);
@@ -5905,15 +5968,15 @@ fn check_entity_value(
         }
         *work_remaining -= 1;
         if let Some((next, next_offset)) = next_named_entity_ref(val, *offset) {
+            // A chain of bare entity aliases has no other replacement text to verify. Preserve
+            // its recursion diagnostic without losing coverage for a nonexistent payload.
+            unchecked_replacement |= val.len() != next.len() + 2;
             *offset = next_offset;
             match visit_state.get(next).copied() {
-                Some(true) => return EntityValueStatus::Recursive,
+                Some(true) => return EntityValueStatus::Recursive(unchecked_replacement),
                 Some(false) => {}
                 None => {
-                    if let Some(cached) = entity_status.get(next) {
-                        if *cached == EntityValueStatus::Recursive {
-                            return EntityValueStatus::Recursive;
-                        }
+                    if entity_status.contains_key(next) {
                         visit_state.insert(next, false);
                     } else if let Some((next_key, _)) = decl_texts.get_key_value(next) {
                         visit_state.insert(next_key.as_str(), true);
@@ -5983,7 +6046,13 @@ fn scan_general_ref(
             (_, EntityValueStatus::Plain)
             | (EntityRef::Content(_), EntityValueStatus::ContentOnly)
             | (EntityRef::Attribute(_), EntityValueStatus::AttributeOnly) => GeneralRefOutcome::Ok,
-            (_, EntityValueStatus::Recursive) => GeneralRefOutcome::Malformed(format!("recursive entity reference `&{name};`")),
+            (_, EntityValueStatus::Recursive(unchecked_replacement)) => {
+                if unchecked_replacement {
+                    acc.note(format!("{part} uses a recursive entity reference whose replacement text could not be verified"));
+                    acc.set_incomplete();
+                }
+                GeneralRefOutcome::Malformed(format!("recursive entity reference `&{name};`"))
+            }
             _ => GeneralRefOutcome::UncheckedReplacement,
         };
     }
@@ -6969,7 +7038,7 @@ impl AuxEntities {
             package_loss: "independent";
         }
 
-        let (_declared, decl_texts) = parse_doctype_entities(raw, cap);
+        let (_declared, decl_texts, _) = parse_doctype_entities(raw, cap);
         self.status.clear();
         self.status.reserve(decl_texts.len());
         for (name, val) in &decl_texts {
@@ -7339,8 +7408,8 @@ mod tests {
             ("&#0;", false),
             ("&#x+3E;", false),
             ("&gt", false),
-            // Preserve the pre-classifier treatment of literal percent in entity values.
-            ("%other;", true),
+            ("%other;", false),
+            ("100&#37;", true),
         ];
         let mut mismatches = Vec::new();
         for (value, text_only) in cases {

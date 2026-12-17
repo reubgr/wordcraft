@@ -4844,12 +4844,35 @@ mod budget_tests {
 
     #[test]
     fn entity_replacement_char_data_in_footnotes_relationships() {
+        assert_footnotes_entity_verdicts(&[
+            ("]]>", Verdict::Incomplete),
+            ("]]>&gt;", Verdict::Incomplete),
+            ("]]&#62;", Verdict::Incomplete),
+            ("]]&gt;", Verdict::Pass),
+        ]);
+    }
+
+    #[test]
+    fn entity_replacement_markup_in_footnotes_relationships() {
+        assert_footnotes_entity_verdicts(&[
+            ("<!--a--b-->", Verdict::Incomplete),
+            ("<x a=']]>' a=''/>", Verdict::Incomplete),
+            ("<x a='1'b='2'/>", Verdict::Incomplete),
+            ("<x a='<'/>", Verdict::Incomplete),
+            ("<!--]]>-->", Verdict::Pass),
+            ("<x a=']]>'/>", Verdict::Pass),
+            ("<![CDATA[]]>", Verdict::Pass),
+            ("<?p ]]>?>", Verdict::Pass),
+            // A nested OPC declaration leaves the inventory incomplete, even with well-formed XML.
+            ("<x><Relationship Id='rId9' Type='urn:example:rel' Target='unused.xml'/></x>", Verdict::Pass),
+        ]);
+    }
+
+    fn assert_footnotes_entity_verdicts(cases: &[(&str, Verdict)]) {
         let ns_rel = "http://schemas.openxmlformats.org/package/2006/relationships";
         let path = "word/_rels/footnotes.xml.rels";
         let mut mismatches = Vec::new();
-        for (value, expected) in
-            [("]]>", Verdict::Incomplete), ("]]>&gt;", Verdict::Incomplete), ("]]&#62;", Verdict::Incomplete), ("]]&gt;", Verdict::Pass)]
-        {
+        for &(value, expected) in cases {
             let bytes = tiny_zip(&[
                 ("[Content_Types].xml", content_types_with_override("word/footnotes.xml", package::FOOTNOTES_CONTENT_TYPE)),
                 ("_rels/.rels", package_rels()),
@@ -4871,24 +4894,86 @@ mod budget_tests {
     }
 
     fn extra_xml_entity_report(value: &str, root: &str) -> Report {
+        extra_xml_doctype_report(&format!(r#"<!ENTITY t "{value}">"#), root)
+    }
+
+    fn extra_xml_doctype_report(subset: &str, root: &str) -> Report {
         validate_bytes(&tiny_zip(&[
             ("[Content_Types].xml", content_types()),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", document()),
             ("word/_rels/document.xml.rels", doc_rels()),
-            ("extra.xml", format!(r#"<!DOCTYPE r [<!ENTITY t "{value}">]>{root}"#).into_bytes()),
+            ("extra.xml", format!("<!DOCTYPE r [{subset}]>{root}").into_bytes()),
         ]))
     }
 
     #[test]
-    fn entity_replacement_raw_percent_preserves_coverage() {
+    fn entity_replacement_raw_percent_withholds_coverage_even_when_unused() {
+        let mut mismatches = Vec::new();
         for value in ["100%", "%p;"] {
             for root in ["<r>&t;</r>", r#"<r a="&t;"/>"#, "<r/>"] {
                 let report = extra_xml_entity_report(value, root);
-                assert_eq!(report.verdict, Verdict::Pass, "{value:?}, {root}: {report:?}");
-                assert!(report.coverage_notes.is_empty(), "{report:?}");
+                if report.verdict != Verdict::Incomplete || !report.coverage_notes.iter().any(|note| note.contains("raw `%`")) {
+                    mismatches.push((value, root, report));
+                }
             }
         }
+        let decoded = extra_xml_entity_report("100&#37;", "<r>&t;</r>");
+        assert_eq!(decoded.verdict, Verdict::Pass, "{decoded:?}");
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+
+        for subset in [
+            r#"<!ENTITY % t "100%">"#,
+            r#"<!ELEMENT r EMPTY><!ENTITY t "100%">"#,
+            r#"<!ENTITY % p ""><!ENTITY t "100%">%p;"#,
+            r#"<!ENTITY % p "">%p;<!ENTITY t "100%">"#,
+        ] {
+            let report = extra_xml_doctype_report(subset, "<r/>");
+            assert_eq!(report.verdict, Verdict::Incomplete, "{subset}: {report:?}");
+            assert!(report.coverage_notes.iter().any(|note| note.contains("raw `%`")), "{subset}: {report:?}");
+        }
+    }
+
+    #[test]
+    fn entity_replacement_raw_percent_cannot_gain_coverage_from_references() {
+        let mut mismatches = Vec::new();
+        for (subset, body) in [
+            (r#"<!ENTITY t "100%&#65;">"#, "&t;"),
+            (r#"<!ENTITY t "&#65;100%">"#, "&t;"),
+            (r#"<!ENTITY t "%p;&gt;">"#, "&t;"),
+            (r#"<!ENTITY a "&#65;"><!ENTITY t "100%">"#, "&t;&a;"),
+        ] {
+            let report = extra_xml_doctype_report(subset, &format!("<r>{body}</r>"));
+            if report.verdict != Verdict::Incomplete {
+                mismatches.push((subset, body, report));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+    }
+
+    #[test]
+    fn entity_replacement_recursion_keeps_diagnostic_and_withholds_coverage() {
+        let mut mismatches = Vec::new();
+        for (value, other_decl, expected) in [
+            ("]]>&t;", "", Verdict::Incomplete),
+            ("]]>&#62;&t;", "", Verdict::Incomplete),
+            ("]]&#62;&t;", "", Verdict::Incomplete),
+            ("&#93;]&#x3E;&t;", "", Verdict::Incomplete),
+            ("&u;", r#"<!ENTITY u "]]>&t;">"#, Verdict::Incomplete),
+            ("&t;", "", Verdict::Pass),
+            ("&u;", r#"<!ENTITY u "&t;">"#, Verdict::Pass),
+        ] {
+            for prefix in ["", "&a;"] {
+                let subset = format!(r#"<!ENTITY a "&#65;"><!ENTITY t "{value}">{other_decl}"#);
+                let report = extra_xml_doctype_report(&subset, &format!("<r>{prefix}&t;</r>"));
+                assert!(report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.message.contains("recursive entity reference")), "{report:?}");
+                let withheld = report.coverage_notes.iter().any(|note| note.contains("recursive entity reference"));
+                if report.verdict != expected || withheld != (expected == Verdict::Incomplete) {
+                    mismatches.push((value, other_decl, prefix, report));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
     }
 
     #[test]
