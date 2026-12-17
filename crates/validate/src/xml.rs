@@ -157,7 +157,7 @@ pub(crate) fn attr_value_legacy(attr: &Attribute<'_>) -> Option<String> {
 /// Decode the body of an XML 1.0 numeric character reference (`&#...;` with `&#` stripped),
 /// enforcing XML 1.0 §2.2 `Char` and §4.1 rules (rejecting `U+0000`, `U+0001..=U+0008`, `U+000B`,
 /// `U+000C`, `U+000E..=U+001F`, surrogates, `U+FFFE`, and `U+FFFF`).
-fn decode_char_ref(num: &str) -> Option<char> {
+pub(crate) fn decode_char_ref(num: &str) -> Option<char> {
     let (digits, radix) = match num.strip_prefix('x') {
         Some(hex) => (hex, 16),
         None => (num, 10),

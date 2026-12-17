@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::xml::{AttrValue, XmlReader};
+use crate::xml::{AttrValue, XmlReader, decode_char_ref};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, PrefixDeclaration, QName, ResolveResult};
@@ -730,20 +730,6 @@ enum McMatch {
     Uncertain,
 }
 
-/// Decode an XML 1.0 numeric character reference body (`&#...;` with `&#` stripped) for bounded
-/// `NS_MC` binding classification.
-fn decode_mc_char_ref(num: &str) -> Option<char> {
-    let (digits, radix) = match num.strip_prefix('x') {
-        Some(hex) => (hex, 16),
-        None => (num, 10),
-    };
-    if digits.starts_with(['+', '-']) {
-        return None;
-    }
-    let code = u32::from_str_radix(digits, radix).ok()?;
-    char::from_u32(code).filter(|&ch| craft_xml::is_xml_char(ch))
-}
-
 /// Maximum entity-nesting depth for bounded namespace-URI matching.
 const URI_MATCH_MAX_DEPTH: usize = 8;
 /// Maximum raw input bytes inspected across all recursion levels during one bounded URI match.
@@ -1021,7 +1007,7 @@ fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, 
                     return McMatch::Uncertain;
                 };
                 if let Some(num) = pat.strip_prefix('#') {
-                    let Some(ch) = decode_mc_char_ref(num) else {
+                    let Some(ch) = decode_char_ref(num) else {
                         return McMatch::Uncertain;
                     };
                     if depth > 0 && ch == '&' {
@@ -2220,10 +2206,10 @@ struct EntityRefNotes {
     /// An unresolvable-subset general entity reference occurred in element content (so its
     /// unexpanded replacement text may deliver elements such as definitions or paragraphs).
     unresolved_subset_content: bool,
-    /// Whether an entity reference whose replacement text contains markup or references was seen
+    /// Whether an entity reference whose replacement was not verified as plain text was seen
     /// (in element content or in an attribute value) and its coverage note emitted.
     unchecked_replacement: bool,
-    /// An entity reference whose replacement text contains markup or references occurred in
+    /// An entity reference whose replacement was not verified as plain text occurred in
     /// element content (never set for attribute references, which cannot deliver elements).
     unchecked_replacement_content: bool,
     rels_content_modelled: bool,
@@ -2277,7 +2263,7 @@ fn handle_general_ref_event(
         }
         GeneralRefOutcome::UncheckedReplacement => {
             if !entity_refs.unchecked_replacement {
-                acc.note(format!("{part} uses a named entity reference whose replacement text contains markup or references and was not expanded"));
+                acc.note(format!("{part} uses a named entity reference whose replacement text was not verified as plain text and was not expanded"));
                 acc.set_incomplete();
                 entity_refs.unchecked_replacement = true;
             }
@@ -5809,6 +5795,43 @@ enum EntityValueStatus {
     Recursive,
 }
 
+/// Whether an internal entity's declaration value can deliver only character data in content.
+fn entity_content_text_only_scan(value: &str) -> bool {
+    let mut chars = value.chars();
+    let mut closing_brackets = 0;
+    while let Some(mut ch) = chars.next() {
+        // XML 1.0 §4.5: decode character references, but bypass general entity references.
+        if ch == '&' {
+            let Some((reference, rest)) = chars.as_str().split_once(';') else {
+                return false;
+            };
+            chars = rest.chars();
+            if matches!(reference, "lt" | "gt" | "amp" | "apos" | "quot") {
+                // §2.4: a bypassed predefined reference separates two CharData runs.
+                closing_brackets = 0;
+                continue;
+            }
+            let Some(decoded) = reference.strip_prefix('#').and_then(decode_char_ref) else {
+                return false;
+            };
+            ch = decoded;
+        } else if ch == '%' || !craft_xml::is_xml_char(ch) {
+            // Parameter entity references in declaration values are not modelled.
+            return false;
+        }
+
+        // §2.4: literal and decoded characters share a CharData run. A decoded '<' or '&'
+        // can introduce markup or a new reference, so leave that replacement unchecked.
+        match ch {
+            '<' | '&' => return false,
+            '>' if closing_brackets == 2 => return false,
+            ']' => closing_brackets = (closing_brackets + 1).min(2),
+            _ => closing_brackets = 0,
+        }
+    }
+    true
+}
+
 /// Check an entity's replacement text for direct/indirect recursion and unexpanded markup/references,
 /// memoizing verified acyclic nodes and charging a shared per-part work budget.
 fn check_entity_value(
@@ -5865,7 +5888,10 @@ fn check_entity_value(
             let finished = *cur;
             stack.pop();
             visit_state.insert(finished, false);
-            let status = if val.find(['<', '&']).is_some() { EntityValueStatus::Unchecked } else { EntityValueStatus::Plain };
+            // This cache is also used for attribute references. Keep the coverage barrier for
+            // those unexpanded values even when the replacement is known to be text in content.
+            let status =
+                if val.find('&').is_none() && entity_content_text_only_scan(val) { EntityValueStatus::Plain } else { EntityValueStatus::Unchecked };
             entity_status.insert(finished.to_string(), status);
         }
     }
@@ -5965,7 +5991,7 @@ fn check_attr_general_refs(
                     // `unchecked_replacement_content` false so comment readers keep readable entries.
                     GeneralRefOutcome::UncheckedReplacement if !entity_refs.rels_content_modelled && !entity_refs.unchecked_replacement => {
                         acc.note(format!(
-                            "{part} uses a named entity reference whose replacement text contains markup or references and was not expanded"
+                            "{part} uses a named entity reference whose replacement text was not verified as plain text and was not expanded"
                         ));
                         acc.set_incomplete();
                         entity_refs.unchecked_replacement = true;
@@ -6896,15 +6922,15 @@ impl AuxEntities {
         self.status.clear();
         self.status.reserve(decl_texts.len());
         for (name, val) in &decl_texts {
-            let kind = if val.find(['<', '&']).is_some() { EntityValueStatus::Unchecked } else { EntityValueStatus::Plain };
+            let kind = if entity_content_text_only_scan(val) { EntityValueStatus::Plain } else { EntityValueStatus::Unchecked };
             self.status.insert(name.clone(), kind);
         }
         self.decls = decl_texts;
     }
 
-    /// Whether a general reference in element content is unexamined (markup/nested-reference
-    /// replacement, unmodelled DOCTYPE subset, or undeclared entity) and could deliver watched
-    /// definition elements.
+    /// Whether a general reference in element content is unexamined (replacement not verified as
+    /// text, unmodelled DOCTYPE subset, or undeclared entity), so absence of watched definition
+    /// elements cannot be established.
     fn ref_unexamined(&self, content: &[u8]) -> bool {
         observation_contract! {
             rules: "-";
@@ -7240,6 +7266,48 @@ mod tests {
         let report2 = acc2.finish();
         let f = report2.findings.iter().find(|f| f.rule == "FLD-UNBALANCED").expect("earlier extra end survives");
         assert!(f.message.contains("1 w:fldChar end(s)"), "unexpected count: {f:?}");
+    }
+
+    #[test]
+    fn aux_entity_replacement_classifies_char_data_runs() {
+        let cases = [
+            ("]]&gt;", true),
+            ("&#93;]&gt;>", true),
+            ("&#93;&#93;&gt;", true),
+            ("]]&gt;abc", true),
+            ("]]&gt;>", true),
+            ("&#104;ello", true),
+            ("&lt;&amp;", true),
+            ("]]>&gt;", false),
+            ("]]>", false),
+            ("]]&#62;", false),
+            ("&#93;]&#x3E;", false),
+            ("&#60;p/>", false),
+            ("&#38;other;", false),
+            ("&other;", false),
+            ("&#0;", false),
+            ("&#x+3E;", false),
+            ("&gt", false),
+            ("%other;", false),
+        ];
+        let mut mismatches = Vec::new();
+        for (value, text_only) in cases {
+            let xml = format!(r#"<!DOCTYPE r [<!ENTITY txt "{value}">]><r>&txt;</r>"#);
+            let mut guard = ParseGuard::new(1_000, 64);
+            assert!(parse_comments_extended(&xml, 32, &mut guard).is_some(), "{value:?}");
+            if guard.has_unexamined_entity() == text_only {
+                mismatches.push((value, text_only));
+            }
+        }
+        assert!(mismatches.is_empty(), "(value, expected text-only): {mismatches:?}");
+    }
+
+    #[test]
+    fn main_entity_replacement_with_literal_char_data_terminator_is_unchecked() {
+        let xml = r#"<!DOCTYPE w:document [<!ENTITY txt "]]>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:body></w:document>"#;
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let scan = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        assert!(!scan.syntax_complete);
     }
 
     #[test]
