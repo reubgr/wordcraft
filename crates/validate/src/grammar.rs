@@ -135,6 +135,28 @@ pub(crate) fn prefix_for(ns: Option<&[u8]>) -> Option<&'static str> {
     }
 }
 
+/// Whether a namespace URI is protected from `mc:Ignorable` foreign-subtree
+/// removal: the intrinsic XML 1.0 namespace
+/// (`http://www.w3.org/XML/1998/namespace`, pre-bound by XML Namespaces 1.0 §3
+/// and understood by every XML and OOXML processor) or one of the two OOXML
+/// authorities (`http://schemas.openxmlformats.org/` or
+/// `http://schemas.microsoft.com/office/`).
+///
+/// The two OOXML authorities are a deliberate conservative Office-ecosystem
+/// superset rather than an exact list of namespaces Word supports (Word does
+/// not support every namespace published under them); over-approximating avoids
+/// false stripping of unenumerated Office extension subtrees under root
+/// `mc:Ignorable="w14 w15 c14 c15 ..."` (e.g. `<c:ext><c15:.../></c:ext>`,
+/// `<w14:contentPart>`), and independently protects the markup-compatibility
+/// namespace itself (ECMA-376 Part 3 §§7.2–7.3).
+fn is_word_ecosystem_ns(ns: Option<&[u8]>) -> bool {
+    ns.is_some_and(|uri| {
+        uri == b"http://www.w3.org/XML/1998/namespace"
+            || uri.starts_with(b"http://schemas.openxmlformats.org/")
+            || uri.starts_with(b"http://schemas.microsoft.com/office/")
+    })
+}
+
 /// The prefixed name of an element, when its namespace is a modelled one.
 pub(crate) fn prefixed_name(ns: Option<&[u8]>, local: &str) -> Option<String> {
     prefix_for(ns).map(|p| format!("{p}:{local}"))
@@ -849,6 +871,7 @@ pub(crate) struct ElementEvent<'a> {
     pub suppressed: bool,
     pub numfmt_val: &'a GrammarAttrValue,
     pub mc_process_active: bool,
+    pub mc_ignorable: bool,
 }
 
 /// One open XML element tracked by [`GrammarWalk`].
@@ -933,6 +956,7 @@ pub(crate) struct GrammarWalk {
     unreadable_attr_noted: bool,
     unresolved_attr_noted: bool,
     mce_noted: bool,
+    mce_ignorable_noted: bool,
 }
 
 impl GrammarWalk {
@@ -957,6 +981,7 @@ impl GrammarWalk {
             unreadable_attr_noted: false,
             unresolved_attr_noted: false,
             mce_noted: false,
+            mce_ignorable_noted: false,
         }
     }
 
@@ -1088,7 +1113,7 @@ impl GrammarWalk {
             collections: "field.fallback_noted*1,field.frames*7";
             scope: "streaming grammar evaluation for one XML start/empty event";
             loss: "DTD internal subset (taint forces lower-bound ordinals and ATTLIST suppresses all grammar checks), suppressed mc:AlternateContent subtrees, non-modelled elements in mc:ProcessContent scope, unresolved namespaces, undeliverable w:val values, unresolved-prefix val attributes, or >32 unmodelled child names";
-            fallback: "records distinct isolated informational grammar notes for DTD taint, undeliverable values, unresolved attribute identity, and non-modelled elements in mc:ProcessContent scope, propagates parent lower-bound uncertainty for DTD taint, mc:AlternateContent, non-modelled elements in mc:ProcessContent scope, and unresolved-namespace children, skips non-modelled subtrees in mc:ProcessContent scope, enforces finite limits for explicitly declared cross-namespace child slots while leaving child subtrees out of scope, never calls set_incomplete(), emits Warning only";
+            fallback: "records distinct isolated informational grammar notes for DTD taint, undeliverable values, unresolved attribute identity, non-modelled elements in mc:ProcessContent scope, and removed foreign mc:Ignorable subtrees, propagates parent lower-bound uncertainty for DTD taint, mc:AlternateContent, non-modelled elements in mc:ProcessContent scope, and unresolved-namespace children, skips non-modelled subtrees in mc:ProcessContent scope, removes non-modelled foreign subtrees in mc:Ignorable scope before parent counting/ordinal assignment, enforces finite limits for explicitly declared cross-namespace child slots while leaving child subtrees out of scope, never calls set_incomplete(), emits Warning only";
             package_loss: "independent";
         }
 
@@ -1113,6 +1138,13 @@ impl GrammarWalk {
                 acc.note_grammar(format!(
                     "{part} contains a non-modelled element in mc:ProcessContent scope; grammar checks skipped its subtree and required-child checks on its parent are incomplete"
                 ));
+            }
+            return Entered { segment: String::new(), grammar: None, suppressed: true, mce_process_active };
+        }
+        if ev.mc_ignorable && !understood && !is_word_ecosystem_ns(ev.ns) && !ev.unresolved && !ev.ns_unknown && !mce_process_active {
+            if !self.mce_ignorable_noted {
+                self.mce_ignorable_noted = true;
+                acc.note_grammar(format!("{part} contains a non-modelled element in an mc:Ignorable namespace; grammar checks removed its subtree"));
             }
             return Entered { segment: String::new(), grammar: None, suppressed: true, mce_process_active };
         }

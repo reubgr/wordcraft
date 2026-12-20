@@ -4,12 +4,15 @@
 //! settings and the comment-threading parts.
 
 use std::borrow::Cow;
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::BuildHasher;
+use std::rc::Rc;
 
 use crate::xml::{AttrValue, XmlReader};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, QName, ResolveResult};
+use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, PrefixDeclaration, QName, ResolveResult};
 
 use crate::grammar::{DtdTaint, ElementEvent, GrammarAttrValue, GrammarScope, GrammarWalk};
 use crate::observed::{CompleteSet, Completeness, Observed};
@@ -1090,7 +1093,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarScope, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*12,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*14,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1101,6 +1104,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
     let mut buf = Vec::new();
     let mut state = State { fact_cap: acc.limits.facts, ..State::default() };
     let mut grammar = GrammarWalk::new(scope);
+    let mut ignorable = IgnorableScope::default();
     let mut out = PartScan {
         malformed: None,
         unknown_prefixes: Vec::new(),
@@ -1229,6 +1233,15 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     was_suppressed || grammar.is_attlist_tainted(),
                     (&state.declared, &[], complete_entities.as_ref().map(|_| &entity_decls)),
                 );
+                // AlternateContent suppression can end, but these two conditions persist for the part.
+                ignorable.freeze_bindings_if(!scope.is_active() || grammar.is_attlist_tainted());
+                let mc_ignorable = ignorable.enter_start(
+                    &attrs,
+                    reader.resolver(),
+                    qname_prefix_key(e.name()),
+                    !scope.is_active() || was_suppressed || grammar.is_attlist_tainted(),
+                    (&state.declared, complete_entities.as_ref().map(|_| &entity_decls)),
+                );
                 let ev = ElementEvent {
                     ns: id.ns,
                     local: &id.local,
@@ -1238,6 +1251,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     suppressed: was_suppressed,
                     numfmt_val: &numfmt_val,
                     mc_process_active: mc_process_active(&mc_process),
+                    mc_ignorable,
                 };
                 grammar.open(&ev, part, acc);
                 let frame = Frame {
@@ -1311,6 +1325,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     was_suppressed || grammar.is_attlist_tainted(),
                     (&state.declared, &decls, complete_entities.as_ref().map(|_| &entity_decls)),
                 );
+                ignorable.freeze_bindings_if(!scope.is_active() || grammar.is_attlist_tainted());
+                let mc_ignorable = ignorable.check_empty(
+                    &attrs,
+                    reader.resolver(),
+                    qname_prefix_key(e.name()),
+                    !scope.is_active() || was_suppressed || grammar.is_attlist_tainted(),
+                    (&state.declared, &decls, complete_entities.as_ref().map(|_| &entity_decls)),
+                );
                 let ev = ElementEvent {
                     ns: id.ns,
                     local: &id.local,
@@ -1320,6 +1342,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     suppressed: was_suppressed,
                     numfmt_val: &numfmt_val,
                     mc_process_active: mc_process_active(&mc_process),
+                    mc_ignorable,
                 };
                 grammar.empty(&ev, part, acc);
                 if is_alt {
@@ -1331,6 +1354,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
             }
             Ok(Event::End(_)) => {
                 state.declared.pop();
+                ignorable.pop();
                 grammar.close(part, acc);
                 if let Some(f) = state.frames.pop() {
                     if f.alt {
@@ -1453,8 +1477,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
     out
 }
 
-/// Read one markup-compatibility attribute (`mc:ProcessContent`) for grammar
-/// evaluation, with the same delivery distinctions as [`attr_ns_grammar`].
+/// Read `mc:ProcessContent` for grammar evaluation, with the same delivery
+/// distinctions as [`attr_ns_grammar`].
 fn mc_attr(
     attrs: &[Attribute],
     res: &NamespaceResolver,
@@ -1472,6 +1496,620 @@ fn mc_attr(
     }
 
     if suppressed { GrammarAttrValue::Missing } else { attr_ns_grammar(attrs, res, NS_MC, name, context) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindingState {
+    Bound,
+    Reset,
+    Unresolved,
+}
+
+#[derive(Clone)]
+struct InternedBytes {
+    hash: u64,
+    key: Rc<[u8]>,
+    id: u32,
+}
+
+/// Insert-only within a part. A vacant bucket ends a probe because entries
+/// never disappear. Growing the table moves only hashes, handles and ids.
+struct ByteInterner {
+    hashes: RandomState,
+    buckets: Vec<Option<InternedBytes>>,
+    first_id: u32,
+    len: usize,
+}
+
+impl ByteInterner {
+    fn new(first_id: u32) -> Self {
+        Self { hashes: RandomState::new(), buckets: vec![None; 8], first_id, len: 0 }
+    }
+
+    /// Return the matching bucket or the first vacancy in its probe chain.
+    fn probe(&self, hash: u64, bytes: &[u8]) -> usize {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buckets*2";
+            scope: "one prefix or URI query in the part's insert-only interner";
+            loss: "none";
+            fallback: "compare bytes only on a full hash match and stop at the first vacant bucket";
+            package_loss: "independent";
+        }
+
+        let mask = self.buckets.len() - 1;
+        let mut slot = hash as usize & mask;
+        while let Some(entry) = &self.buckets[slot] {
+            if entry.hash == hash && entry.key.as_ref() == bytes {
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        slot
+    }
+
+    fn grow(&mut self) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buckets*3";
+            scope: "all distinct prefixes or URIs interned so far in this part";
+            loss: "none";
+            fallback: "move each entry to the doubled table using its stored hash, preserving its id";
+            package_loss: "independent";
+        }
+
+        let mut larger = vec![None; self.buckets.len() * 2];
+        let mask = larger.len() - 1;
+        for entry in self.buckets.drain(..).flatten() {
+            let mut slot = entry.hash as usize & mask;
+            while larger[slot].is_some() {
+                slot = (slot + 1) & mask;
+            }
+            larger[slot] = Some(entry);
+        }
+        self.buckets = larger;
+    }
+
+    fn get(&self, bytes: &[u8]) -> Option<u32> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buckets*1";
+            scope: "one prefix query in this part";
+            loss: "none";
+            fallback: "return no id for a vacant bucket without inserting";
+            package_loss: "independent";
+        }
+
+        let slot = self.probe(self.hashes.hash_one(bytes), bytes);
+        self.buckets[slot].as_ref().map(|entry| entry.id)
+    }
+
+    fn get_or_insert(&mut self, bytes: &[u8]) -> u32 {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buckets*3";
+            scope: "one prefix or URI in this part";
+            loss: "none";
+            fallback: "reuse the existing id or assign the next sequential id, carrying the query hash across growth";
+            package_loss: "independent";
+        }
+
+        let hash = self.hashes.hash_one(bytes);
+        let mut slot = self.probe(hash, bytes);
+        if let Some(entry) = &self.buckets[slot] {
+            return entry.id;
+        }
+        if (self.len + 1) * 10 > self.buckets.len() * 7 {
+            self.grow();
+            slot = self.probe(hash, bytes);
+        }
+        let id = self.first_id + self.len as u32;
+        self.buckets[slot] = Some(InternedBytes { hash, key: Rc::from(bytes), id });
+        self.len += 1;
+        id
+    }
+}
+
+struct BindingFrame {
+    depth: usize,
+    previous: Vec<(u32, Option<u64>)>,
+}
+
+/// Declaration records track shadowing. mc:Ignorable activates namespace
+/// names, so all current bindings of the same URI share its activation count.
+struct IgnorableScope {
+    depth: usize,
+    active_total: usize,
+    next_id: u64,
+    // Binding records and interned URIs are append-only for one part.
+    // Index zero is unused in both id spaces.
+    states: Vec<BindingState>,
+    // Retain the owned declaration value and cache its URI id on first use.
+    binding_bytes: Vec<Option<String>>,
+    binding_uri: Vec<Option<u32>>,
+    interner: ByteInterner,
+    uri_counts: Vec<usize>,
+    // Prefix id zero is the default namespace. Undo changes only the slot value.
+    prefixes: ByteInterner,
+    current: Vec<Option<u64>>,
+    bindings_frozen: bool,
+    frames: Vec<(usize, Vec<u32>)>,
+    binding_frames: Vec<BindingFrame>,
+}
+
+impl Default for IgnorableScope {
+    fn default() -> Self {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*2";
+            scope: "initial binding records, prefix slots, lazy URI interner and activation counts for one part";
+            loss: "none";
+            fallback: "reserve binding and URI id zero and initialize prefix id zero as an unbound default namespace";
+            package_loss: "independent";
+        }
+
+        let mut prefixes = ByteInterner::new(0);
+        prefixes.get_or_insert(b"");
+        Self {
+            depth: 0,
+            active_total: 0,
+            next_id: 1,
+            states: vec![BindingState::Unresolved],
+            binding_bytes: vec![None],
+            binding_uri: vec![None],
+            interner: ByteInterner::new(1),
+            uri_counts: vec![0],
+            prefixes,
+            current: vec![None],
+            bindings_frozen: false,
+            frames: Vec::new(),
+            binding_frames: Vec::new(),
+        }
+    }
+}
+
+impl IgnorableScope {
+    fn freeze_bindings_if(&mut self, permanently_suppressed: bool) {
+        self.bindings_frozen |= permanently_suppressed;
+    }
+
+    /// Mirror XmlReader::push in attribute order. Both xmlns and xmlns:
+    /// occupy the zero-length slot, but only repeated raw keys are duplicates.
+    fn apply_bindings(&mut self, attrs: &[Attribute]) -> Vec<(u32, Option<u64>)> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.binding_bytes*2,field.binding_uri*2,field.current*4,field.states*2,type.HashSet*1,type.Vec*2";
+            scope: "declarations in resolver order on one start or empty element, interning prefixes and retaining bound values";
+            loss: "empty values reset the slot and unreadable values or duplicate keys poison it, leaving neither bytes nor a cached URI id";
+            fallback: "defer URI lookup until first use and save the prior binding id once per slot for restoration";
+            package_loss: "independent";
+        }
+
+        let first_id = self.next_id;
+        let mut seen = HashSet::new();
+        let mut previous = Vec::new();
+        for attr in attrs {
+            let slot = match attr.key.as_namespace_binding() {
+                Some(PrefixDeclaration::Default) => String::new(),
+                Some(PrefixDeclaration::Named(p)) => lossy(p),
+                None => continue,
+            };
+            let pid = self.prefixes.get_or_insert(slot.as_bytes());
+            if pid as usize == self.current.len() {
+                self.current.push(None);
+            }
+            if !seen.insert(attr.key.as_ref())
+                && let Some(id) = self.current[pid as usize]
+            {
+                self.states[id as usize] = BindingState::Unresolved;
+                self.binding_bytes[id as usize] = None;
+                self.binding_uri[id as usize] = None;
+                continue;
+            }
+            let (state, bytes) = match crate::xml::attr_value(attr).and_then(AttrValue::into_operative) {
+                Some(value) if value.is_empty() => (BindingState::Reset, None),
+                Some(value) => (BindingState::Bound, Some(value)),
+                None => (BindingState::Unresolved, None),
+            };
+            let id = self.next_id;
+            self.next_id += 1;
+            self.states.push(state);
+            self.binding_bytes.push(bytes);
+            self.binding_uri.push(None);
+            let old = self.current[pid as usize].replace(id);
+            // A record stamped on this element already has an undo entry.
+            if old.is_none_or(|prior| prior < first_id) {
+                previous.push((pid, old));
+            }
+        }
+        previous
+    }
+
+    fn restore_bindings(&mut self, previous: Vec<(u32, Option<u64>)>) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.current*1,type.Vec*1";
+            scope: "slots touched by one start or empty element";
+            loss: "none";
+            fallback: "restore each prefix slot to its inherited binding id or unbound state";
+            package_loss: "independent";
+        }
+
+        for (pid, old) in previous {
+            self.current[pid as usize] = old;
+        }
+    }
+
+    fn enter_bindings(&mut self, attrs: &[Attribute]) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.binding_frames*1";
+            scope: "namespace declarations at the current start depth including temporarily suppressed elements";
+            loss: "none";
+            fallback: "skip frozen bindings and omit the frame when no slots changed";
+            package_loss: "independent";
+        }
+
+        if self.bindings_frozen {
+            return;
+        }
+        let previous = self.apply_bindings(attrs);
+        if !previous.is_empty() {
+            self.binding_frames.push(BindingFrame { depth: self.depth, previous });
+        }
+    }
+
+    fn bound_uri_id(&mut self, key: &str) -> Option<u32> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.binding_bytes*1,field.binding_uri*2,field.current*1,field.states*1,field.uri_counts*2";
+            scope: "first use of a current binding interns its retained URI in the part's insert-only table and caches the id on the record";
+            loss: "reset or unresolved declarations hide inherited bindings and yield no URI id, as do absent bindings";
+            fallback: "return the cached id or look up the bytes, allocating a shared slice and zero count only for a new URI";
+            package_loss: "independent";
+        }
+
+        let pid = self.prefixes.get(key.as_bytes())?;
+        let record = self.current[pid as usize]? as usize;
+        if self.states[record] != BindingState::Bound {
+            return None;
+        }
+        if let Some(uri) = self.binding_uri[record] {
+            return Some(uri);
+        }
+        let bytes = self.binding_bytes[record].as_ref()?.as_bytes();
+        let uri = self.interner.get_or_insert(bytes);
+        if uri as usize == self.uri_counts.len() {
+            self.uri_counts.push(0);
+        }
+        self.binding_uri[record] = Some(uri);
+        Some(uri)
+    }
+
+    fn is_active(&mut self, elem_prefix: Option<&str>) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.uri_counts*1";
+            scope: "activation count for the element's lazily interned URI, including aliases";
+            loss: "missing prefix keys or unusable bindings have no URI to match";
+            fallback: "return false before slot lookup or interning when no URIs are active";
+            package_loss: "independent";
+        }
+
+        self.active_total != 0 && elem_prefix.and_then(|key| self.bound_uri_id(key)).is_some_and(|uri| self.uri_counts[uri as usize] > 0)
+    }
+
+    fn enter_start(
+        &mut self,
+        attrs: &[Attribute],
+        res: &NamespaceResolver,
+        elem_prefix: Option<&str>,
+        suppressed: bool,
+        context: (&[Vec<String>], Option<&BTreeMap<String, String>>),
+    ) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "type.BTreeMap*1,type.Vec*1";
+            scope: "start element declarations, activation and self-membership in that order";
+            loss: "suppressed elements contribute no activations";
+            fallback: "maintain depth throughout and retain bindings during temporary suppression";
+            package_loss: "independent";
+        }
+
+        self.depth += 1;
+        self.enter_bindings(attrs);
+        self.push_from_element(attrs, res, suppressed, context);
+        !suppressed && self.is_active(elem_prefix)
+    }
+
+    fn check_empty(
+        &mut self,
+        attrs: &[Attribute],
+        res: &NamespaceResolver,
+        elem_prefix: Option<&str>,
+        suppressed: bool,
+        context: (&[Vec<String>], &[String], Option<&BTreeMap<String, String>>),
+    ) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.uri_counts*1,type.BTreeMap*1,type.Vec*1";
+            scope: "inherited and local mc:Ignorable URI membership under one empty element's temporary declarations";
+            loss: "suppression, unusable bindings and invalid or unavailable values cannot contribute local URI membership";
+            fallback: "skip declarations when membership is impossible, otherwise restore slots without changing depth or URI activation counts";
+            package_loss: "independent";
+        }
+
+        if suppressed {
+            return false;
+        }
+        if self.active_total == 0 && !attrs.iter().any(|a| a.key.local_name().as_ref() == b"Ignorable") {
+            return false;
+        }
+        let previous = self.apply_bindings(attrs);
+        let element_uri = elem_prefix.and_then(|key| self.bound_uri_id(key));
+        let active = element_uri.is_some_and(|uri| self.uri_counts[uri as usize] > 0);
+        let (declared, extra, entities) = context;
+        let own = element_uri.is_some_and(|uri| {
+            find_mc_ignorable_attr(attrs, res, declared, extra)
+                .and_then(|attr| strict_ignorable_value(attr, entities))
+                .is_some_and(|value| ignorable_prefixes(&value).any(|p| self.bound_uri_id(p) == Some(uri)))
+        });
+        self.restore_bindings(previous);
+        active || own
+    }
+
+    fn push_from_element(
+        &mut self,
+        attrs: &[Attribute],
+        res: &NamespaceResolver,
+        suppressed: bool,
+        context: (&[Vec<String>], Option<&BTreeMap<String, String>>),
+    ) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.frames*1,field.uri_counts*1,type.BTreeMap*1,type.HashSet*1,type.Vec*2";
+            scope: "URI ids activated by a start element's mc:Ignorable attribute through current bindings";
+            loss: "suppressed, ambiguous or unreadable attributes, unavailable entity tables and unusable bindings activate no URI";
+            fallback: "increment once per distinct URI even across alias prefixes and omit empty activation frames";
+            package_loss: "independent";
+        }
+
+        if suppressed {
+            return;
+        }
+        let (declared, entities) = context;
+        let Some(attr) = find_mc_ignorable_attr(attrs, res, declared, &[]) else {
+            return;
+        };
+        let Some(value) = strict_ignorable_value(attr, entities) else {
+            return;
+        };
+        let mut frame = Vec::new();
+        let mut seen_uris = HashSet::new();
+        for prefix in ignorable_prefixes(&value) {
+            if let Some(uri) = self.bound_uri_id(prefix)
+                && seen_uris.insert(uri)
+            {
+                self.uri_counts[uri as usize] += 1;
+                self.active_total += 1;
+                frame.push(uri);
+            }
+        }
+        if !frame.is_empty() {
+            self.frames.push((self.depth, frame));
+        }
+    }
+
+    fn pop(&mut self) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.binding_frames*2,field.frames*2,field.previous*1,field.uri_counts*1";
+            scope: "URI activations and namespace slots opened at the closing depth";
+            loss: "none";
+            fallback: "decrement each URI once before restoring slots and retain all records and interned URIs";
+            package_loss: "independent";
+        }
+
+        if self.frames.last().is_some_and(|(d, _)| *d == self.depth)
+            && let Some((_, ids)) = self.frames.pop()
+        {
+            for uri in ids {
+                self.uri_counts[uri as usize] -= 1;
+                self.active_total -= 1;
+            }
+        }
+        if self.binding_frames.last().is_some_and(|f| f.depth == self.depth)
+            && let Some(frame) = self.binding_frames.pop()
+        {
+            self.restore_bindings(frame.previous);
+        }
+        self.depth = self.depth.saturating_sub(1);
+    }
+}
+
+fn ignorable_prefixes(value: &str) -> impl Iterator<Item = &str> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "distinct prefix tokens in one strictly parsed mc:Ignorable value";
+        loss: "empty tokens, xml and non-NCNames are excluded";
+        fallback: "split only on XML whitespace and yield each eligible prefix once";
+        package_loss: "independent";
+    }
+
+    let mut seen = HashSet::new();
+    value.split([' ', '\t', '\r', '\n']).filter(move |&p| !p.is_empty() && p != "xml" && is_xml_ncname(p) && seen.insert(p))
+}
+
+/// Locate the single `mc:Ignorable` attribute on an element for grammar subtree
+/// removal, returning `None` if absent, duplicated in expanded name, or shadowed
+/// by an unresolved-prefix `*:Ignorable` attribute.
+fn find_mc_ignorable_attr<'a, 'b>(
+    attrs: &'a [Attribute<'b>],
+    res: &NamespaceResolver,
+    declared: &[Vec<String>],
+    extra: &[String],
+) -> Option<&'a Attribute<'b>> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "attribute list of one XML element scanned for mc:Ignorable identity";
+        loss: "duplicate expanded-name mc:Ignorable or unresolved-prefix *:Ignorable";
+        fallback: "returns None conservatively so ambiguous or duplicate mc:Ignorable attributes contribute zero URIs";
+        package_loss: "independent";
+    }
+
+    let mut found: Option<&'a Attribute<'b>> = None;
+    for a in attrs {
+        if a.key.local_name().as_ref() != b"Ignorable" {
+            continue;
+        }
+        match res.resolve_attribute(a.key).0 {
+            ResolveResult::Bound(Namespace(ns)) if ns == NS_MC.as_bytes() => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(a);
+            }
+            ResolveResult::Unknown(p) if nearest_binding(declared, extra, &lossy(&p)) == Binding::Unresolved => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Append `text` to `out` with strict XML 1.0 §2.2 `Char` legality and §3.3.3
+/// attribute-value whitespace normalization (`\r\n`, `\r`, `\n`, `\t` -> `' '`),
+/// rejecting raw `'<'` (and `'&'` when `reject_amp` is `true` for entity
+/// replacement text) and bounding UTF-8 output length to `max_len`.
+fn push_strict_normalized_attr_text_bounded(out: &mut String, text: &str, max_len: usize, reject_amp: bool) -> Option<()> {
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        if ch == '<' || (reject_amp && ch == '&') || !craft_xml::is_xml_char(ch) {
+            return None;
+        }
+        if prev_cr {
+            prev_cr = false;
+            if ch == '\n' {
+                continue;
+            }
+        }
+        let emitted = match ch {
+            '\r' => {
+                prev_cr = true;
+                ' '
+            }
+            '\n' | '\t' => ' ',
+            _ => ch,
+        };
+        if out.len().saturating_add(emitted.len_utf8()) > max_len {
+            return None;
+        }
+        out.push(emitted);
+    }
+    Some(())
+}
+
+/// Strictly expand a raw `mc:Ignorable` attribute value against the resolved
+/// internal DOCTYPE entity subset under XML 1.0 legality (enforcing
+/// `craft_xml::is_xml_char`, lowercase `&#x` without sign, no raw `'<'`,
+/// plain-text declared internal entities only, and [`GRAMMAR_ATTR_MAX_LEN`]).
+fn strict_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, String>) -> Option<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1";
+        scope: "one mc:Ignorable attribute value and the declarations of a resolved internal subset under strict XML 1.0 legality";
+        loss: "XML-1.0-illegal character or raw '<', uppercase &#X, non-plain or undeclared entity reference, or >8192-byte UTF-8 output";
+        fallback: "returns None so the mc:Ignorable attribute contributes zero ignorable URIs";
+        package_loss: "independent";
+    }
+
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        push_strict_normalized_attr_text_bounded(&mut out, rest.get(..at)?, GRAMMAR_ATTR_MAX_LEN, false)?;
+        let after = rest.get(at + 1..)?;
+        let semi = after.find(';')?;
+        let name = after.get(..semi)?;
+        match name {
+            "lt" | "gt" | "amp" | "apos" | "quot" => {
+                if out.len() >= GRAMMAR_ATTR_MAX_LEN {
+                    return None;
+                }
+                out.push(match name {
+                    "lt" => '<',
+                    "gt" => '>',
+                    "amp" => '&',
+                    "apos" => '\'',
+                    _ => '"',
+                });
+            }
+            _ => {
+                if let Some(number) = name.strip_prefix('#') {
+                    let (digits, radix) = match number.strip_prefix('x') {
+                        Some(hex) => (hex, 16),
+                        None => (number, 10),
+                    };
+                    if digits.starts_with(['+', '-']) {
+                        return None;
+                    }
+                    let code = u32::from_str_radix(digits, radix).ok()?;
+                    let ch = char::from_u32(code).filter(|&c| craft_xml::is_xml_char(c))?;
+                    if out.len().saturating_add(ch.len_utf8()) > GRAMMAR_ATTR_MAX_LEN {
+                        return None;
+                    }
+                    out.push(ch);
+                } else {
+                    if !craft_xml::is_name(name) {
+                        return None;
+                    }
+                    let repl = decls.get(name)?;
+                    push_strict_normalized_attr_text_bounded(&mut out, repl, GRAMMAR_ATTR_MAX_LEN, true)?;
+                }
+            }
+        }
+        rest = after.get(semi + 1..)?;
+    }
+    push_strict_normalized_attr_text_bounded(&mut out, rest, GRAMMAR_ATTR_MAX_LEN, false)?;
+    Some(out)
+}
+
+/// Read one `mc:Ignorable` attribute value for grammar subtree removal under
+/// strict XML 1.0 legality when the document's entity table is available
+/// (`entities` is `Some`): uses operative [`crate::xml::attr_value`] bounded to
+/// [`GRAMMAR_ATTR_MAX_LEN`] bytes, or strictly expands plain-text general
+/// entities from the resolved internal DOCTYPE subset. Returns `None`
+/// unconditionally when `entities` is `None` (e.g. external DOCTYPE subset).
+fn strict_ignorable_value(attr: &Attribute, entities: Option<&BTreeMap<String, String>>) -> Option<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1";
+        scope: "one mc:Ignorable attribute value under strict XML 1.0 legality and resolved entity-table availability";
+        loss: "unavailable entity table (external/unresolvable DOCTYPE subset), XML-1.0-illegal syntax/characters, unresolved or non-plain general entity, or >8192-byte UTF-8 output";
+        fallback: "returns None unconditionally when entities is None or the attribute is unreadable/illegal so it contributes zero ignorable URIs";
+        package_loss: "independent";
+    }
+
+    let decls = entities?;
+    let parsed = crate::xml::attr_value(attr)?;
+    if let Some(operative) = parsed.into_operative() {
+        return (operative.len() <= GRAMMAR_ATTR_MAX_LEN).then_some(operative);
+    }
+    strict_expand_ignorable_entities(&attr.value, decls)
+}
+
+/// Return the namespace prefix key for binding lookup: `Some("")` for an
+/// unprefixed element name (default namespace), `Some(pfx)` for a valid UTF-8
+/// prefix before `:`, or `None` if a prefix before `:` is not valid UTF-8.
+fn qname_prefix_key<'a>(name: QName<'a>) -> Option<&'a str> {
+    let raw = name.into_inner();
+    match raw.iter().position(|&b| b == b':') {
+        None => Some(""),
+        Some(colon) => std::str::from_utf8(raw.get(..colon)?).ok(),
+    }
 }
 
 /// Whether one element's `mc:ProcessContent` attribute activates conservative
@@ -6449,6 +7087,110 @@ fn attrs_of<'a>(e: &'a BytesStart<'_>) -> Option<Vec<Attribute<'a>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_interner_preserves_ids_across_growth_and_misses() {
+        let mut table = ByteInterner::new(1);
+        let mut keys = vec!["a".repeat(256 * 1024)];
+        keys.extend((0..1500).map(|i| format!("urn:{i}")));
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(table.get_or_insert(key.as_bytes()), i as u32 + 1);
+        }
+        for (i, key) in keys.iter().enumerate() {
+            let expected = i as u32 + 1;
+            assert_eq!(table.get(key.as_bytes()), Some(expected));
+            assert_eq!(table.get_or_insert(key.as_bytes()), expected);
+        }
+        assert_eq!(table.get(b"absent"), None);
+        assert_eq!(table.get_or_insert(b"next"), keys.len() as u32 + 1);
+        assert_eq!(table.get(b"absent"), None);
+    }
+
+    #[test]
+    fn ignorable_long_inherited_prefix_preserves_report_across_sibling_declarations() {
+        let scan = |prefix: &str| {
+            let declarations = r#"xmlns:x="urn:x" xmlns:y="urn:y" xmlns:z="urn:z""#;
+            let siblings = format!("<w:p {declarations}></w:p><w:p {declarations}/>").repeat(250);
+            let xml = format!(r#"<w:document xmlns:w="{NS_W}" xmlns:{prefix}="urn:u"><w:body>{siblings}</w:body></w:document>"#);
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            scan_part("word/document.xml", &xml, PartRole::Main, GrammarScope::Wml, &mut acc);
+            acc.finish()
+        };
+        let short = scan("a");
+        assert_eq!(short.verdict, crate::Verdict::Pass, "{short:?}");
+        assert_eq!(scan(&"a".repeat(65_536)), short);
+    }
+
+    #[test]
+    fn ignorable_binding_records_share_uri_identity_and_activation_follows_the_uri() {
+        let xml =
+            format!(r#"<root xmlns:mc="{NS_MC}" xmlns:x="urn:x" mc:Ignorable="x"><x:a xmlns:x="urn:y"></x:a><x:b xmlns:x="urn:x"></x:b></root>"#);
+        let mut reader = XmlReader::new(&xml);
+        let mut buf = Vec::new();
+        let mut scope = IgnorableScope::default();
+        let entities = BTreeMap::new();
+        let mut declared = Vec::new();
+        let Event::Start(root) = reader.read_event_into(&mut buf).unwrap() else { panic!() };
+        let attrs = attrs_of(&root).unwrap();
+        declared.push(declarations(&attrs));
+        scope.enter_start(&attrs, reader.resolver(), Some(""), false, (&declared, Some(&entities)));
+        let x = scope.prefixes.get(b"x").unwrap() as usize;
+        let mc = scope.prefixes.get(b"mc").unwrap() as usize;
+        let outer = scope.current[x].unwrap();
+        let outer_uri = scope.bound_uri_id("x").expect("outer x is bound");
+        assert!(scope.current[mc].unwrap() < outer);
+        assert!(scope.is_active(Some("x")));
+
+        let mut last = outer;
+        // Both declarations get fresh records, but only the second shares the active URI.
+        for same_uri in [false, true] {
+            buf.clear();
+            let Event::Start(child) = reader.read_event_into(&mut buf).unwrap() else { panic!() };
+            let attrs = attrs_of(&child).unwrap();
+            declared.push(declarations(&attrs));
+            let active = scope.enter_start(&attrs, reader.resolver(), qname_prefix_key(child.name()), false, (&declared, Some(&entities)));
+            assert_eq!(active, same_uri);
+            let child_id = scope.current[x].unwrap();
+            assert!(child_id > last);
+            last = child_id;
+            let child_uri = scope.bound_uri_id("x").expect("child x is bound");
+            assert_eq!(child_uri == outer_uri, same_uri);
+            assert_eq!(scope.is_active(Some("x")), same_uri);
+            buf.clear();
+            assert!(matches!(reader.read_event_into(&mut buf).unwrap(), Event::End(_)));
+            declared.pop();
+            scope.pop();
+            assert_eq!(scope.current[x], Some(outer));
+            assert!(scope.is_active(Some("x")));
+        }
+        scope.pop();
+        assert!(!scope.is_active(Some("x")));
+    }
+
+    #[test]
+    fn ignorable_empty_suffix_shadows_the_default_only_for_that_element() {
+        let mut reader = XmlReader::new(r#"<root xmlns="urn:x"><unit xmlns:="urn:y"/><unit/></root>"#);
+        let mut buf = Vec::new();
+        let mut scope = IgnorableScope::default();
+        let Event::Start(root) = reader.read_event_into(&mut buf).unwrap() else { panic!() };
+        scope.enter_start(&attrs_of(&root).unwrap(), reader.resolver(), Some(""), false, (&[], None));
+        // No NCName token denotes the default slot. Seed its count to make
+        // stale membership observable through check_empty on both siblings.
+        let default_id = scope.current[0].unwrap();
+        let default_uri = scope.bound_uri_id("").expect("default namespace is bound");
+        scope.uri_counts[default_uri as usize] = 1;
+        scope.active_total = 1;
+        for expected in [b"urn:y", b"urn:x"] {
+            buf.clear();
+            let Event::Empty(unit) = reader.read_event_into(&mut buf).unwrap() else { panic!() };
+            let resolved = resolve_elem(reader.resolver(), unit.name()).ns.unwrap();
+            assert_eq!(resolved, expected);
+            let attrs = attrs_of(&unit).unwrap();
+            let active = scope.check_empty(&attrs, reader.resolver(), qname_prefix_key(unit.name()), false, (&[], &[], None));
+            assert_eq!(active, resolved == b"urn:x");
+            assert_eq!(scope.current[0], Some(default_id));
+        }
+    }
 
     #[test]
     fn paths_conflict_deep_paths_compare_linearly_and_branch_zero_conflicts() {
