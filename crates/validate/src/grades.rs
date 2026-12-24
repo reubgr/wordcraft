@@ -882,6 +882,11 @@ pub(crate) struct Acc {
     /// ordinary coverage accounting until [`Acc::finish`] so grammar can never
     /// consume ordinary note slots or alter the verdict.
     grammar_coverage: Vec<String>,
+    /// Deferred informational grammar coverage notes (such as long unmodelled
+    /// element names), kept in a second isolated queue capped at
+    /// [`Limits::notes`] and delivered in [`Acc::finish`] only into spare slots
+    /// remaining after ordinary notes and base grammar notes.
+    deferred_grammar_coverage: Vec<String>,
     checks: Vec<&'static str>,
     dml_coordinate_checked: bool,
     /// Whether the reachability incomplete-source list summary has already been noted.
@@ -1154,6 +1159,25 @@ impl Acc {
         }
     }
 
+    /// Record a deferred informational grammar coverage note in a second
+    /// isolated queue capped at [`Limits::notes`] at enqueue and delivered in
+    /// [`Acc::finish`] only into spare slots remaining after ordinary notes and
+    /// base grammar notes.
+    pub(crate) fn note_grammar_deferred(&mut self, make_message: impl FnOnce() -> String) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.deferred_grammar_coverage*2";
+            scope: "report accumulator for deferred verdict-invariant grammar notes; no input definition collection";
+            loss: "deferred grammar notes capped at the note budget at enqueue and delivered only into spare coverage slots remaining after ordinary notes and base grammar notes";
+            fallback: "kept separate from ordinary and base-grammar coverage until finish(); never exhausts ordinary or base-grammar note slots, never sets Incomplete, never alters verdict";
+            package_loss: "independent";
+        }
+
+        if self.deferred_grammar_coverage.len() < self.limits.notes {
+            self.deferred_grammar_coverage.push(make_message());
+        }
+    }
+
     /// Record a coverage note. Exhausting the note budget is itself a budget exhaustion: the run is
     /// marked incomplete so it cannot pass silently, and the last slot is replaced with a
     /// deterministic truncation marker so the INCOMPLETE is always explained (H7).
@@ -1215,10 +1239,10 @@ impl Acc {
     pub(crate) fn finish(mut self) -> Report {
         observation_contract! {
             rules: "-";
-            collections: "field.checks*1,field.coverage*3,field.findings*3,field.grammar_coverage*1,field.incomplete*1";
+            collections: "field.checks*1,field.coverage*5,field.deferred_grammar_coverage*1,field.findings*3,field.grammar_coverage*1,field.incomplete*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; optional grammar notes fill only spare coverage slots after verdict accounting; never supplies definition absence";
+            fallback: "preserve emitted evidence and record truncation/Incomplete; optional grammar notes fill spare coverage slots after verdict accounting, then deferred grammar notes fill any spare slots still remaining; never supplies definition absence";
             package_loss: "independent";
         }
 
@@ -1238,6 +1262,10 @@ impl Acc {
         let spare = self.limits.notes.saturating_sub(self.coverage.len());
         if spare > 0 {
             self.coverage.extend(self.grammar_coverage.into_iter().take(spare));
+        }
+        let deferred_spare = self.limits.notes.saturating_sub(self.coverage.len());
+        if deferred_spare > 0 {
+            self.coverage.extend(self.deferred_grammar_coverage.into_iter().take(deferred_spare));
         }
         Report {
             verdict,
