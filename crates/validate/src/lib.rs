@@ -36,6 +36,8 @@ mod glossary_descendant_tests;
 #[cfg(test)]
 mod glossary_tests;
 mod grammar;
+#[cfg(test)]
+mod length_cut_tests;
 mod model;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

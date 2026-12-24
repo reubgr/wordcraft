@@ -1774,6 +1774,87 @@ impl GrammarWalk {
 }
 
 #[cfg(test)]
+mod test_hooks {
+    use super::*;
+
+    impl GrammarWalk {
+        pub(crate) fn top_segment(&self) -> Option<(&str, usize, usize)> {
+            self.frames.last().map(|f| (f.segment.text.as_str(), f.segment.true_len, f.segment.text.capacity()))
+        }
+
+        pub(crate) fn top_ordinal_map(&self) -> Option<&HashMap<String, Option<u32>>> {
+            self.frames.last().map(|f| &f.child_counts)
+        }
+
+        pub(crate) fn top_unmodelled_path_names(&self) -> Option<usize> {
+            self.frames.last().map(|f| f.unmodelled_path_names)
+        }
+
+        pub(crate) fn top_budget_counts(&self) -> Option<&[(String, u32)]> {
+            self.frames.last().and_then(|f| f.grammar.as_ref()).map(|g| g.counts.as_slice())
+        }
+
+        pub(crate) fn top_budget_total(&self) -> Option<u32> {
+            self.frames.last().and_then(|f| f.grammar.as_ref()).map(|g| g.total)
+        }
+
+        pub(crate) fn top_budget_unknown(&self) -> Option<u32> {
+            self.frames.last().and_then(|f| f.grammar.as_ref()).map(|g| g.unknown)
+        }
+
+        pub(crate) fn top_budget_capped(&self) -> Option<bool> {
+            self.frames.last().and_then(|f| f.grammar.as_ref()).map(|g| g.capped)
+        }
+
+        pub(crate) fn top_child_set_incomplete(&self) -> Option<bool> {
+            self.frames.last().and_then(|f| f.grammar.as_ref()).map(|g| g.child_set_incomplete)
+        }
+
+        pub(crate) fn top_uncertain_state(&self) -> Option<(bool, usize, usize)> {
+            self.frames.last().map(|f| (f.all_ordinals_lower_bound, f.uncertain_locals.len(), f.uncertain_locals.capacity()))
+        }
+
+        pub(crate) fn long_noted(&self) -> bool {
+            self.long_noted
+        }
+
+        pub(crate) fn set_top_ordinal_for_test(&mut self, key: String, val: Option<u32>) {
+            if let Some(frame) = self.frames.last_mut() {
+                frame.child_counts.insert(key, val);
+            }
+        }
+
+        pub(crate) fn build_untracked_segment_for_test(ns: Option<&[u8]>, local: &str, ns_unknown: bool, has_parent: bool) -> (String, usize, usize) {
+            let prefix = prefix_for(ns);
+            let (kind, display_len) = if ns_unknown {
+                (DisplayKind::Unknown, 3usize.saturating_add(local.len()))
+            } else if let Some(p) = prefix {
+                (DisplayKind::Recognised(p), p.len().saturating_add(1).saturating_add(local.len()))
+            } else if let Some(uri) = ns {
+                (DisplayKind::Clark(uri), uri.len().saturating_add(2).saturating_add(local.len()))
+            } else {
+                (DisplayKind::Bare, local.len())
+            };
+            let seg = build_untracked_segment(kind, local, display_len, has_parent);
+            let cap = seg.text.capacity();
+            (seg.text, seg.true_len, cap)
+        }
+
+        pub(crate) fn render_segments_for_test(segments: &[(&str, usize)], max_len: usize) -> String {
+            render_segments(segments.iter().map(|&(text, true_len)| PathSeg { text, true_len }), max_len)
+        }
+
+        pub(crate) fn format_ordinal_for_test(display: &str, ordinal: Option<u32>, lower_bound: bool) -> String {
+            match (ordinal, lower_bound) {
+                (Some(n), false) => format!("{display}[{n}]"),
+                (Some(n), true) => format!("{display}[>={n}]"),
+                (None, _) => format!("{display}[?]"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

@@ -1277,6 +1277,17 @@ impl Acc {
 }
 
 #[cfg(test)]
+mod test_hooks {
+    use super::Acc;
+
+    impl Acc {
+        pub(crate) fn deferred_grammar_notes(&self) -> &[String] {
+            &self.deferred_grammar_coverage
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Acc, classify_doctype_entry, package, resolve_doctype_cell, scan};
