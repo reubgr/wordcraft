@@ -1843,14 +1843,6 @@ mod test_hooks {
         pub(crate) fn render_segments_for_test(segments: &[(&str, usize)], max_len: usize) -> String {
             render_segments(segments.iter().map(|&(text, true_len)| PathSeg { text, true_len }), max_len)
         }
-
-        pub(crate) fn format_ordinal_for_test(display: &str, ordinal: Option<u32>, lower_bound: bool) -> String {
-            match (ordinal, lower_bound) {
-                (Some(n), false) => format!("{display}[{n}]"),
-                (Some(n), true) => format!("{display}[>={n}]"),
-                (None, _) => format!("{display}[?]"),
-            }
-        }
     }
 }
 

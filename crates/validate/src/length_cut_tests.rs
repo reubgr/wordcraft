@@ -10,11 +10,15 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
+use std::io::{Cursor, Write};
 
+use quick_xml::Error as QuickXmlError;
 use quick_xml::events::Event;
-use quick_xml::name::{Namespace, NamespaceResolver, PrefixDeclaration, QName, ResolveResult};
+use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, PrefixDeclaration, QName, ResolveResult};
+use zip::CompressionMethod;
+use zip::write::SimpleFileOptions;
 
-use crate::grammar::{ElementEvent, GrammarAttrValue, GrammarScope, GrammarWalk, MAX_TRACKED_DISPLAY_LEN};
+use crate::grammar::{DtdTaint, ElementEvent, GrammarAttrValue, GrammarScope, GrammarWalk, MAX_TRACKED_DISPLAY_LEN};
 use crate::model::{ELEMENTS, TRANSITIONAL_TYPES, TYPES};
 use crate::scan::{PartRole, scan_part};
 use crate::xml::{XmlReader, resolve_element};
@@ -177,38 +181,94 @@ fn o7_segment_clipping_true_len_utf8_boundaries_and_stop_on_cut() {
 
 #[test]
 fn direct_digits_including_zero_and_u32_max_overflow() {
-    for (ord, lb, expected) in [
-        (Some(0), false, "x[0]"),
-        (Some(0), true, "x[>=0]"),
-        (Some(1), false, "x[1]"),
-        (Some(1), true, "x[>=1]"),
-        (Some(9), false, "x[9]"),
-        (Some(9), true, "x[>=9]"),
-        (Some(10), false, "x[10]"),
-        (Some(10), true, "x[>=10]"),
-        (Some(99), false, "x[99]"),
-        (Some(99), true, "x[>=99]"),
-        (Some(100), false, "x[100]"),
-        (Some(100), true, "x[>=100]"),
-        (Some(u32::MAX), false, "x[4294967295]"),
-        (Some(u32::MAX), true, "x[>=4294967295]"),
-        (None, false, "x[?]"),
-        (None, true, "x[?]"),
-    ] {
-        assert_eq!(GrammarWalk::format_ordinal_for_test("x", ord, lb), expected);
+    // Exercise the PRODUCTION formatter (`next_segment` via `GrammarWalk::open`) across every
+    // required digit boundary in both exact `[n]` and lower-bound `[>=n]` modes (via DTD taint
+    // AND via unresolved-local uncertainty), plus `u32::MAX` overflow, cap refusal, and Unknown.
+    for (lb_mode, use_dtd, use_uncertain) in [("exact", false, false), ("dtd_lb", true, false), ("uncertain_lb", false, true)] {
+        for (target_ord, expected_suffix) in [
+            (1u32, if use_dtd || use_uncertain { "[>=1]" } else { "[1]" }),
+            (9, if use_dtd || use_uncertain { "[>=9]" } else { "[9]" }),
+            (10, if use_dtd || use_uncertain { "[>=10]" } else { "[10]" }),
+            (99, if use_dtd || use_uncertain { "[>=99]" } else { "[99]" }),
+            (100, if use_dtd || use_uncertain { "[>=100]" } else { "[100]" }),
+            (u32::MAX, if use_dtd || use_uncertain { "[>=4294967295]" } else { "[4294967295]" }),
+        ] {
+            let mut walk = GrammarWalk::new(GrammarScope::Wml);
+            let mut acc = Acc::default();
+            if use_dtd {
+                walk.note_doctype(DtdTaint::InternalSubset, PART, &mut acc);
+            }
+            walk.open(&plain_ev(Some(NS_W.as_bytes()), "document", false, false), PART, &mut acc);
+            if use_uncertain {
+                walk.empty(&plain_ev(None, "x", true, true), PART, &mut acc);
+            }
+            if target_ord > 1 {
+                walk.set_top_ordinal_for_test("x".to_string(), Some(target_ord - 1));
+            }
+            walk.open(&plain_ev(None, "x", false, false), PART, &mut acc);
+            let expected = format!("x{expected_suffix}");
+            assert_eq!(
+                walk.top_segment().map(|(t, tl, _)| (t, tl)),
+                Some((expected.as_str(), expected.len())),
+                "production next_segment mismatch for mode={lb_mode} ord={target_ord}"
+            );
+            walk.close(PART, &mut acc);
+        }
+
+        // Direct 0 control: no scan produces ordinal 0; seeding `Some(0)` advances via
+        // `checked_add(1)` in production `next_segment` to `[1]` / `[>=1]`.
+        let mut w0 = GrammarWalk::new(GrammarScope::Wml);
+        let mut a0 = Acc::default();
+        if use_dtd {
+            w0.note_doctype(DtdTaint::InternalSubset, PART, &mut a0);
+        }
+        w0.open(&plain_ev(Some(NS_W.as_bytes()), "document", false, false), PART, &mut a0);
+        if use_uncertain {
+            w0.empty(&plain_ev(None, "x", true, true), PART, &mut a0);
+        }
+        w0.set_top_ordinal_for_test("x".to_string(), Some(0));
+        w0.open(&plain_ev(None, "x", false, false), PART, &mut a0);
+        let exp1 = if use_dtd || use_uncertain { "x[>=1]" } else { "x[1]" };
+        assert_eq!(w0.top_segment().map(|(t, _, _)| t), Some(exp1));
+        w0.close(PART, &mut a0);
+
+        // Overflow from u32::MAX -> None renders `[?]` in both exact and lower-bound modes.
+        let mut w_ov = GrammarWalk::new(GrammarScope::Wml);
+        let mut a_ov = Acc::default();
+        if use_dtd {
+            w_ov.note_doctype(DtdTaint::InternalSubset, PART, &mut a_ov);
+        }
+        w_ov.open(&plain_ev(Some(NS_W.as_bytes()), "document", false, false), PART, &mut a_ov);
+        if use_uncertain {
+            w_ov.empty(&plain_ev(None, "x", true, true), PART, &mut a_ov);
+        }
+        w_ov.set_top_ordinal_for_test("x".to_string(), Some(u32::MAX - 1));
+        w_ov.open(&plain_ev(None, "x", false, false), PART, &mut a_ov);
+        let exp_max = if use_dtd || use_uncertain { "x[>=4294967295]" } else { "x[4294967295]" };
+        assert_eq!(w_ov.top_segment().map(|(t, _, _)| t), Some(exp_max));
+        w_ov.close(PART, &mut a_ov);
+        w_ov.open(&plain_ev(None, "x", false, false), PART, &mut a_ov);
+        assert_eq!(w_ov.top_segment().map(|(t, _, _)| t), Some("x[?]"));
+        w_ov.close(PART, &mut a_ov);
+
+        // Unknown namespace renders `{?}x[?]` even in lower-bound mode.
+        w_ov.open(&plain_ev(None, "x", true, false), PART, &mut a_ov);
+        assert_eq!(w_ov.top_segment().map(|(t, _, _)| t), Some("{?}x[?]"));
+        w_ov.close(PART, &mut a_ov);
     }
 
-    // Drive u32 ordinal overflow through GrammarWalk directly.
-    let mut walk = GrammarWalk::new(GrammarScope::Wml);
-    let mut acc = Acc::default();
-    walk.open(&plain_ev(Some(NS_W.as_bytes()), "document", false, false), PART, &mut acc);
-    walk.set_top_ordinal_for_test("x".to_string(), Some(u32::MAX - 1));
-    walk.open(&plain_ev(None, "x", false, false), PART, &mut acc);
-    assert_eq!(walk.top_segment().map(|(t, _, _)| t), Some("x[4294967295]"));
-    walk.close(PART, &mut acc);
-    walk.open(&plain_ev(None, "x", false, false), PART, &mut acc);
-    assert_eq!(walk.top_segment().map(|(t, _, _)| t), Some("x[?]"));
-    walk.close(PART, &mut acc);
+    // Cap refusal past 1,024 renders `[?]` even under DTD taint.
+    let mut w_cap = GrammarWalk::new(GrammarScope::Wml);
+    let mut a_cap = Acc::default();
+    w_cap.note_doctype(DtdTaint::InternalSubset, PART, &mut a_cap);
+    w_cap.open(&plain_ev(Some(NS_W.as_bytes()), "document", false, false), PART, &mut a_cap);
+    for i in 0..1024u32 {
+        let f = format!("f{i}");
+        w_cap.empty(&plain_ev(None, &f, false, false), PART, &mut a_cap);
+    }
+    w_cap.open(&plain_ev(None, "past_cap", false, false), PART, &mut a_cap);
+    assert_eq!(w_cap.top_segment().map(|(t, _, _)| t), Some("past_cap[?]"));
+    w_cap.close(PART, &mut a_cap);
 }
 
 struct ConstHasher;
@@ -519,18 +579,30 @@ fn direct_uncertainty_promotion_at_1025_with_untracked_unresolved() {
 
 #[test]
 fn direct_o7_k4_attempt_and_queue_bounds() {
-    // 145 + part.len() exact byte formula across part lengths 17, 4096, 65535.
+    let long_local = "x".repeat(300);
+    // 145 + part.len() exact byte formula verified on ACTUAL production-queued strings in Acc
+    // across part lengths 17, 4,096, and 65,535 (not only on the test's helper string).
     for part_len in [17usize, 4096, 65_535] {
         let part = "p".repeat(part_len);
-        let msg = k4_text(&part);
-        assert_eq!(msg.len(), 145 + part_len);
+        let mut walk = GrammarWalk::new(GrammarScope::Wml);
+        let mut acc = Acc::default();
+        walk.open(&plain_ev(Some(NS_W.as_bytes()), "document", false, false), &part, &mut acc);
+        walk.empty(&plain_ev(None, &long_local, false, false), &part, &mut acc);
+        assert!(walk.long_noted());
+        let queued = acc.deferred_grammar_notes();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].len(), 145 + part_len, "actual queued K4 byte length must equal 145 + part.len()");
+        assert_eq!(queued[0], k4_text(&part));
+        let rep = acc.finish();
+        assert_eq!(rep.coverage_notes.len(), 1);
+        assert_eq!(rep.coverage_notes[0].len(), 145 + part_len);
+        assert_eq!(rep.coverage_notes[0], k4_text(&part));
     }
 
     // limits.notes == 0: nothing queued, nothing delivered, long_noted still flips once (no retry).
     let mut walk0 = GrammarWalk::new(GrammarScope::Wml);
     let mut acc0 = Acc::with_limits(Limits { notes: 0, ..Limits::default() });
     walk0.open(&plain_ev(Some(NS_W.as_bytes()), "document", false, false), PART, &mut acc0);
-    let long_local = "x".repeat(300);
     walk0.empty(&plain_ev(None, &long_local, false, false), PART, &mut acc0);
     assert!(walk0.long_noted());
     assert!(acc0.deferred_grammar_notes().is_empty());
@@ -577,7 +649,8 @@ fn direct_o7_k4_attempt_and_queue_bounds() {
 
 #[test]
 fn direct_l1_255_256_257_and_caps_exact_structure_audit() {
-    // Check 255, 256 (tracked) vs 257 (untracked) around budget (31/32/33) and ordinal (1023/1024/1025) caps.
+    // Check 255, 256 (tracked) vs 257 (untracked) around budget (31/32/33) and ordinal (1023/1024/1025) caps,
+    // including repeating BOTH the 1st local (0000 -> hit [2]) AND the 1,025th local (1024 -> refused [?]).
     for len in [255usize, 256, 257] {
         let mut walk = GrammarWalk::new(GrammarScope::Wml);
         let mut acc = Acc::default();
@@ -587,26 +660,87 @@ fn direct_l1_255_256_257_and_caps_exact_structure_audit() {
             assert_eq!(local.len(), len);
             walk.empty(&plain_ev(None, &local, false, false), PART, &mut acc);
         }
-        // Repeat first name (hit) and 1025th name.
+        // Repeat 1st local (0000) and 1,025th local (1024) as open/close to observe rendered segments too.
         let first = format!("{}0000", "a".repeat(len - 4));
-        walk.empty(&plain_ev(None, &first, false, false), PART, &mut acc);
+        let n1025 = format!("{}1024", "a".repeat(len - 4));
+        walk.open(&plain_ev(None, &first, false, false), PART, &mut acc);
+        let seg_first = walk.top_segment().map(|(s, tl, _)| (s.to_string(), tl));
+        walk.close(PART, &mut acc);
+
+        walk.open(&plain_ev(None, &n1025, false, false), PART, &mut acc);
+        let seg_1025 = walk.top_segment().map(|(s, tl, _)| (s.to_string(), tl));
+        walk.close(PART, &mut acc);
+
         if len <= MAX_TRACKED_DISPLAY_LEN {
             assert_eq!(walk.top_ordinal_map().map(HashMap::len), Some(1024));
             assert_eq!(walk.top_unmodelled_path_names(), Some(1024));
             assert_eq!(walk.top_ordinal_map().and_then(|m| m.get(&first)), Some(&Some(2)));
+            assert_eq!(walk.top_ordinal_map().and_then(|m| m.get(&n1025)), None, "1,025th local must remain refused on repeat");
+            assert_eq!(seg_first, Some((format!("{first}[2]"), len + 3)));
+            assert_eq!(seg_1025, Some((format!("{n1025}[?]"), len + 3)));
             assert_eq!(walk.top_budget_counts().map(<[_]>::len), Some(32));
             assert_eq!(walk.top_budget_unknown(), Some(32));
             assert_eq!(walk.top_budget_capped(), Some(true));
-            assert_eq!(walk.top_budget_total(), Some(1026));
+            assert_eq!(walk.top_budget_total(), Some(1027));
             assert!(!walk.long_noted());
         } else {
             assert_eq!(walk.top_ordinal_map().map(HashMap::len), Some(0));
             assert_eq!(walk.top_unmodelled_path_names(), Some(0));
+            assert_eq!(seg_first, Some((format!("{first}[?]"), len + 3)));
+            assert_eq!(seg_1025, Some((format!("{n1025}[?]"), len + 3)));
             assert_eq!(walk.top_budget_counts().map(<[_]>::len), Some(0));
             assert_eq!(walk.top_budget_unknown(), Some(0));
             assert_eq!(walk.top_budget_capped(), Some(false));
-            assert_eq!(walk.top_budget_total(), Some(1026));
+            assert_eq!(walk.top_budget_total(), Some(1027));
             assert!(walk.long_noted());
+        }
+    }
+}
+
+#[test]
+fn direct_l1_twice_used_ascii_and_multibyte_hidden_state_grid() {
+    // Complete twice-used ASCII & multibyte bare, recognised (w:), and Clark 255/256/257 hidden-state & exact-segment grid.
+    let mb_exact = |target_bytes: usize| -> String {
+        if target_bytes.is_multiple_of(2) { "é".repeat(target_bytes / 2) } else { format!("a{}", "é".repeat(target_bytes / 2)) }
+    };
+    for len in [255usize, 256, 257] {
+        let cases: Vec<(&str, Option<Vec<u8>>, String, String)> = vec![
+            ("bare_ascii", None, "b".repeat(len), "b".repeat(len)),
+            ("bare_mb", None, mb_exact(len), mb_exact(len)),
+            ("w_ascii", Some(NS_W.as_bytes().to_vec()), "r".repeat(len - 2), format!("w:{}", "r".repeat(len - 2))),
+            ("w_mb", Some(NS_W.as_bytes().to_vec()), mb_exact(len - 2), format!("w:{}", mb_exact(len - 2))),
+            ("clark_ascii", Some(vec![b'c'; len - 3]), "x".to_string(), format!("{{{}}}x", "c".repeat(len - 3))),
+            ("clark_mb_uri", Some(mb_exact(len - 3).into_bytes()), "x".to_string(), format!("{{{}}}x", mb_exact(len - 3))),
+            ("clark_mb_local", Some(b"u".to_vec()), mb_exact(len - 3), format!("{{u}}{}", mb_exact(len - 3))),
+        ];
+        for (kind, ns_opt, local, expected_display) in cases {
+            assert_eq!(expected_display.len(), len, "bad test display length for {kind} {len}");
+            let mut walk = GrammarWalk::new(GrammarScope::Wml);
+            let mut acc = Acc::default();
+            walk.open(&plain_ev(Some(NS_W.as_bytes()), "document", false, false), PART, &mut acc);
+
+            walk.open(&plain_ev(ns_opt.as_deref(), &local, false, false), PART, &mut acc);
+            let s1 = walk.top_segment().map(|(s, tl, _)| (s.to_string(), tl));
+            walk.close(PART, &mut acc);
+
+            walk.open(&plain_ev(ns_opt.as_deref(), &local, false, false), PART, &mut acc);
+            let s2 = walk.top_segment().map(|(s, tl, _)| (s.to_string(), tl));
+            walk.close(PART, &mut acc);
+
+            assert_eq!(walk.top_budget_total(), Some(2), "{kind} {len}");
+            if len <= MAX_TRACKED_DISPLAY_LEN {
+                assert_eq!(s1, Some((format!("{expected_display}[1]"), len + 3)), "{kind} {len}");
+                assert_eq!(s2, Some((format!("{expected_display}[2]"), len + 3)), "{kind} {len}");
+                assert_eq!(walk.top_ordinal_map().and_then(|m| m.get(&expected_display)), Some(&Some(2)), "{kind} {len}");
+                assert_eq!(walk.top_budget_counts(), Some([(expected_display.clone(), 2u32)].as_slice()), "{kind} {len}");
+                assert!(!walk.long_noted(), "{kind} {len}");
+            } else {
+                assert_eq!(s1, Some((format!("{expected_display}[?]"), len + 3)), "{kind} {len}");
+                assert_eq!(s2, Some((format!("{expected_display}[?]"), len + 3)), "{kind} {len}");
+                assert_eq!(walk.top_ordinal_map().map(HashMap::len), Some(0), "{kind} {len}");
+                assert_eq!(walk.top_budget_counts().map(<[_]>::len), Some(0), "{kind} {len}");
+                assert!(walk.long_noted(), "{kind} {len}");
+            }
         }
     }
 }
@@ -851,8 +985,45 @@ fn direct_l9_new2_order_multiplicity_and_small_per_rule_caps() {
     }
 }
 
+fn build_minimal_clean_docx(doc_xml: &str) -> Result<Vec<u8>, String> {
+    let ct = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+        r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+        r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+        r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+        "</Types>",
+    );
+    let pkg_rels = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+        "</Relationships>",
+    );
+    let doc_rels = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#,
+    );
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, body) in [
+            ("[Content_Types].xml", ct.as_bytes()),
+            ("_rels/.rels", pkg_rels.as_bytes()),
+            ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+            ("word/document.xml", doc_xml.as_bytes()),
+        ] {
+            zw.start_file(name, opts).map_err(|e| e.to_string())?;
+            zw.write_all(body).map_err(|e| e.to_string())?;
+        }
+        zw.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(buf.into_inner())
+}
+
 #[test]
-fn direct_exit_depth_and_exit_events_preserve_k4_and_suppress_close() {
+fn direct_exit_depth_and_exit_events_preserve_k4_and_suppress_close() -> Result<(), String> {
     let long_ns = "u".repeat(300);
     // Depth exit with open modelled frames and an already-queued K4 note.
     let xml_depth = format!(
@@ -875,7 +1046,208 @@ fn direct_exit_depth_and_exit_events_preserve_k4_and_suppress_close() {
     assert!(rep_e.findings.iter().all(|f| f.rule != "GRAMMAR-REQUIRED-CHILD"));
     assert!(rep_e.coverage_notes.contains(&k4_text(PART)));
 
-    // Verify validate_bytes_limited works cleanly with tight limits too.
-    let rep_lim = validate_bytes_limited(b"not a zip", Limits::default());
-    assert_eq!(rep_lim.verdict, Verdict::Fail);
+    // Valid package tested through validate_bytes_limited with explicit depth and event limits.
+    let pkg = build_minimal_clean_docx(&xml_depth)?;
+    let pkg_depth = validate_bytes_limited(&pkg, Limits { depth: 4, ..Limits::default() });
+    assert_eq!(pkg_depth.verdict, Verdict::Incomplete);
+    assert!(pkg_depth.findings.iter().all(|f| f.rule != "GRAMMAR-REQUIRED-CHILD"));
+    assert!(pkg_depth.coverage_notes.contains(&k4_text(PART)), "package depth exit must retain queued K4: {:?}", pkg_depth.coverage_notes);
+    assert!(pkg_depth.coverage_notes.iter().any(|n| n.contains("nests deeper than 4 elements")));
+
+    // Events budget = 5 in valid package: main part stops after <p:long/> and <w:body><w:tbl> with K4 queued.
+    let pkg_events = validate_bytes_limited(&pkg, Limits { events: 5, ..Limits::default() });
+    assert_eq!(pkg_events.verdict, Verdict::Incomplete);
+    assert!(pkg_events.findings.iter().all(|f| f.rule != "GRAMMAR-REQUIRED-CHILD"));
+    assert!(pkg_events.coverage_notes.contains(&k4_text(PART)), "package events exit must retain queued K4: {:?}", pkg_events.coverage_notes);
+    assert!(pkg_events.coverage_notes.iter().any(|n| n.contains("more than 5 XML events")));
+    Ok(())
+}
+
+#[test]
+fn direct_reader_m2e1_m2e2_r3_and_f1a_hidden_state() -> Result<(), String> {
+    let long_tag = "l".repeat(300);
+
+    // M2-e1: partial adds before bad reserved binding (Erratum §2.8).
+    // Prior Empty sibling <prev xmlns:prev="urn:p"/> exercises pending pop right before failing tag.
+    let xml_m2e1 = format!(
+        r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:anc="urn:anc"><prev xmlns:prev="urn:p"/><{long_tag} xmlns:ok1="urn:ok1" xmlns:ok2="urn:ok2" xmlns:xml="urn:wrong"/><w:body/></w:document>"#
+    );
+    {
+        let mut r = XmlReader::new(&xml_m2e1);
+        let mut buf = Vec::new();
+        // Decl, Start(document), Empty(prev), then Err on failing tag.
+        let _ = r.read_event_into(&mut buf).map_err(|e| e.to_string())?;
+        buf.clear();
+        let _ = r.read_event_into(&mut buf).map_err(|e| e.to_string())?;
+        buf.clear();
+        let _ = r.read_event_into(&mut buf).map_err(|e| e.to_string())?;
+        check_resolver_bound(r.resolver(), b"prev:x", Some(b"urn:p"));
+        buf.clear();
+        let err = r.read_event_into(&mut buf);
+        assert!(matches!(err, Err(QuickXmlError::Namespace(NamespaceError::InvalidXmlPrefixBind(_)))), "expected reserved xml error, got {err:?}");
+        // Pending pop ran (prev gone), earlier ancestor frame stands (anc intact), prior partial adds succeeded (ok1, ok2).
+        check_resolver_bound(r.resolver(), b"prev:x", None);
+        check_resolver_bound(r.resolver(), b"anc:x", Some(b"urn:anc"));
+        check_resolver_bound(r.resolver(), b"ok1:x", Some(b"urn:ok1"));
+        check_resolver_bound(r.resolver(), b"ok2:x", Some(b"urn:ok2"));
+    }
+    {
+        let mut acc = Acc::default();
+        let scan = scan_part(PART, &xml_m2e1, PartRole::Main, GrammarScope::Wml, &mut acc);
+        assert!(scan.malformed.is_some(), "M2-e1 must stop as malformed");
+        let rep = acc.finish();
+        assert!(!rep.coverage_notes.contains(&k4_text(PART)), "M2-e1 failing tag must not dispatch to grammar");
+        assert!(rep.findings.iter().all(|f| f.rule != "GRAMMAR-REQUIRED-CHILD"), "aborted scan draws no close findings");
+    }
+
+    // M2-e2: 257 declarations (256 prior adds succeed, 257th fails; pending pop ran; no grammar dispatch; clean teardown).
+    let mut decls = String::new();
+    for i in 0..257 {
+        decls.push_str(&format!(r#" xmlns:d{i}="urn:d{i}""#));
+    }
+    let xml_m2e2 = format!(
+        r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:anc="urn:anc"><prev xmlns:prev="urn:p"/><{long_tag}{decls}/><w:body/></w:document>"#
+    );
+    {
+        let mut r = XmlReader::new(&xml_m2e2);
+        let mut buf = Vec::new();
+        let _ = r.read_event_into(&mut buf).map_err(|e| e.to_string())?;
+        buf.clear();
+        let _ = r.read_event_into(&mut buf).map_err(|e| e.to_string())?;
+        buf.clear();
+        let _ = r.read_event_into(&mut buf).map_err(|e| e.to_string())?;
+        check_resolver_bound(r.resolver(), b"prev:x", Some(b"urn:p"));
+        buf.clear();
+        let err = r.read_event_into(&mut buf);
+        assert!(
+            matches!(err, Err(QuickXmlError::Namespace(NamespaceError::TooManyDeclarations(256)))),
+            "expected TooManyDeclarations(256), got {err:?}"
+        );
+        // Pending pop removed prev, ancestor anc stands, all 256 prior declarations d0..d255 were added, d256 was NOT.
+        check_resolver_bound(r.resolver(), b"prev:x", None);
+        check_resolver_bound(r.resolver(), b"anc:x", Some(b"urn:anc"));
+        check_resolver_bound(r.resolver(), b"d0:x", Some(b"urn:d0"));
+        check_resolver_bound(r.resolver(), b"d255:x", Some(b"urn:d255"));
+        check_resolver_bound(r.resolver(), b"d256:x", None);
+    }
+    {
+        let mut acc = Acc::default();
+        let scan = scan_part(PART, &xml_m2e2, PartRole::Main, GrammarScope::Wml, &mut acc);
+        assert!(scan.malformed.is_none(), "M2-e2 is a budget stop, not malformed");
+        assert!(!scan.syntax_complete);
+        let rep = acc.finish();
+        assert_eq!(rep.verdict, Verdict::Incomplete);
+        assert!(rep.coverage_notes.iter().any(|n| n.contains("more than 256 namespace declarations")));
+        assert!(!rep.coverage_notes.contains(&k4_text(PART)), "M2-e2 failing tag must not dispatch to grammar");
+        assert!(rep.findings.iter().all(|f| f.rule != "GRAMMAR-REQUIRED-CHILD"));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn direct_r3_attlist_entries_and_f1a_hidden_state() -> Result<(), String> {
+    // R3-a & R3-b: ATTLIST on Empty bare root with unused 64 KiB decl: 3 entries at S1 -> 2 at EOF in both modes;
+    // only active scope gets DTD note, neither gets K4 (Erratum §2.8).
+    let u64k = "u".repeat(65_536);
+    let xml_r3 = format!(r#"<?xml version="1.0"?><!DOCTYPE r [<!ATTLIST r a CDATA "b">]><r xmlns:unused="{u64k}"/>"#);
+    {
+        let mut r = XmlReader::new(&xml_r3);
+        let mut buf = Vec::new();
+        let mut s1_entries = 0usize;
+        let eof_entries = loop {
+            buf.clear();
+            let ev = r.read_event_into(&mut buf).map_err(|e| e.to_string())?;
+            match ev {
+                Event::Empty(_) => {
+                    s1_entries = (0..=r.resolver().level()).map(|l| r.resolver().bindings_of(l).count()).sum();
+                }
+                Event::Eof => {
+                    break (0..=r.resolver().level()).map(|l| r.resolver().bindings_of(l).count()).sum::<usize>();
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(s1_entries, 3, "R3 S1 must hold 2 seeds + 1 unused 64 KiB decl = 3 entries");
+        assert_eq!(eof_entries, 2, "R3 EOF must hold 2 seeds only after pending pop");
+    }
+    for (scope, expect_dtd_note) in [(GrammarScope::Wml, true), (GrammarScope::None, false)] {
+        let mut acc = Acc::default();
+        let scan = scan_part(PART, &xml_r3, PartRole::Main, scope, &mut acc);
+        assert!(scan.malformed.is_none() && scan.syntax_complete);
+        let rep = acc.finish();
+        assert_eq!(rep.coverage_notes.iter().filter(|n| n.contains("with ATTLIST")).count(), usize::from(expect_dtd_note));
+        assert!(!rep.coverage_notes.contains(&k4_text(PART)));
+    }
+
+    // F1-a exact contiguous hidden state: immediate Empty <x xmlns:j="J" xmlns:k="B"/> then <x xmlns:="B">BAD</x>.
+    let la = "a".repeat(300);
+    let lb = "b".repeat(300);
+    for (ns_a, ns_b, is_long) in [("A", "B", false), (la.as_str(), lb.as_str(), true)] {
+        let xml_f1a = format!(
+            r#"<w:document xmlns:w="{NS_W}" xmlns="{ns_a}"><x xmlns:j="J" xmlns:k="{ns_b}"/><x xmlns:="{ns_b}">{BAD}</x><w:body/></w:document>"#
+        );
+        let mut r = XmlReader::new(&xml_f1a);
+        let mut walk = GrammarWalk::new(GrammarScope::Wml);
+        let mut acc = Acc::default();
+        let bad_val = GrammarAttrValue::Present("other-format".to_string());
+        let mut buf = Vec::new();
+        let mut saw_first_x = false;
+        let mut seg_second_x = None;
+        loop {
+            buf.clear();
+            let (ns_res, ev) = r.read_resolved_event_into(&mut buf).map_err(|e| e.to_string())?;
+            let (ns_owned, ns_unk) = match ns_res {
+                ResolveResult::Bound(ns) => (Some(ns.as_ref().to_vec()), false),
+                ResolveResult::Unbound => (None, false),
+                ResolveResult::Unknown(_) => (None, true),
+            };
+            match ev {
+                Event::Start(e) => {
+                    let loc = std::str::from_utf8(e.local_name().as_ref()).map_err(|err| err.to_string())?.to_string();
+                    walk.open(&plain_ev(ns_owned.as_deref(), &loc, ns_unk, false), PART, &mut acc);
+                    if loc == "x" {
+                        seg_second_x = walk.top_segment().map(|(s, tl, _)| (s.to_string(), tl));
+                    }
+                }
+                Event::Empty(e) => {
+                    let loc = std::str::from_utf8(e.local_name().as_ref()).map_err(|err| err.to_string())?.to_string();
+                    if loc == "numFmt" {
+                        walk.empty(&bad_numfmt_ev(&bad_val), PART, &mut acc);
+                    } else {
+                        walk.empty(&plain_ev(ns_owned.as_deref(), &loc, ns_unk, false), PART, &mut acc);
+                        if loc == "x" {
+                            saw_first_x = true;
+                            let key_a = format!("{{{ns_a}}}x");
+                            if !is_long {
+                                assert_eq!(walk.top_ordinal_map().and_then(|m| m.get(&key_a)), Some(&Some(1)));
+                                assert_eq!(walk.top_budget_counts(), Some([(key_a, 1u32)].as_slice()));
+                            } else {
+                                assert_eq!(walk.top_ordinal_map().map(HashMap::len), Some(0));
+                                assert_eq!(walk.top_budget_counts().map(<[_]>::len), Some(0));
+                                assert_eq!(walk.top_budget_total(), Some(1));
+                                assert!(walk.long_noted());
+                            }
+                        }
+                    }
+                }
+                Event::End(_) => walk.close(PART, &mut acc),
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        assert!(saw_first_x);
+        let key_b = format!("{{{ns_b}}}x");
+        if !is_long {
+            assert_eq!(seg_second_x, Some((format!("{key_b}[1]"), key_b.len() + 3)));
+        } else {
+            assert_eq!(seg_second_x, Some((format!("{key_b}[?]"), key_b.len() + 3)));
+        }
+        let rep = acc.finish();
+        let msgs: Vec<&str> = rep.findings.iter().filter(|f| f.rule == "GRAMMAR-NUMFMT-VALUE").map(|f| f.message.as_str()).collect();
+        assert_eq!(msgs.len(), 1);
+        let exp_ord = if is_long { "[?]" } else { "[1]" };
+        assert!(msgs[0].contains(&format!("{key_b}{exp_ord}/w:numFmt[1]")));
+    }
+    Ok(())
 }
