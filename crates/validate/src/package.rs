@@ -587,13 +587,6 @@ pub(crate) struct Package {
     /// Main target established by a complete, unambiguous root relationships source,
     /// even when the archive body budget prevents ordinary owner-dependent checks.
     pub observed_main: Option<String>,
-    /// Whether root `_rels/.rels` discovery or parsing lost evidence (unnamed entry, reader-collapsed
-    /// or unexamined exact-key duplicate, suffix root, truncated root, or an edge-incomplete
-    /// duplicate root variant), leaving main selection open across all main-typed parts.
-    pub root_selection_truncated: bool,
-    /// Lowercased internal `officeDocument` targets named across examined duplicate `_rels/.rels`
-    /// variants when the root inventory is complete (`!root_selection_truncated`); empty otherwise.
-    pub duplicate_root_main_candidates: HashSet<String>,
     /// The uniquely selected glossary, from the main document's relationships or content type.
     pub glossary: Resolution<String>,
     /// Competing document roots leave owner-dependent checks without an established scope.
@@ -815,7 +808,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     // Set when an entry that failed to open could not be named at all. Its identity is unknown, so
     // nothing can be concluded about what is absent from the package while it is set.
     let mut unknown_unreadable = false;
-    let mut unnamed_entry = false;
     for i in 0..limit {
         // The identity is read before opening: `by_index` holds a mutable borrow of the archive for
         // the whole match, so the name must be cloned first. Both come from the same table, keyed by
@@ -842,10 +834,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                     // by `zip.len()`, so this should be unreachable. If it happens, an entry of
                     // unknown identity exists: it could be any part, so no absence conclusion is
                     // established (see `Acc::set_unknown_unreadable` and `ABSENCE_RULES`).
-                    None => {
-                        unknown_unreadable = true;
-                        unnamed_entry = true;
-                    }
+                    None => unknown_unreadable = true,
                 }
                 continue;
             }
@@ -1008,7 +997,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         unexamined_reader_dups && unexamined_duplicate_names.as_ref().is_none_or(|names| !names.folded.missing(&"_rels/.rels".to_string()));
     acc.ran("PKG-NO-MAIN");
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
-    let package_rels_reader_collapsed = reader_collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
     let suffix_rels = suffix_rels_set(&zip, limit);
     let suffix_names = suffix_names_set(&zip, limit);
     let root_in_entry_suffix = suffix_rels.as_ref().is_none_or(|names| !names.missing(&"_rels/.rels".to_string()));
@@ -1027,15 +1015,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         .find(|r| !r.external && is_office_document_relationship(&r.kind))
         .and_then(|r| r.target_abs.as_deref())
         .and_then(|t| canonical(&entries, t));
-    let root_rels_truncated = rels.iter().any(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels") && rp.truncated);
-    let root_rels_edges_incomplete = rels.iter().any(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels") && rp.edges_incomplete);
-    let root_selection_truncated = unnamed_entry
-        || package_rels_reader_collapsed
-        || root_has_unexamined_duplicate
-        || root_in_entry_suffix
-        || root_rels_truncated
-        || (package_rels_duplicated && root_rels_edges_incomplete);
-    let duplicate_root_main_candidates = duplicate_root_main_candidates(&rels, package_rels_duplicated && !root_selection_truncated);
     let observed_main = main.clone().filter(|_| {
         !unknown_unreadable
             && !main_ambiguous
@@ -1052,8 +1031,15 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         Resolution::One(name) => Some(name.as_str()),
         Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
     };
-    let glossary =
-        load_glossary(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable && !directory_truncated, main_ambiguous, acc);
+    let glossary = load_glossary(
+        &entries,
+        &content_types,
+        &rels,
+        main_name,
+        !entries_truncated && !unknown_unreadable && !directory_truncated,
+        main_ambiguous,
+        acc,
+    );
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
     let reachable = reachability(&rels, main_name);
@@ -1079,8 +1065,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         rels_index,
         main,
         observed_main,
-        root_selection_truncated,
-        duplicate_root_main_candidates,
         glossary,
         roots_ambiguous,
         reachable,
@@ -1114,30 +1098,6 @@ fn exact_spelling_repeated(variants: &[IndexedPart]) -> bool {
 
     let mut seen = HashSet::new();
     !variants.iter().all(|v| seen.insert(v.name.as_str()))
-}
-
-/// Collect all lowercased internal `officeDocument` targets named across examined `_rels/.rels`
-/// variants when duplicate root selection has a complete inventory (`collect == true`).
-fn duplicate_root_main_candidates(rels: &[RelsPart], collect: bool) -> HashSet<String> {
-    observation_contract! {
-        rules: "-";
-        collections: "field.rels*1,type.HashSet*2";
-        scope: "internal officeDocument targets across examined duplicate _rels/.rels variants";
-        loss: "caller ensures all root variants were examined without truncation, collapse, or edge loss";
-        fallback: "when root evidence is missing, caller sets root_selection_truncated for type-wide withholding";
-        package_loss: "independent";
-    }
-
-    if !collect {
-        return HashSet::new();
-    }
-    rels.iter()
-        .filter(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels"))
-        .flat_map(|rp| rp.rels.iter())
-        .filter(|r| !r.is_effective_external() && is_office_document_relationship(&r.kind))
-        .filter_map(|r| r.target_abs.as_deref())
-        .map(|t| t.trim_start_matches('/').to_ascii_lowercase())
-        .collect()
 }
 
 fn note_main_ambiguity(package_rels_duplicated: bool, main_ambiguous: bool, root_variants: &[IndexedPart], acc: &mut Acc) {
@@ -1223,7 +1183,7 @@ impl Package {
     fn has_unexamined_body(&self, name: &str) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "access.missing*1";
+            collections: "access.missing*1,field.entry_index*1";
             scope: "one canonical part name against the loaded name index and the reader's complete suffix name inventory";
             loss: "suffix inventory unavailable treated as potentially present";
             fallback: "an absent name is missing, not omitted; an unknown inventory keeps the part potentially unexamined";
@@ -2466,7 +2426,7 @@ fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc:
 fn build_name_index(entries: &[Entry], zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize, acc: &mut Acc) -> HashMap<String, Vec<IndexedPart>> {
     observation_contract! {
         rules: "-";
-        collections: "access.into_complete_set*1,access.missing*1,type.BTreeSet*1,type.HashMap*3,type.HashSet*2,type.Observed*1,type.Vec*5";
+        collections: "access.into_complete_set*1,access.missing*1,field.entry_index*2,type.BTreeSet*1,type.HashMap*3,type.HashSet*2,type.Observed*1,type.Vec*5";
         scope: "canonical case-insensitive index of stored entry spellings and offsets across the prefix and boundary-straddling suffix";
         loss: "entries beyond the entry body limit have entry_index = None";
         fallback: "boundary-straddling case collisions record an Incomplete coverage note naming the collided spellings";
@@ -3115,7 +3075,7 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
 
     let complete = !pkg.entries_truncated
         && !pkg.identity_incomplete
-        && !pkg.directory_truncated
+        && !pkg.has_unexamined_duplicate("_rels/.rels")
         && (match content_unavailable(pkg, "_rels/.rels") {
             Resolution::One(unavailable) => !unavailable,
             Resolution::Absent => true,
@@ -3140,7 +3100,7 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
     }
     match (transitional, strict) {
         (true, true) => Resolution::Ambiguous("mixed Transitional/Strict entry points"),
-        (true, false) if pkg.directory_truncated && !pkg.entries_truncated => Resolution::Unknown(ENTRY_POINT_PROFILE_UNCERTAIN),
+        (true, false) if pkg.has_unexamined_duplicate("_rels/.rels") && !pkg.entries_truncated => Resolution::Unknown(ENTRY_POINT_PROFILE_UNCERTAIN),
         (true, false) => Resolution::One(EntryPointProfile::Transitional),
         // Either completion of a lone Strict entry point (all Strict, or mixed) stops document checks.
         (false, true) => Resolution::One(EntryPointProfile::Strict),
@@ -4008,7 +3968,20 @@ fn parse_rel(dir: &str, e: &BytesStart, default_targetmode_external: bool, docty
         Some((abs, spelled)) => (Some(abs), Some(spelled)),
         None => (None, None),
     };
-    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_spelled, external, target_mode, dtd_defaulted_external, mode_unresolved }, complete))
+    Some((
+        Rel {
+            id: id.into(),
+            role: RelationKind::parse(&kind),
+            kind,
+            target_abs,
+            target_spelled,
+            external,
+            target_mode,
+            dtd_defaulted_external,
+            mode_unresolved,
+        },
+        complete,
+    ))
 }
 
 /// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.
@@ -4270,7 +4243,7 @@ mod tests {
     }
 
     fn aligned(names: &[&str], target: &str, entries_complete: bool) -> String {
-        let entries: Vec<Entry> = names.iter().map(|n| blank_entry((*n).to_string(), false)).collect();
+        let entries: Vec<Entry> = names.iter().enumerate().map(|(i, n)| blank_entry((*n).to_string(), i, false)).collect();
         let (target_abs, target_spelled) = resolve("word", target);
         let rel = Rel {
             id: crate::scan::RelId::from("rId1".to_string()),
@@ -4280,9 +4253,18 @@ mod tests {
             target_spelled: Some(target_spelled),
             external: false,
             target_mode: TargetMode::Internal,
+            dtd_defaulted_external: false,
+            mode_unresolved: false,
         };
-        let mut rels =
-            vec![RelsPart { name: "word/_rels/document.xml.rels".to_string(), rels: vec![rel], incomplete: false, inventory_complete: true }];
+        let mut rels = vec![RelsPart {
+            name: "word/_rels/document.xml.rels".to_string(),
+            rels: vec![rel],
+            incomplete: false,
+            edges_incomplete: false,
+            truncated: false,
+            unreadable: false,
+            inventory_complete: true,
+        }];
         align_targets_with_entries(&entries, &mut rels, entries_complete);
         rels[0].rels[0].target_abs.clone().unwrap()
     }
@@ -4442,6 +4424,7 @@ mod tests {
                 role: RelationKind::parse(image),
                 kind: image.to_string(),
                 target_abs: Some(format!("word/media/leaf{i}.png")),
+                target_spelled: None,
                 external: false,
                 dtd_defaulted_external: false,
                 mode_unresolved: false,
@@ -4499,7 +4482,9 @@ mod tests {
                 role: RelationKind::parse(office),
                 kind: office.to_string(),
                 target_abs: Some("word/document.xml".to_string()),
+                target_spelled: None,
                 external: false,
+                target_mode: TargetMode::Internal,
                 dtd_defaulted_external: false,
                 mode_unresolved: false,
             }],
