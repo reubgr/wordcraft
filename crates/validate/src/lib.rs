@@ -524,6 +524,9 @@ fn classify_doctype_entry(
     }
     let is_main_document = |name: &str, content_type| {
         content_type == Some(package::MAIN_CONTENT_TYPE) && pkg.observed_main.as_deref().is_some_and(|main| main.eq_ignore_ascii_case(name))
+            // A target observed through case-variant roots counts only once main selection is
+            // complete. A single root proves its main even when unrelated entries are unexamined.
+            && (matches!(pkg.main, Resolution::One(_)) || !pkg.root_has_case_variants())
     };
 
     if let Some(owner) = rels_owner.as_deref() {

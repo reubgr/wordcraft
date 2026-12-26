@@ -2676,7 +2676,9 @@ fn cr8303_r3_finding1_mixed_case_custom_xml_owner_rels_doctype_grades_error_by_c
 /// the examined prefix and name one main, that main stays selected. Under the DOCTYPE_CELLS matrix
 /// the main document (or its `.rels`) carrying an `InternalEntity` DOCTYPE keeps its measured
 /// `Error / ByConstruction` grade, while an unreached non-main XML part keeps
-/// `Warning / ByConstruction`.
+/// `Warning / ByConstruction`. Empty directory records then pad each arrangement to the entry limit,
+/// where the main is still selected, and one past it, where selection is incomplete and the main
+/// takes the unmeasured `Warning / ByConstruction` too.
 #[test]
 fn cr8303_r3_finding2_duplicate_root_variants_in_prefix_downgrade_main_typed_doctype() {
     let ct = common::content_types_xml(&[], &[]);
@@ -2696,39 +2698,33 @@ fn cr8303_r3_finding2_duplicate_root_variants_in_prefix_downgrade_main_typed_doc
         ("upper-empty-lower-valid", ("_RELS/.RELS", &empty_root), ("_rels/.rels", &valid_root)),
         ("both-valid", ("_rels/.rels", &valid_root), ("_RELS/.RELS", &valid_root)),
     ] {
-        let report = validate_bytes(&stored_zip(&[
+        let mut entries = vec![
             ("[Content_Types].xml".to_string(), ct.clone()),
             (first_root.0.to_string(), first_root.1.clone()),
             (second_root.0.to_string(), second_root.1.clone()),
             ("word/document.xml".to_string(), doc_with_doctype.clone()),
             ("word/_rels/document.xml.rels".to_string(), doc_rels_with_doctype.clone()),
             ("word/unused.xml".to_string(), unused_with_doctype.clone()),
-        ]));
-
-        for part in ["word/document.xml", "word/_rels/document.xml.rels"] {
-            let finding = report
-                .findings
-                .iter()
-                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
-                .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE on {part}: {report:?}"));
-            assert_eq!(
-                (finding.severity, finding.evidence),
-                (Severity::Error, Evidence::ByConstruction),
-                "{label}: case-variant roots keep the main selected, so {part} keeps its measured grade: {finding:?}"
-            );
+        ];
+        for (total, main_severity) in [(entries.len(), Severity::Error), (ENTRY_LIMIT, Severity::Error), (ENTRY_LIMIT + 1, Severity::Warning)] {
+            entries.extend((entries.len()..total).map(|i| (format!("d/{i:05}/"), Vec::new())));
+            let report = validate_bytes(&stored_zip(&entries));
+            // The unreached non-main part is the control: it stays Warning at every size.
+            for (part, severity) in
+                [("word/document.xml", main_severity), ("word/_rels/document.xml.rels", main_severity), ("word/unused.xml", Severity::Warning)]
+            {
+                let finding = report
+                    .findings
+                    .iter()
+                    .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+                    .unwrap_or_else(|| panic!("{label}, {total} entries: expected XML-DOCTYPE on {part}: {report:?}"));
+                assert_eq!(
+                    (finding.severity, finding.evidence),
+                    (severity, Evidence::ByConstruction),
+                    "{label}, {total} entries: {part}: {finding:?}"
+                );
+            }
         }
-
-        // Control: non-main unreached XML part with both root bodies walked cleanly stays Warning/ByConstruction.
-        let f_unused = report
-            .findings
-            .iter()
-            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/unused.xml"))
-            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE Warning on word/unused.xml: {report:?}"));
-        assert_eq!(
-            (f_unused.severity, f_unused.evidence),
-            (Severity::Warning, Evidence::ByConstruction),
-            "{label}: non-main unused part should keep Warning/ByConstruction: {f_unused:?}"
-        );
     }
 
     // Single-root control: without duplicate root variants, word/document.xml and its .rels still grade Error/ByConstruction.
