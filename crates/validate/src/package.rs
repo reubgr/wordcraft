@@ -625,6 +625,9 @@ pub(crate) struct Package {
     unexamined_duplicate_names: Option<SuffixDuplicates>,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     pub identity_incomplete: bool,
+    /// `identity_incomplete` was set solely by `complete_slash_ambiguity` on a complete,
+    /// exact-key-reconciled central directory with zero residual and no unnamed unreadable entry.
+    identity_reconciled_slash_only: bool,
     /// The raw central directory held more records than the entry budget (or was unavailable),
     /// so duplicate entry checking stopped early and later archive records were not checked.
     pub directory_truncated: bool,
@@ -907,7 +910,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         return None;
     }
     let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
-    let (mut collapsed_names, reader_collapsed_names, unexplained, unexamined_reader_dups) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let (mut collapsed_names, reader_collapsed_names, unexplained, reconciled_slash_only, unexamined_reader_dups) =
+        check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let identity_reconciled_slash_only = !unknown_unreadable && reconciled_slash_only;
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
         acc.set_unknown_unreadable();
@@ -1047,14 +1052,13 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     );
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
-    let reachable = reachability(&rels, main_name);
-    let reachable_trimmed = build_reachable_trimmed(&reachable);
     let entry_index = build_entry_index(&entries);
     let collapsed_names_lower = build_collapsed_names_lower(&collapsed_names);
     let rels_index = build_rels_index(&rels);
     let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
     let (reachable, _, reachability_truncated, _) =
         reachability(&rels, &reader_collapsed_names, suffix_rels.as_ref(), unexamined_reader_dups, unexamined_duplicate_names.as_ref());
+    let reachable_trimmed = build_reachable_trimmed(&reachable);
     Some(Package {
         entries,
         entry_index,
@@ -1084,6 +1088,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         unexamined_reader_dups,
         unexamined_duplicate_names,
         identity_incomplete: unknown_unreadable,
+        identity_reconciled_slash_only,
         directory_truncated,
     })
 }
@@ -1240,6 +1245,28 @@ impl Package {
 
         let key = name.trim_start_matches('/');
         self.reader_collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(key))
+    }
+
+    /// Whether package-wide `identity_incomplete` could still conceal a part matching `name`
+    /// (case-insensitive, leading `/` stripped). Preserves `identity_incomplete` unchanged for
+    /// package-wide consumers, while distinguishing a complete, exact-key-reconciled slash
+    /// collision on unrelated names from an identity loss that could hide `name`.
+    pub(crate) fn identity_incomplete_for(&self, name: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.collapsed_names*1";
+            scope: "part-scoped identity completeness distinguishing unreconciled identity loss from a fully reconciled slash collision on unrelated names";
+            loss: "unnamed unreadable entry, non-zero directory residual, truncation, or a collision matching this part name";
+            fallback: "return true whenever identity loss could conceal this part";
+            package_loss: "independent";
+        }
+
+        let key = name.trim_start_matches('/');
+        self.identity_incomplete
+            && (!self.identity_reconciled_slash_only
+                || self.entries_truncated
+                || self.directory_truncated
+                || self.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(key)))
     }
 
     /// Whether an unexamined record can contribute a competing body for this part.
@@ -1694,11 +1721,16 @@ fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
 }
 
 /// Inspect the raw zip central directory for duplicate entry names and report `PKG-DUP-ENTRY` findings.
-/// Returns `(collapsed_names, reader_collapsed_names, unexplained, unexamined_reader_dups)`, where
-/// `collapsed_names` tracks leading-slash-trimmed OPC name ambiguity and `reader_collapsed_names`
+/// Returns `(collapsed_names, reader_collapsed_names, unexplained, reconciled_slash_only, unexamined_reader_dups)`,
+/// where `collapsed_names` tracks leading-slash-trimmed OPC name ambiguity, `reader_collapsed_names`
 /// tracks leading-slash-trimmed names whose exact decoded reader key actually collapsed multiple
-/// records in the zip reader (hiding at least one body).
-fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, HashSet<String>, bool, bool) {
+/// records in the zip reader (hiding at least one body), and `reconciled_slash_only` is true when
+/// `unexplained` was triggered solely by `complete_slash_ambiguity` with zero directory residual.
+fn check_duplicate_entries(
+    dir: Option<&CentralDirectory>,
+    unique_count: usize,
+    acc: &mut Acc,
+) -> (HashSet<String>, HashSet<String>, bool, bool, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY";
         collections: "field.decoded_names*1,field.entries*1,type.HashMap*4,type.HashSet*6,type.Vec*1";
@@ -1715,7 +1747,7 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         // The selection helper has already distinguished unparsed from disputed bytes in
         // its note. Neither path ran duplicate checking, so neither may claim a clean PASS.
         acc.set_incomplete();
-        return (HashSet::new(), HashSet::new(), false, true);
+        return (HashSet::new(), HashSet::new(), false, false, true);
     };
     acc.ran("PKG-DUP-ENTRY");
     // Reader multiplicity (exact decoded names before leading-slash removal) and OPC package-name
@@ -1745,7 +1777,9 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
     }
     // Preserve the existing complete-directory coverage for slash ambiguity.
     // It is separate from the exact reader-count proof used for a capped directory.
-    let unexplained = complete_slash_ambiguity || directory_residual(dir.total, unique_count, reader_excess, dir.truncated).is_some_and(|n| n != 0);
+    let residual_nonzero = directory_residual(dir.total, unique_count, reader_excess, dir.truncated).is_some_and(|n| n != 0);
+    let unexplained = complete_slash_ambiguity || residual_nonzero;
+    let reconciled_slash_only = complete_slash_ambiguity && !residual_nonzero;
     if unexplained {
         acc.note(
             "the zip directory record count disagrees with the reader after decoded duplicates; unaccounted records were not examined".to_string(),
@@ -1766,7 +1800,7 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         acc.set_incomplete();
     }
     let unexamined_reader_dups = dir.truncated && i128::from(dir.total) != unique_count as i128 + i128::from(reader_excess);
-    (collapsed_names, reader_collapsed_names, unexplained, unexamined_reader_dups)
+    (collapsed_names, reader_collapsed_names, unexplained, reconciled_slash_only, unexamined_reader_dups)
 }
 
 /// A complete directory must account for every reader entry and decoded duplicate.
