@@ -1808,22 +1808,37 @@ fn clause7_note_and_comment_owner_missing_id_and_root_duplicate_converse() {
             }
         }
 
-        // Case-variant root-duplicate converse names both competing root candidates.
+        // Case-variant roots are not a root duplicate: `PKG-CASE-COLLISION` names both records, the
+        // main is still selected over them, and the owner checks run. Only the entry cap withholds.
         let mut case_entries = clause7_base_entries();
         let fillers = total - case_entries.len() - 1;
         push_bin_fillers(&mut case_entries, fillers);
         case_entries.push(("_RELS/.RELS".into(), common::rels_xml("")));
         let case_report = validate_bytes(&stored_zip(&case_entries));
-        for rule in ["REF-NOTE", "ID-COMMENT-REF"] {
-            assert!(!case_report.findings.iter().any(|f| f.rule == rule), "case root-dup total={total}: {:?}", case_report.findings);
-        }
-        assert!(
-            case_report.coverage_notes.iter().any(|n| n.contains("_rels/.rels") && n.contains("_RELS/.RELS")),
-            "case root-dup total={total} must name competing root candidates: {:?}",
-            case_report.coverage_notes
-        );
         if total > ENTRY_LIMIT {
+            for rule in ["REF-NOTE", "ID-COMMENT-REF"] {
+                assert!(!case_report.findings.iter().any(|f| f.rule == rule), "case root-dup total={total}: {:?}", case_report.findings);
+            }
+            assert!(
+                case_report.coverage_notes.iter().any(|n| n.contains("_rels/.rels") && n.contains("_RELS/.RELS")),
+                "case root-dup total={total} must name both root records: {:?}",
+                case_report.coverage_notes
+            );
             assert_eq!(case_report.verdict, Verdict::Incomplete, "case root-dup total={total}: {case_report:?}");
+            assert_eq!(case_report.checks_run.len(), 49, "case root-dup total={total}: {:?}", case_report.checks_run);
+        } else {
+            assert_eq!(case_report.verdict, Verdict::Fail, "case root-dup total={total}: {case_report:?}");
+            let collision = case_report
+                .findings
+                .iter()
+                .find(|f| f.rule == "PKG-CASE-COLLISION")
+                .unwrap_or_else(|| panic!("PKG-CASE-COLLISION total={total}: {case_report:?}"));
+            assert!(collision.message.contains("_rels/.rels") && collision.message.contains("_RELS/.RELS"), "{collision:?}");
+            for rule in ["REF-NOTE", "ID-COMMENT-REF"] {
+                let finding = case_report.findings.iter().find(|f| f.rule == rule).unwrap_or_else(|| panic!("{rule} total={total}: {case_report:?}"));
+                assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction), "{rule} total={total}: {finding:?}");
+            }
+            assert_eq!(case_report.checks_run.len(), 58, "case root-dup total={total}: {:?}", case_report.checks_run);
         }
     }
 }
@@ -2658,10 +2673,10 @@ fn cr8303_r3_finding1_mixed_case_custom_xml_owner_rels_doctype_grades_error_by_c
 }
 
 /// PR #8303 review 6210005610 finding 2: when both `_rels/.rels` and `_RELS/.RELS` are present in
-/// the examined prefix, main selection is unestablished while both bodies are walked. Under the
-/// DOCTYPE_CELLS matrix a main-typed part (or its `.rels`) carrying an `InternalEntity` DOCTYPE
-/// then downgrades through XML_DOCTYPE_UNMEASURED to `Warning / ByConstruction`, the same grade
-/// an unreached non-main XML part keeps.
+/// the examined prefix and name one main, that main stays selected. Under the DOCTYPE_CELLS matrix
+/// the main document (or its `.rels`) carrying an `InternalEntity` DOCTYPE keeps its measured
+/// `Error / ByConstruction` grade, while an unreached non-main XML part keeps
+/// `Warning / ByConstruction`.
 #[test]
 fn cr8303_r3_finding2_duplicate_root_variants_in_prefix_downgrade_main_typed_doctype() {
     let ct = common::content_types_xml(&[], &[]);
@@ -2695,11 +2710,11 @@ fn cr8303_r3_finding2_duplicate_root_variants_in_prefix_downgrade_main_typed_doc
                 .findings
                 .iter()
                 .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
-                .unwrap_or_else(|| panic!("{label}: expected downgraded XML-DOCTYPE on {part}: {report:?}"));
+                .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE on {part}: {report:?}"));
             assert_eq!(
                 (finding.severity, finding.evidence),
-                (Severity::Warning, Evidence::ByConstruction),
-                "{label}: duplicate root variants leave main selection unestablished, so {part} downgrades through XML_DOCTYPE_UNMEASURED: {finding:?}"
+                (Severity::Error, Evidence::ByConstruction),
+                "{label}: case-variant roots keep the main selected, so {part} keeps its measured grade: {finding:?}"
             );
         }
 
@@ -2733,12 +2748,13 @@ fn cr8303_r3_finding2_duplicate_root_variants_in_prefix_downgrade_main_typed_doc
     }
 }
 
-/// PR #8303 round-2 review (Astra finding 2): when duplicate `_rels/.rels` case variants leave
-/// main selection unestablished, the DOCTYPE_CELLS matrix downgrades every main-typed part and
-/// its `.rels` sidecar through XML_DOCTYPE_UNMEASURED (`Warning / ByConstruction`) — candidates
-/// named by an examined root variant, main-typed parts absent from every root's targets
-/// (`word/secondary.xml`), and parts under genuinely evidence-missing roots (reader-collapsed
-/// duplicate, malformed/edge-incomplete or truncated root variant) alike.
+/// PR #8303 round-2 review (Astra finding 2): `_rels/.rels` case variants that agree on one main
+/// keep it selected, so that main and its `.rels` sidecar keep their measured DOCTYPE_CELLS grade
+/// (`Error / ByConstruction`). Every other main-typed part and sidecar downgrades through
+/// XML_DOCTYPE_UNMEASURED (`Warning / ByConstruction`): candidates of variants naming different
+/// mains, main-typed parts absent from every root's targets (`word/secondary.xml`), and parts under
+/// genuinely evidence-missing roots (reader-collapsed duplicate, malformed/edge-incomplete or
+/// truncated root variant) alike.
 #[test]
 fn cr8303_r4_finding2_complete_duplicate_roots_downgrade_all_main_typed_doctypes() {
     let ct = common::content_types_xml(&[], &[("/word/secondary.xml", common::CT_MAIN), ("/word/alt.xml", common::CT_MAIN)]);
@@ -2755,9 +2771,9 @@ fn cr8303_r4_finding2_complete_duplicate_roots_downgrade_all_main_typed_doctypes
     ];
 
     // 1. Astra's counterexample: both `_rels/.rels` case variants fully examined and both target
-    //    `word/document.xml`; candidate `word/document.xml`, non-candidate `word/secondary.xml`
-    //    (both main-typed), and their `.rels` sidecars all downgrade to Warning/ByConstruction
-    //    with no per-part coverage notes.
+    //    `word/document.xml`; the selected `word/document.xml` and its `.rels` grade
+    //    Error/ByConstruction, while the unselected main-typed `word/secondary.xml` and its `.rels`
+    //    downgrade to Warning/ByConstruction, all with no per-part coverage notes.
     for (form_label, dtd) in doctype_forms {
         let xml_with_dtd =
             format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{dtd}<w:document {NS}><w:body><w:p/></w:body></w:document>"#)
@@ -2772,17 +2788,17 @@ fn cr8303_r4_finding2_complete_duplicate_roots_downgrade_all_main_typed_doctypes
             ("word/_rels/secondary.xml.rels".to_string(), doc_rels_with_entity.clone()),
         ]));
 
-        // Candidate target and its .rels downgrade like everything else.
+        // The selected main and its .rels keep their measured grade.
         for candidate in ["word/document.xml", "word/_rels/document.xml.rels"] {
             let finding = report
                 .findings
                 .iter()
                 .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(candidate))
-                .unwrap_or_else(|| panic!("{form_label}: expected downgraded XML-DOCTYPE on candidate {candidate}: {report:?}"));
+                .unwrap_or_else(|| panic!("{form_label}: expected XML-DOCTYPE on candidate {candidate}: {report:?}"));
             assert_eq!(
                 (finding.severity, finding.evidence),
-                (Severity::Warning, Evidence::ByConstruction),
-                "{form_label}: candidate {candidate} must downgrade through XML_DOCTYPE_UNMEASURED: {finding:?}"
+                (Severity::Error, Evidence::ByConstruction),
+                "{form_label}: selected main {candidate} must keep its measured grade: {finding:?}"
             );
             assert!(
                 !report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(candidate)),

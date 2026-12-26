@@ -524,9 +524,6 @@ fn classify_doctype_entry(
     }
     let is_main_document = |name: &str, content_type| {
         content_type == Some(package::MAIN_CONTENT_TYPE) && pkg.observed_main.as_deref().is_some_and(|main| main.eq_ignore_ascii_case(name))
-            // No recorded probe covers a package whose root is stored under case-variant names, so
-            // its main document keeps the unmeasured grade.
-            && !pkg.root_has_case_variants()
     };
 
     if let Some(owner) = rels_owner.as_deref() {
