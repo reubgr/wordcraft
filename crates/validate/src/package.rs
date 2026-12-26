@@ -1214,6 +1214,13 @@ impl Package {
         }
     }
 
+    /// Whether the package root is stored under names that differ only in ASCII case, in the examined
+    /// prefix or past it. `PKG-CASE-COLLISION` reports those records and root selection reads every
+    /// examined one, so this alone never leaves the document roots ambiguous.
+    pub(crate) fn root_has_case_variants(&self) -> bool {
+        self.indexed_parts("_rels/.rels").windows(2).any(|pair| matches!(pair, [a, b] if a.name != b.name))
+    }
+
     /// Whether any `.rels` entry matching `name` (case-insensitive) lies in the unexamined entry suffix.
     pub(crate) fn rels_in_entry_suffix(&self, name: &str) -> bool {
         observation_contract! {
@@ -4500,6 +4507,7 @@ mod tests {
                 target_abs: Some(format!("word/media/leaf{i}.png")),
                 target_spelled: None,
                 external: false,
+                target_mode: TargetMode::Internal,
                 dtd_defaulted_external: false,
                 mode_unresolved: false,
             })
@@ -5021,7 +5029,7 @@ mod tests {
                     let (guard_events, ns_limit) = match crate::scan::decode_strict(&raw) {
                         Ok(text) => {
                             let mut guard = ParseGuard::new(limits.events, limits.depth);
-                            let (_, _, complete, inventory_complete) = parse_rels("", &text, limits.entries, &mut guard);
+                            let (_, _, complete, _, inventory_complete) = parse_rels("", &text, limits.entries, &mut guard);
                             assert!(complete, "no-markup rels complete sample={sample:?} ({enc}, bom={bom_count})");
                             assert!(!inventory_complete, "no-markup rels inventory sample={sample:?} ({enc}, bom={bom_count})");
                             (guard.events(), opc_namespace_work_limit(&text))

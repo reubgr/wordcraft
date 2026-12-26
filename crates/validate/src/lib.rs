@@ -273,10 +273,11 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     if !pkg.roots_ambiguous && !profile_uncertain {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
-    } else {
+    } else if !(matches!(pkg.main, Resolution::Ambiguous(_)) && pkg.root_has_case_variants()) {
         // The streaming scan in `check_xml` still ran and can report these rules, so they are
-        // registered whenever `check_story` is skipped (whether for ambiguous roots or an
-        // uncertain profile).
+        // registered when `check_story` is skipped (whether for ambiguous roots or an uncertain
+        // profile). Case-variant root records naming competing mains are the exception: there
+        // `PKG-CASE-COLLISION` already fails the package and only completed checks are listed.
         for rule in [
             "BOOKMARK-UNPAIRED",
             "COMMENT-RANGE-UNPAIRED",
@@ -523,6 +524,9 @@ fn classify_doctype_entry(
     }
     let is_main_document = |name: &str, content_type| {
         content_type == Some(package::MAIN_CONTENT_TYPE) && pkg.observed_main.as_deref().is_some_and(|main| main.eq_ignore_ascii_case(name))
+            // No recorded probe covers a package whose root is stored under case-variant names, so
+            // its main document keeps the unmeasured grade.
+            && !pkg.root_has_case_variants()
     };
 
     if let Some(owner) = rels_owner.as_deref() {
@@ -1256,6 +1260,16 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
     !entry.content_unavailable && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.syntax == Completeness::Complete)
 }
 
+/// The customXml target types whose contentPart pairing exemptions were lost, or `None` when none were.
+fn exemption_loss_scope(skipped_loss: bool, native_loss: bool) -> Option<&'static str> {
+    match (skipped_loss, native_loss) {
+        (true, true) => Some("text/xml and application/inkml+xml"),
+        (true, false) => Some("text/xml"),
+        (false, true) => Some("application/inkml+xml"),
+        (false, false) => None,
+    }
+}
+
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
@@ -1434,16 +1448,9 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         );
         let skipped_loss = (scanned.content_part_exemptions_capped && text_xml_targets) || skipped_pooled_capped;
         let native_loss = (scanned.ink_content_part_capped && ink_targets) || native_pooled_capped;
-        if skipped_loss || native_loss {
+        if let Some(scope) = exemption_loss_scope(skipped_loss, native_loss) {
             // Lost references cannot establish non-consumption; skipped and native caps matter only where qualifying targets exist.
             content_part_incomplete_owners.insert(e.name.clone());
-            let scope = if skipped_loss && native_loss {
-                "text/xml and application/inkml+xml"
-            } else if skipped_loss {
-                "text/xml"
-            } else {
-                "application/inkml+xml"
-            };
             acc.note(format!(
                 "the fact budget stopped collection of contentPart pairing exemptions in {}; its customXml pairing for {scope} targets was not fully checked",
                 e.name
